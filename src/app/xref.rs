@@ -307,6 +307,8 @@ fn uses_in_files(
         .into_iter()
         .flatten()
         .collect();
+    // a name that is not one plain word (a backticked name) cannot be looked up: read every file
+    let plain = names.iter().all(|n| crate::words::is_word(n));
     let (mut next, mut ready) = (0, VecDeque::new());
     loop {
         if stale() {
@@ -320,16 +322,20 @@ fn uses_in_files(
                 .iter()
                 .map(|f| (!texts.open.contains_key(f)).then(|| stamp(f)).flatten())
                 .collect();
-            let skip: Vec<bool> = {
-                let mut w = s.words.lock();
+            let skip: Vec<bool> = if plain {
+                let mut i = s.words.lock();
+                let w = i.words();
+                let ids = w.ids_of(&names);
                 files[next..end]
                     .iter()
                     .zip(&stamps)
                     .map(|(f, st)| {
                         st.as_ref()
-                            .is_some_and(|(st, _)| w.words().spells(f, st, &names) == Some(false))
+                            .is_some_and(|(st, _)| w.spells(f, st, &ids) == Some(false))
                     })
                     .collect()
+            } else {
+                vec![false; end - next]
             };
             for ((f, on_disk), skip) in files[next..end].iter().zip(stamps).zip(skip) {
                 if skip {
@@ -337,7 +343,11 @@ fn uses_in_files(
                 }
                 let Some(t) = texts.read(f) else { continue };
                 if let Some((st, trusted)) = on_disk {
-                    s.words.lock().words().set(f, Some(st), trusted, &t);
+                    let words: Vec<&str> = words_of(&t).into_iter().collect();
+                    s.words
+                        .lock()
+                        .words()
+                        .set_words(f, Some(st), trusted, &words);
                 }
                 if names.iter().any(|n| t.contains(n.as_str())) {
                     ready.push_back((f, t));
@@ -2074,11 +2084,12 @@ mod tests {
             disk_project("setter", &[("Prefs.java", prefs), ("Sync.kt", sync)]);
         let sync_path = dir.join("Sync.kt");
         assert_eq!(
-            words.lock().words().spells(
-                &sync_path,
-                &stamp(&sync_path).unwrap().0,
-                &["setAttempt".into()]
-            ),
+            {
+                let mut i = words.lock();
+                let ids = i.words().ids_of(&["setAttempt".into()]);
+                i.words()
+                    .spells(&sync_path, &stamp(&sync_path).unwrap().0, &ids)
+            },
             Some(false),
             "the index alone would skip Sync.kt"
         );

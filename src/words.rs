@@ -76,10 +76,26 @@ pub fn is_word(name: &str) -> bool {
 
 impl Words {
     /// Puts `path` in with the words of `text` (replacing what it had).
+    #[cfg(test)]
     pub fn set(&mut self, path: &Path, stamp: Option<Stamp>, trusted: bool, text: &str) {
-        let mut ids: Vec<u32> = words_of(text).into_iter().map(|w| self.intern(w)).collect();
+        let words: Vec<&str> = words_of(text).into_iter().collect();
+        self.set_words(path, stamp, trusted, &words);
+    }
+
+    /// Puts `path` in with its `words` ([`words_of`] its text, split before taking a lock).
+    pub fn set_words(&mut self, path: &Path, stamp: Option<Stamp>, trusted: bool, words: &[&str]) {
+        let mut ids: Vec<u32> = words.iter().map(|w| self.intern(w)).collect();
         ids.sort_unstable();
         self.put(path, stamp, trusted, ids.into());
+    }
+
+    /// The ids of `names` that some file spells (a name never seen is in no file). For
+    /// [`Words::spells`]: the names must each be one plain word ([`is_word`]).
+    pub fn ids_of(&self, names: &[String]) -> Vec<u32> {
+        names
+            .iter()
+            .filter_map(|n| self.ids.get(n.as_str()).copied())
+            .collect()
     }
 
     fn intern(&mut self, w: &str) -> u32 {
@@ -137,19 +153,15 @@ impl Words {
         Some((f.stamp.as_ref(), f.trusted))
     }
 
-    /// Whether `path` spells one of `names`, when the index can tell: it holds the file, read at
-    /// `now` (its stamp on disk now) with a stamp that tells a later change, and each name is one
-    /// plain word. `None`: the file must be read.
-    pub fn spells(&self, path: &Path, now: &Stamp, names: &[String]) -> Option<bool> {
+    /// Whether `path` spells one of the words `ids` ([`Words::ids_of`]), when the index can
+    /// tell: it holds the file, read at `now` (its stamp on disk now) with a stamp that tells a
+    /// later change. `None`: the file must be read.
+    pub fn spells(&self, path: &Path, now: &Stamp, ids: &[u32]) -> Option<bool> {
         let f = self.files[*self.by_path.get(path)? as usize].as_ref()?;
-        if !f.trusted || f.stamp.as_ref() != Some(now) || !names.iter().all(|n| is_word(n)) {
+        if !f.trusted || f.stamp.as_ref() != Some(now) {
             return None;
         }
-        Some(names.iter().any(|n| {
-            self.ids
-                .get(n.as_str())
-                .is_some_and(|id| f.words.binary_search(id).is_ok())
-        }))
+        Some(ids.iter().any(|id| f.words.binary_search(id).is_ok()))
     }
 
     /// Where the trusted words of `path` are kept (tests tell a file read again by it).
@@ -220,7 +232,12 @@ pub enum Progress {
 }
 
 enum Msg {
-    Open { root: PathBuf, files: Vec<PathBuf> },
+    /// `project`: the count [`WordIndex::open`] gave it, so an older open still queued is dropped.
+    Open {
+        root: PathBuf,
+        files: Vec<PathBuf>,
+        project: u64,
+    },
     Changed(Vec<PathBuf>),
     Close,
 }
@@ -312,26 +329,29 @@ impl WordIndex {
 
     /// Starts the index of the project at `root` with its code files (the old one is dropped).
     pub fn open(&self, root: &Path, files: Vec<PathBuf>) {
-        {
+        let (old, project) = {
             let mut i = self.lock();
             i.project += 1;
-            i.words = Words::default();
             i.progress = Some(Progress::Loading);
-        }
+            (std::mem::take(&mut i.words), i.project)
+        };
+        drop(old); // freeing a big index does not hold the lock (the window takes it)
         self.send(Msg::Open {
             root: root.to_path_buf(),
             files,
+            project,
         });
     }
 
     /// Drops the index (another project opens, or none).
     pub fn close(&self) {
-        {
+        let old = {
             let mut i = self.lock();
             i.project += 1;
-            i.words = Words::default();
             i.progress = None;
-        }
+            std::mem::take(&mut i.words)
+        };
+        drop(old);
         if self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             self.send(Msg::Close);
         }
@@ -419,20 +439,22 @@ fn run(
             },
         };
         match msg {
-            Some(Msg::Open { root: r, files }) => {
-                project = lock().project;
+            Some(Msg::Open {
+                root: r,
+                files,
+                project: p,
+            }) => {
+                project = p;
+                if lock().project != project {
+                    continue; // a newer project is on its way
+                }
                 let kept = dir.as_deref().and_then(|d| load_copy(d, &r, &files));
                 let mut i = lock();
                 if i.project != project {
-                    continue; // a newer project is on its way
+                    continue;
                 }
-                let left: Vec<PathBuf> = match kept {
-                    Some((words, left)) => {
-                        i.words = words;
-                        left
-                    }
-                    None => files,
-                };
+                let (words, left) = kept.unwrap_or_else(|| (Words::default(), files));
+                let old = std::mem::replace(&mut i.words, words);
                 total = left.len();
                 building = total > 0;
                 i.progress = Some(if building {
@@ -441,6 +463,7 @@ fn run(
                     Progress::Ready
                 });
                 drop(i);
+                drop(old);
                 todo = left;
                 todo.reverse(); // taken from the end: in file order
                 root = Some(r);
@@ -498,6 +521,14 @@ fn run(
                 (p, got)
             })
             .collect();
+        // split into words before the lock: only the lookups and the lists are under it
+        let split: Vec<Option<Vec<&str>>> = read
+            .iter()
+            .map(|(_, got)| {
+                got.as_ref()
+                    .map(|(_, _, text)| words_of(text).into_iter().collect())
+            })
+            .collect();
         let mut i = lock();
         if i.project != project {
             todo.clear();
@@ -505,12 +536,14 @@ fn run(
         }
         #[cfg(test)]
         {
-            i.read += read.len();
+            i.read += split.len();
         }
-        for (p, got) in read {
-            match got {
-                Some((st, trusted, text)) => i.words.set(&p, Some(st), trusted, &text),
-                None => i.words.remove(&p),
+        for ((p, got), words) in read.iter().zip(&split) {
+            match (got, words) {
+                (Some((st, trusted, _)), Some(words)) => {
+                    i.words.set_words(p, Some(*st), *trusted, words)
+                }
+                _ => i.words.remove(p),
             }
         }
         if building && !todo.is_empty() {
@@ -571,23 +604,52 @@ fn save_copy(dir: Option<&Path>, root: &Path, shared: &Mutex<Inner>, project: u6
     let Some(dir) = dir else { return };
     let head = crate::git::head_sha(root).unwrap_or_default();
     let file = cache_file(dir, root, &head);
-    {
+    // only the copy into memory holds the lock; the disk is written after it is let go
+    let bytes = {
         let i = shared.lock().unwrap_or_else(|e| e.into_inner());
         if i.project != project {
             return;
         }
-        if let Err(e) = save(&file, root, &head, &i.words) {
-            eprintln!("droid-lite: the word index was not saved: {e}");
-            return;
-        }
+        encode(root, &head, &i.words)
+    };
+    if let Err(e) = write_file(&file, &bytes) {
+        eprintln!("droid-lite: the word index was not saved: {e}");
+        return;
     }
     for old in saved_of(dir, root).into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(old);
     }
+    prune(dir, SystemTime::now());
+}
+
+/// How long a saved copy of a project not opened since is kept.
+const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Removes copies (of any project) not written for [`STALE`] and copies left half written by
+/// a crash (`.tmp…` older than a day).
+fn prune(dir: &Path, now: SystemTime) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let age = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok());
+        let old = match name.rsplit_once('.') {
+            Some((_, "words")) => age.is_some_and(|a| a > STALE),
+            Some((_, ext)) if ext.starts_with("tmp") => {
+                age.is_some_and(|a| a > Duration::from_secs(24 * 3600))
+            }
+            _ => false,
+        };
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// The format of a saved index; another one is not read.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"DLWORDS\0";
 
 /// Where saved indexes live: `DROID_LITE_CACHE_DIR/words`, else `~/Library/Caches/droid-lite/words`
@@ -603,7 +665,8 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(home.join("Library/Caches/droid-lite/words"))
 }
 
-/// The start of the cache file names of the project at `root`.
+/// The start of the cache file names of the project at `root` (`DefaultHasher` may change with
+/// the Rust version: then a project's old copies are not found, read again and pruned later).
 pub fn project_key(root: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -617,7 +680,13 @@ pub fn cache_file(dir: &Path, root: &Path, head: &str) -> PathBuf {
 }
 
 /// Saves `words` of `root` at `head` to `file` (written aside, then moved over).
+#[cfg(test)]
 pub fn save(file: &Path, root: &Path, head: &str, words: &Words) -> std::io::Result<()> {
+    write_file(file, &encode(root, head, words))
+}
+
+/// `words` of `root` at `head` as a saved index, ending in a checksum of the rest.
+fn encode(root: &Path, head: &str, words: &Words) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.heap_bytes() / 2);
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, FORMAT);
@@ -657,12 +726,31 @@ pub fn save(file: &Path, root: &Path, head: &str, words: &Words) -> std::io::Res
             last = w;
         }
     }
+    let sum = checksum(&out);
+    put_u64(&mut out, sum);
+    out
+}
+
+/// FNV-1a over `b`: a changed byte in a saved index makes it unread, never a word left out.
+fn checksum(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf29ce484222325, |h, &x| {
+        (h ^ x as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Writes `bytes` to `file`: aside first, then moved over; the aside copy goes on a failure.
+fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::File::create(&tmp)?.write_all(&out)?;
-    std::fs::rename(&tmp, file)
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|_| std::fs::rename(&tmp, file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// A saved index: its project root, its commit and the words; `None` when the file is missing,
@@ -673,7 +761,11 @@ pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
         .ok()?
         .read_to_end(&mut bytes)
         .ok()?;
-    let mut r = Reader { b: &bytes, at: 0 };
+    let (body, sum) = bytes.split_at(bytes.len().checked_sub(8)?);
+    if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
+        return None;
+    }
+    let mut r = Reader { b: body, at: 0 };
     if r.take(8)? != MAGIC || r.u32()? != FORMAT {
         return None;
     }
@@ -704,7 +796,8 @@ pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
         };
         let trusted = r.u8()? == 1;
         let n = r.u32()? as usize;
-        let mut ids = Vec::with_capacity(n);
+        // each id takes a byte at least: a count past the bytes left is no index
+        let mut ids = Vec::with_capacity(n.min(r.b.len() - r.at));
         let mut last = 0u32;
         for _ in 0..n {
             last = last.checked_add(r.var()?)?;
@@ -999,6 +1092,111 @@ mod tests {
         w.close();
         assert!(files_of(&w, "alpha").is_empty());
         assert_eq!(w.progress(), Progress::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_modified_just_before_it_was_read_is_read_again_even_with_the_same_stamp() {
+        // racy clean: a same-size edit in the same clock tick keeps every time the same
+        let mut w = Words::default();
+        let st: Stamp = (
+            3,
+            Some(UNIX_EPOCH + Duration::new(1_700_000_000, 0)),
+            [1, 2, 3],
+        );
+        w.set(Path::new("/p/A.kt"), Some(st), false, "abc");
+        let ids = w.ids_of(&["zzz".into()]);
+        assert_eq!(w.spells(Path::new("/p/A.kt"), &st, &ids), None);
+        w.set(Path::new("/p/A.kt"), Some(st), true, "abc");
+        assert_eq!(w.spells(Path::new("/p/A.kt"), &st, &ids), Some(false));
+        let moved: Stamp = (3, st.1, [1, 2, 4]);
+        assert_eq!(
+            w.spells(Path::new("/p/A.kt"), &moved, &ids),
+            None,
+            "a moved stamp"
+        );
+    }
+
+    #[test]
+    fn a_queued_open_of_an_older_project_leaves_none_of_its_words() {
+        let (a, files_a) = old_files("older-a", 2);
+        let (b, files_b) = old_files("older-b", 2);
+        std::fs::write(&files_b[0], "val omega = 1\n").unwrap();
+        old(&files_b[0]);
+        // A has a saved copy, B none
+        let cache = a.join("cache");
+        let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        first.open(&a, files_a.clone());
+        wait(&first, |p| *p == Progress::Ready);
+        let w = WordIndex::new(Some(cache), Arc::new(|| false));
+        w.open(&a, files_a);
+        w.open(&b, files_b.clone());
+        wait(&w, |p| *p == Progress::Ready);
+        assert_eq!(files_of(&w, "omega"), [files_b[0].clone()]);
+        assert!(
+            files_of(&w, "alpha").is_empty(),
+            "nothing of the older project"
+        );
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_saved_index_with_a_changed_byte_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("dl-words-flip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = Words::default();
+        w.set(Path::new("/p/A.kt"), None, true, "alpha beta gamma");
+        let file = cache_file(&dir, Path::new("/p"), "abc");
+        save(&file, Path::new("/p"), "abc", &w).unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        assert!(load(&file).is_some());
+        // the last word id of the file: a flipped bit would drop or change a word
+        let at = bytes.len() - 9;
+        bytes[at] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(load(&file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_half_written_copy_and_old_copies_go() {
+        let dir = std::env::temp_dir().join(format!("dl-words-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the target is a folder: the move over it fails
+        let target = dir.join("x.words");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+        assert!(write_file(&target, b"data").is_err());
+        let names = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&dir), ["x.words"]);
+        std::fs::remove_dir_all(&target).unwrap();
+        let now = SystemTime::now();
+        for (n, days) in [
+            ("old.words", 40),
+            ("new.words", 1),
+            ("a.tmp9", 2),
+            ("b.tmp9", 0),
+        ] {
+            let p = dir.join(n);
+            std::fs::write(&p, "x").unwrap();
+            let t = now - Duration::from_secs(days * 24 * 3600 + 60);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        prune(&dir, now);
+        assert_eq!(names(&dir), ["b.tmp9", "new.words"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
