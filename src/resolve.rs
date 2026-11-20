@@ -130,6 +130,8 @@ pub struct FileInfo {
     locals: Vec<Local>,
     imports: Imports,
     java: bool,
+    /// The text has `JvmName`: a property may have Java accessor names of its own.
+    jvm_names: bool,
 }
 
 const NONE: u32 = u32::MAX;
@@ -156,6 +158,7 @@ impl FileInfo {
             }
         }
         let java = path.extension().is_some_and(|e| e == "java");
+        let jvm_names = text.contains("JvmName");
         let mut f = FileInfo {
             path: path.to_path_buf(),
             text,
@@ -169,6 +172,7 @@ impl FileInfo {
                 stars: Vec::new(),
             },
             java,
+            jvm_names,
         };
         f.bodies = f.class_bodies();
         f.imports = f.read_imports();
@@ -1162,6 +1166,19 @@ impl Texts {
         self.read_or_miss(p).ok().flatten()
     }
 
+    /// The text of `p` as it is now: an open tab's, else the disk's (a copy read ahead, maybe
+    /// before the file changed, is dropped).
+    pub fn read_fresh(&self, p: &Path) -> Option<Arc<str>> {
+        if let Some(t) = self.open.get(p) {
+            return Some(t.clone());
+        }
+        self.ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(p);
+        std::fs::read_to_string(p).ok().map(Arc::from)
+    }
+
     /// [`Texts::read`]; `Err` while the lock is held and the file was not read ahead.
     fn read_or_miss(&self, p: &Path) -> Result<Option<Arc<str>>, ()> {
         if let Some(t) = self.open.get(p) {
@@ -1257,6 +1274,9 @@ pub struct Cache {
     depth: RefCell<usize>,
     /// Set when the depth guard cut a resolution short: its `None` is not an answer to keep.
     cut: std::cell::Cell<bool>,
+    /// The name a `::` reference is being resolved for: a method of that name wins over a
+    /// getter of that property name ([`Resolver::member_of`]).
+    reference: RefCell<Option<String>>,
     /// How many names were resolved (tests count the work).
     #[cfg(test)]
     resolved: std::cell::Cell<usize>,
@@ -1686,6 +1706,7 @@ impl<'a> Resolver<'a> {
     /// Members named `name` of a value of type `t`: its class and the classes above it, the
     /// nearest that has one.
     fn member_of(&self, t: &Ty, name: &str, args: Option<&Args>) -> Vec<DeclRef> {
+        let reference = self.c.reference.borrow().as_deref() == Some(name);
         for c in self.hierarchy_up(t) {
             let Ty::Decl(c) = c else { continue };
             let members = self.members(&c);
@@ -1700,11 +1721,13 @@ impl<'a> Resolver<'a> {
                 .cloned()
                 .collect();
             // Kotlin's `x.isOn` is the property, also when a Java method has that name; a Java
-            // field of that name wins over a getter
-            let v = self.accessor_members(&c, &members, name, args);
+            // field of that name wins over a getter, and so does a method a `::` refers to
             let no_field = found.iter().all(|(_, d)| d.kind == Kind::Fun);
-            if !v.is_empty() && (found.is_empty() || args.is_none() && no_field) {
-                return v;
+            if found.is_empty() || args.is_none() && no_field && !reference {
+                let v = self.accessor_members(&c, &members, name, args);
+                if !v.is_empty() {
+                    return v;
+                }
             }
             if let Some(v) = pick(found, args) {
                 return v;
@@ -1743,6 +1766,11 @@ impl<'a> Resolver<'a> {
                 }
             }
             Some(a) if !Self::is_java(c) && a.named.is_empty() && !a.lambda && a.count <= 1 => {
+                // most calls are no Java accessor name: only `getX` / `setX` / `isX`, or a
+                // file that renames accessors with `JvmName`
+                if java_role(name).is_none() && !self.file(&c.0).is_some_and(|f| f.jvm_names) {
+                    return Vec::new();
+                }
                 for (r, m) in members {
                     if m.kind != Kind::Property {
                         continue;
@@ -1885,7 +1913,12 @@ impl<'a> Resolver<'a> {
                     && d.kind == Kind::Fun
                     && java_role(&d.name).is_some()
                     && (d.name != name || f.property_spelling(i, &d.name));
-                let kotlin_property = !g.java && d.kind == Kind::Property && d.name != name;
+                // a Kotlin property only through one of its Java accessor names (an import alias
+                // `import a.foo as bar` is no accessor)
+                let kotlin_property = !g.java
+                    && d.kind == Kind::Property
+                    && d.name != name
+                    && self.kotlin_accessors(&g, gi).iter().any(|(n, _)| n == name);
                 (java_accessor || kotlin_property)
                     .then(|| (g.java, java_role(&d.name).map(|x| x.0)))
             })
@@ -3065,10 +3098,15 @@ impl<'a> Resolver<'a> {
         // `Type::name`, `value::name`, `::name`
         if prev == ":" && i > 1 && f.t(i - 2) == ":" {
             let e = i - 2;
-            if e == 0 || !(f.ident(e - 1) || matches!(f.t(e - 1), ")" | "]" | "this" | ">")) {
-                return self.unqualified(f, i, &name, None);
-            }
-            return self.qualified(f, i, &name, e, None);
+            let outer = self.c.reference.replace(Some(name.clone()));
+            let r = if e == 0 || !(f.ident(e - 1) || matches!(f.t(e - 1), ")" | "]" | "this" | ">"))
+            {
+                self.unqualified(f, i, &name, None)
+            } else {
+                self.qualified(f, i, &name, e, None)
+            };
+            self.c.reference.replace(outer);
+            return r;
         }
         if prev == "." {
             let mut e = i - 1;
@@ -7471,6 +7509,21 @@ abstract class Sub : Prefs {
     }
 
     #[test]
+    fn on_an_unknown_receiver_a_class_named_only_in_a_comment_is_enough_like_for_members() {
+        // review r2 m5: the accepted limit, the same rule as a plain member's
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/T.kt",
+                "package a\n// not a Prefs at all\nclass T {\n    val p = make()\n    fun f() {\n        every { p.pendingAttempt = any() } answers { 2 }\n        p.isEnabled()\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/T.kt", "pendingAttempt", 1), "/p/Prefs.java:4");
+        assert_eq!(at(&r, "/p/T.kt", "isEnabled", 1), "/p/Prefs.java:5");
+    }
+
+    #[test]
     fn a_java_file_does_not_read_a_java_getter_as_a_property() {
         let (i, t) = project(&[
             ("/p/Prefs.java", PREFS),
@@ -7617,5 +7670,171 @@ class Use {
             r.names_of(&[decl("/p/Box.kt", "secret")]),
             [vec!["secret".to_string()]]
         );
+    }
+
+    // ---------------------------------------------------------------- parity table (review r2)
+
+    /// Every use form, as `form | file:line` of what it resolves to. Run on the parent commit
+    /// too: each row must match it except the rows marked new (the accessor hits).
+    fn parity_rows() -> Vec<(String, String)> {
+        let (i, t) = project(&[
+            (
+                "/p/J.java",
+                "package a;\npublic class J {\n    public int count;\n    public void run() {}\n    public void on(Runnable r) {}\n    public <T> T fetch(String k) { return null; }\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n    public void over(int x) {}\n    public void over(String x) {}\n    public String getName() { return null; }\n    public void setName(String n) {}\n    public int foo;\n    public int getFoo() { return 0; }\n    public static int twice(int x) { return x; }\n}\n",
+            ),
+            (
+                "/p/K.kt",
+                "package a\nclass K {\n    var p: Int = 0\n    fun run() {}\n    fun on(f: () -> Unit) {}\n    fun <T> fetch(k: String): T? = null\n    fun over(x: Int) {}\n    fun over(x: String) {}\n}\nval top = 1\nfun topFun() = 2\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.J\nimport a.K\nimport a.top as alias\nimport a.topFun as aliasFun\nimport a.K as Kay\nfun f(j: J, k: K) {\n    j.run()\n    j.on { }\n    j.fetch<String>(\"x\")\n    val r1 = j::run\n    val r2 = J::run\n    val c = j.count\n    j.count = 2\n    val s1 = j.size()\n    val s2 = j.size\n    val s3 = j::size\n    j.over(1)\n    j.over(\"s\")\n    val n1 = j.getName()\n    val n2 = j.name\n    j.name = \"x\"\n    val fo = j.foo\n    val tw = J.twice(1)\n    k.run()\n    k.on { }\n    k.fetch<String>(\"x\")\n    val r3 = k::run\n    val r4 = K::run\n    val p1 = k.p\n    k.p = 3\n    k.over(1)\n    k.over(\"s\")\n    val al = alias\n    val af = aliasFun()\n    val kc = Kay()\n    val gp = k.getP()\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.K;\nclass W {\n    void f(K k) {\n        k.run();\n        int a = k.getP();\n        k.setP(1);\n        k.over(1);\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let forms: &[(&str, &str, &str, usize)] = &[
+            ("Java call j.run()", "/p/U.kt", "run", 1),
+            ("Java trailing lambda j.on { }", "/p/U.kt", "on", 1),
+            ("Java type args j.fetch<String>()", "/p/U.kt", "fetch", 1),
+            ("Java bound ref j::run", "/p/U.kt", "run", 2),
+            ("Java unbound ref J::run", "/p/U.kt", "run", 3),
+            ("Java field read j.count", "/p/U.kt", "count", 1),
+            ("Java field write j.count = 2", "/p/U.kt", "count", 2),
+            ("Java size() call", "/p/U.kt", "size", 1),
+            ("NEW Java j.size (getSize)", "/p/U.kt", "size", 2),
+            ("Java ref j::size", "/p/U.kt", "size", 3),
+            ("Java overload over(1)", "/p/U.kt", "over", 1),
+            ("Java overload over(\"s\")", "/p/U.kt", "over", 2),
+            ("Java getter call getName()", "/p/U.kt", "getName", 1),
+            ("NEW Java property read j.name", "/p/U.kt", "name", 1),
+            ("NEW Java property write j.name =", "/p/U.kt", "name", 2),
+            ("Java field beats getter j.foo", "/p/U.kt", "foo", 1),
+            ("Java static J.twice", "/p/U.kt", "twice", 1),
+            ("Kotlin call k.run()", "/p/U.kt", "run", 4),
+            ("Kotlin trailing lambda k.on { }", "/p/U.kt", "on", 2),
+            ("Kotlin type args k.fetch<String>()", "/p/U.kt", "fetch", 2),
+            ("Kotlin bound ref k::run", "/p/U.kt", "run", 5),
+            ("NEW Kotlin unbound ref K::run", "/p/U.kt", "run", 6),
+            ("Kotlin property read k.p", "/p/U.kt", "p", 1),
+            ("Kotlin property write k.p = 3", "/p/U.kt", "p", 2),
+            ("Kotlin overload over(1)", "/p/U.kt", "over", 3),
+            ("Kotlin overload over(\"s\")", "/p/U.kt", "over", 4),
+            ("import alias of a property", "/p/U.kt", "alias", 2),
+            ("import alias of a function", "/p/U.kt", "aliasFun", 2),
+            ("import alias of a class", "/p/U.kt", "Kay", 2),
+            ("Kotlin k.getP() (no Kotlin accessor)", "/p/U.kt", "getP", 1),
+            ("Java call of Kotlin fun k.run()", "/p/W.java", "run", 1),
+            (
+                "NEW Java k.getP() (Kotlin property)",
+                "/p/W.java",
+                "getP",
+                1,
+            ),
+            (
+                "NEW Java k.setP(1) (Kotlin property)",
+                "/p/W.java",
+                "setP",
+                1,
+            ),
+            ("Java overload of Kotlin k.over(1)", "/p/W.java", "over", 1),
+        ];
+        forms
+            .iter()
+            .map(|(form, p, n, k)| {
+                let f = r.file(Path::new(p)).unwrap();
+                let found = crate::refactor::occurrences(&f.text, n).len();
+                assert!(found >= *k, "{form}: only {found} `{n}` in {p}");
+                (form.to_string(), at(&r, p, n, *k))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parity_table_of_use_forms() {
+        let rows = parity_rows();
+        for (form, got) in &rows {
+            println!("PARITY | {form} | {got}");
+        }
+        let want = [
+            "/p/J.java:4",
+            "/p/J.java:5",
+            "/p/J.java:6",
+            "/p/J.java:4",
+            "/p/J.java:4",
+            "/p/J.java:3",
+            "/p/J.java:3",
+            "/p/J.java:7",
+            "/p/J.java:8",
+            "/p/J.java:7",
+            "/p/J.java:9 /p/J.java:10",
+            "/p/J.java:10",
+            "/p/J.java:11",
+            "/p/J.java:11",
+            "/p/J.java:12",
+            "/p/J.java:13",
+            "/p/J.java:15",
+            "/p/K.kt:4",
+            "/p/K.kt:5",
+            "/p/K.kt:6",
+            "/p/K.kt:4",
+            "/p/K.kt:4",
+            "/p/K.kt:3",
+            "/p/K.kt:3",
+            "/p/K.kt:7",
+            "/p/K.kt:8",
+            "/p/K.kt:10 /p/K.kt:10",
+            "/p/K.kt:11",
+            "/p/K.kt:2",
+            "-",
+            "/p/K.kt:4",
+            "/p/K.kt:3",
+            "/p/K.kt:3",
+            "/p/K.kt:7",
+        ];
+        let got: Vec<&str> = rows.iter().map(|(_, g)| g.as_str()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn an_import_alias_of_a_property_function_or_class_still_resolves() {
+        // review r2 M1: an alias is no accessor spelling
+        let (i, t) = project(&[
+            (
+                "/p/A.kt",
+                "package a\nval foo = 1\nfun bar() = 2\nclass C\n",
+            ),
+            (
+                "/p/B.kt",
+                "package b\nimport a.foo as fooAlias\nimport a.bar as barAlias\nimport a.C as Cee\nfun f() = fooAlias + barAlias()\nval c = Cee()\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/B.kt", "fooAlias", 2), "/p/A.kt:2 /p/A.kt:2");
+        assert_eq!(at(&r, "/p/B.kt", "barAlias", 2), "/p/A.kt:3");
+        assert_eq!(at(&r, "/p/B.kt", "Cee", 2), "/p/A.kt:4");
+    }
+
+    #[test]
+    fn a_reference_to_a_java_method_beats_a_getter_of_that_property_name() {
+        // review r2 M2: `v::size` is the method size(); `v.size` the property (getSize)
+        let (i, t) = project(&[
+            (
+                "/p/V.java",
+                "package a;\npublic class V {\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(v: V) {\n    val r = v::size\n    val c = v.size()\n    val p = v.size\n    val u = V::size\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "size", 1), "/p/V.java:3");
+        assert_eq!(at(&r, "/p/U.kt", "size", 2), "/p/V.java:3");
+        assert_eq!(at(&r, "/p/U.kt", "size", 3), "/p/V.java:4");
+        assert_eq!(at(&r, "/p/U.kt", "size", 4), "/p/V.java:3");
     }
 }
