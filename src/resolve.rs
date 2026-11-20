@@ -1274,6 +1274,11 @@ pub struct Cache {
     depth: RefCell<usize>,
     /// Set when the depth guard cut a resolution short: its `None` is not an answer to keep.
     cut: std::cell::Cell<bool>,
+    /// The token being resolved is in a Java file ([`Resolver::resolve_tok`]).
+    java_site: std::cell::Cell<bool>,
+    /// Accessor names are not looked up ([`Resolver::accessor_members`]): the second try after
+    /// what they reached was no use.
+    no_accessors: std::cell::Cell<bool>,
     /// The name a `::` reference is being resolved for: a method of that name wins over a
     /// getter of that property name ([`Resolver::member_of`]).
     reference: RefCell<Option<String>>,
@@ -1748,6 +1753,9 @@ impl<'a> Resolver<'a> {
         args: Option<&Args>,
     ) -> Vec<DeclRef> {
         let mut out: Vec<(bool, DeclRef)> = Vec::new();
+        if self.c.no_accessors.get() {
+            return Vec::new();
+        }
         match args {
             None if Self::is_java(c) => {
                 for (r, m) in members {
@@ -1765,7 +1773,14 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            Some(a) if !Self::is_java(c) && a.named.is_empty() && !a.lambda && a.count <= 1 => {
+            // Java sees a Kotlin property's accessors; Kotlin does not
+            Some(a)
+                if !Self::is_java(c)
+                    && self.c.java_site.get()
+                    && a.named.is_empty()
+                    && !a.lambda
+                    && a.count <= 1 =>
+            {
                 // most calls are no Java accessor name: only `getX` / `setX` / `isX`, or a
                 // file that renames accessors with `JvmName`
                 if java_role(name).is_none() && !self.file(&c.0).is_some_and(|f| f.jvm_names) {
@@ -1849,7 +1864,7 @@ impl<'a> Resolver<'a> {
             return Some((prop, role));
         }
         let class = self.class_of(f, d)?;
-        let ty = plain_type(&d.params[0].ty);
+        let ty = &d.params[0].ty;
         for want in [prop, format!("is{}", &d.name[3..])] {
             let has_getter = self
                 .hierarchy_up(&Ty::Decl(class.clone()))
@@ -1859,7 +1874,7 @@ impl<'a> Resolver<'a> {
                     Self::is_java(&c)
                         && self.members(&c).iter().any(|(_, m)| {
                             java_shape(m).is_some_and(|(r, p)| r != Role::Set && p == want)
-                                && plain_type(&m.ty) == ty
+                                && self.setter_takes(f, d.offset, &m.ty, ty)
                         })
                 });
             if has_getter {
@@ -1867,6 +1882,51 @@ impl<'a> Resolver<'a> {
             }
         }
         None
+    }
+
+    /// Whether a Java setter of parameter type `setter` fits a getter of type `getter` (the
+    /// types as written in `f` near byte `at`), like kotlinc: the same type, a primitive and its
+    /// box, or a supertype of the getter's type (`Object`, a project superclass); a type whose
+    /// supertypes are not all known here is taken to fit.
+    fn setter_takes(&self, f: &FileInfo, at: usize, getter: &str, setter: &str) -> bool {
+        let (g, s) = (plain_type(getter), plain_type(setter));
+        if g == s || s == "Object" {
+            return true;
+        }
+        let boxed = |t: &str| -> Option<&'static str> {
+            Some(match t {
+                "int" | "Integer" => "Integer",
+                "long" | "Long" => "Long",
+                "boolean" | "Boolean" => "Boolean",
+                "double" | "Double" => "Double",
+                "float" | "Float" => "Float",
+                "short" | "Short" => "Short",
+                "byte" | "Byte" => "Byte",
+                "char" | "Character" => "Character",
+                _ => return None,
+            })
+        };
+        match (boxed(&g), boxed(&s)) {
+            (Some(a), Some(b)) => return a == b,
+            (Some(a), None) => {
+                return matches!(s.as_str(), "Serializable" | "Comparable")
+                    || s == "Number" && !matches!(a, "Boolean" | "Character");
+            }
+            (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+        if g == "String" {
+            return matches!(s.as_str(), "CharSequence" | "Comparable" | "Serializable");
+        }
+        let (Some(Ty::Decl(gt)), Some(st)) = (
+            self.type_text(f, getter, at, &[]),
+            self.type_text(f, setter, at, &[]),
+        ) else {
+            return true; // not known here
+        };
+        let up = self.hierarchy_up(&Ty::Decl(gt));
+        // a library type above the getter's: what is above it is not known
+        up.contains(&st) || up.iter().any(|t| matches!(t, Ty::Lib(..)))
     }
 
     /// The Java names of a Kotlin member property of `f`: its getter (`getFoo`, `isFoo`, or its
@@ -1958,10 +2018,14 @@ impl<'a> Resolver<'a> {
                         Access::Read
                     }
                 }
-                _ => f.access_at(i),
+                // `Type::foo` of a `val` cannot write
+                _ => match f.access_at(i) {
+                    Access::Both if !decl.mutable => Access::Read,
+                    a => a,
+                },
             });
         }
-        let (_, role) = g.java.then(|| self.java_property(&g, gi)).flatten()?;
+        let (prop, role) = g.java.then(|| self.java_property(&g, gi)).flatten()?;
         Some(if !f.property_spelling(i, &decl.name) {
             if role == Role::Set {
                 Access::Write
@@ -1969,12 +2033,37 @@ impl<'a> Resolver<'a> {
                 Access::Read
             }
         } else {
-            f.access_at(i)
+            match f.access_at(i) {
+                // `Prefs::url` of a getter with no setter cannot write
+                Access::Both if !self.has_java_setter(&g, gi, &prop) => Access::Read,
+                a => a,
+            }
+        })
+    }
+
+    /// Whether the Java property `prop` of the accessor at `di` of `f` has a setter in its
+    /// class or a class above it.
+    fn has_java_setter(&self, f: &FileInfo, di: usize, prop: &str) -> bool {
+        let Some(class) = self.class_of(f, &f.syms.decls[di]) else {
+            return false;
+        };
+        self.hierarchy_up(&Ty::Decl(class)).into_iter().any(|t| {
+            let Ty::Decl(c) = t else { return false };
+            self.members(&c).iter().any(|(r, m)| {
+                m.name.starts_with("set")
+                    && self.decl(r).is_some_and(|(g, gi)| {
+                        self.java_property(&g, gi) == Some((prop.to_string(), Role::Set))
+                    })
+            })
         })
     }
 
     /// `Type.name`: nested types, companion and object members, enum entries, Java statics.
     fn static_of(&self, class: &DeclRef, name: &str, args: Option<&Args>) -> Vec<DeclRef> {
+        // Java's `Obj.INSTANCE`: the Kotlin object itself
+        if name == "INSTANCE" && !Self::is_java(class) && self.is_object(class) {
+            return vec![class.clone()];
+        }
         let mut scopes = vec![class.clone()];
         if let Some(c) = self.companion(class) {
             scopes.push(c);
@@ -2866,9 +2955,28 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_tok(&self, f: &FileInfo, i: usize) -> Res {
+        // what the use site is (a Kotlin property's Java names count only from Java), for this
+        // token: one in another file read on the way sets its own
+        let outer = self.c.java_site.replace(f.java);
+        let r = self.resolve_tok_at(f, i);
+        self.c.java_site.set(outer);
+        r
+    }
+
+    fn resolve_tok_at(&self, f: &FileInfo, i: usize) -> Res {
         match self.resolve_tok_inner(f, i) {
             Res::Decls(v) => {
-                let v = self.by_accessor_use(f, i, v);
+                let before = v.len();
+                let mut v = self.by_accessor_use(f, i, v);
+                // what the accessor names reached was no use here: as if they did not exist
+                // (a Kotlin extension `fun P.getBar()` beside `val bar`)
+                if v.is_empty() && before > 0 && !self.c.no_accessors.get() {
+                    self.c.no_accessors.set(true);
+                    if let Res::Decls(again) = self.resolve_tok_inner(f, i) {
+                        v = self.by_accessor_use(f, i, again);
+                    }
+                    self.c.no_accessors.set(false);
+                }
                 match v.len() {
                     0 => Res::None,
                     1 => Res::Decls(v),
@@ -3729,7 +3837,7 @@ impl<'a> Resolver<'a> {
     /// `targets`, offset).
     #[cfg(test)]
     pub fn usages_in(&self, targets: &[DeclRef], p: &Path, text: &Arc<str>) -> Vec<(usize, usize)> {
-        self.usages_with_access(targets, p, text)
+        self.usages_with_access(targets, &self.names_of(targets), p, text)
             .into_iter()
             .map(|(ti, at, _)| (ti, at))
             .collect()
@@ -3740,10 +3848,10 @@ impl<'a> Resolver<'a> {
     pub fn usages_with_access(
         &self,
         targets: &[DeclRef],
+        names: &[Vec<String>],
         p: &Path,
         text: &Arc<str>,
     ) -> Vec<(usize, usize, Option<Access>)> {
-        let names = self.names_of(targets);
         let mut out = Vec::new();
         if !names.iter().flatten().any(|n| text.contains(n.as_str())) {
             return out;
@@ -7229,9 +7337,12 @@ abstract class Sub : Prefs {
         let mut out = Vec::new();
         for p in files {
             let text = r.texts.read(Path::new(p)).unwrap();
-            for (_, o, a) in
-                r.usages_with_access(std::slice::from_ref(&target), Path::new(p), &text)
-            {
+            for (_, o, a) in r.usages_with_access(
+                std::slice::from_ref(&target),
+                &r.names_of(std::slice::from_ref(&target)),
+                Path::new(p),
+                &text,
+            ) {
                 let tag = match a {
                     Some(Access::Read) => "R",
                     Some(Access::Write) => "W",
@@ -7680,7 +7791,7 @@ class Use {
         let (i, t) = project(&[
             (
                 "/p/J.java",
-                "package a;\npublic class J {\n    public int count;\n    public void run() {}\n    public void on(Runnable r) {}\n    public <T> T fetch(String k) { return null; }\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n    public void over(int x) {}\n    public void over(String x) {}\n    public String getName() { return null; }\n    public void setName(String n) {}\n    public int foo;\n    public int getFoo() { return 0; }\n    public static int twice(int x) { return x; }\n}\n",
+                "package a;\npublic class J {\n    public int count;\n    public void run() {}\n    public void on(Runnable r) {}\n    public <T> T fetch(String k) { return null; }\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n    public void over(int x) {}\n    public void over(String x) {}\n    public String getName() { return null; }\n    public void setName(String n) {}\n    public int foo;\n    public int getFoo() { return 0; }\n    public static int twice(int x) { return x; }\n    public Integer getBoxed() { return 0; }\n    public void setBoxed(int b) {}\n    public int get_x() { return 0; }\n}\n",
             ),
             (
                 "/p/K.kt",
@@ -7693,6 +7804,18 @@ class Use {
             (
                 "/p/W.java",
                 "package b;\nimport a.K;\nclass W {\n    void f(K k) {\n        k.run();\n        int a = k.getP();\n        k.setP(1);\n        k.over(1);\n    }\n}\n",
+            ),
+            (
+                "/p/O.kt",
+                "package a\nclass P {\n    val bar: String = \"\"\n    var foo: Int = 0\n}\nfun P.getBar(): String = bar\nfun P.setFoo(x: Int) {}\nobject Obj { val o = 1 }\n",
+            ),
+            (
+                "/p/E.kt",
+                "package b\nimport a.P\nimport a.getBar\nimport a.setFoo\nfun e(p: P, j: a.J) {\n    val g = p.getBar()\n    p.setFoo(2)\n    j.boxed = 3\n    val b = j.boxed\n    val u = j._x\n}\n",
+            ),
+            (
+                "/p/Y.java",
+                "package b;\nimport a.Obj;\nclass Y {\n    int f() { return Obj.INSTANCE.getO(); }\n}\n",
             ),
         ]);
         let r = Resolver::new(&i, &t);
@@ -7741,6 +7864,38 @@ class Use {
                 1,
             ),
             ("Java overload of Kotlin k.over(1)", "/p/W.java", "over", 1),
+            (
+                "Kotlin extension p.getBar() beside val bar",
+                "/p/E.kt",
+                "getBar",
+                2,
+            ),
+            (
+                "Kotlin extension p.setFoo(2) beside var foo",
+                "/p/E.kt",
+                "setFoo",
+                2,
+            ),
+            (
+                "NEW Java setBoxed(int) for Integer getBoxed: j.boxed =",
+                "/p/E.kt",
+                "boxed",
+                1,
+            ),
+            ("NEW Java Integer getBoxed: j.boxed", "/p/E.kt", "boxed", 2),
+            ("NEW Java get_x() as j._x", "/p/E.kt", "_x", 1),
+            (
+                "NEW Java Obj.INSTANCE (Kotlin object)",
+                "/p/Y.java",
+                "INSTANCE",
+                1,
+            ),
+            (
+                "NEW Java Obj.INSTANCE.getO() (Kotlin object property)",
+                "/p/Y.java",
+                "getO",
+                1,
+            ),
         ];
         forms
             .iter()
@@ -7794,6 +7949,13 @@ class Use {
             "/p/K.kt:3",
             "/p/K.kt:3",
             "/p/K.kt:7",
+            "/p/O.kt:6",
+            "/p/O.kt:7",
+            "/p/J.java:17",
+            "/p/J.java:16",
+            "/p/J.java:18",
+            "/p/O.kt:8",
+            "/p/O.kt:8",
         ];
         let got: Vec<&str> = rows.iter().map(|(_, g)| g.as_str()).collect();
         assert_eq!(got, want);
@@ -7836,5 +7998,65 @@ class Use {
         assert_eq!(at(&r, "/p/U.kt", "size", 2), "/p/V.java:3");
         assert_eq!(at(&r, "/p/U.kt", "size", 3), "/p/V.java:4");
         assert_eq!(at(&r, "/p/U.kt", "size", 4), "/p/V.java:3");
+    }
+
+    #[test]
+    fn a_setter_taking_a_supertype_or_the_boxed_type_of_the_getter_is_its_setter() {
+        // review r3 minor 7: kotlinc accepts these pairs
+        let (i, t) = project(&[
+            ("/p/Animal.java", "package a;\npublic class Animal {}\n"),
+            (
+                "/p/Dog.java",
+                "package a;\npublic class Dog extends Animal {}\n",
+            ),
+            (
+                "/p/H.java",
+                "package a;\npublic class H {\n    public Dog getPet() { return null; }\n    public void setPet(Animal a) {}\n    public int getAge() { return 0; }\n    public void setAge(Integer a) {}\n    public Dog getOther() { return null; }\n    public void setOther(String s) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(h: H) {\n    h.pet = Dog()\n    h.age = 1\n    h.other = \"x\"\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "pet", 1), "/p/H.java:4");
+        assert_eq!(at(&r, "/p/U.kt", "age", 1), "/p/H.java:6");
+        assert_eq!(at(&r, "/p/U.kt", "other", 1), "-", "a String is no Dog");
+    }
+
+    #[test]
+    fn a_reference_to_a_property_with_only_a_getter_reads_it() {
+        // review r3 minor 9: `Prefs::url` cannot write
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/U.kt",
+                "package a\nval r = Prefs::url\nval w = Prefs::pendingAttempt\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getURL", 7, &["/p/U.kt"]),
+            ["/p/U.kt:2 R"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getPendingAttempt", 3, &["/p/U.kt"]),
+            ["/p/U.kt:3 B"]
+        );
+    }
+
+    #[test]
+    fn when_the_accessor_names_reach_no_use_the_name_resolves_as_without_them() {
+        // review r3 M1 safety net: a write to a getter-only Java property is no use of the
+        // getter; the Kotlin extension property of that name is what it means
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/X.kt",
+                "package a\nvar Prefs.url: String\n    get() = \"\"\n    set(v) {}\nfun f(p: Prefs) {\n    p.url = \"x\"\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/X.kt", "url", 2), "/p/X.kt:2");
     }
 }

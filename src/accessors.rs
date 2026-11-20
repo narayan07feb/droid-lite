@@ -41,7 +41,9 @@ pub fn java_role(name: &str) -> Option<(Role, String)> {
         let Some(rest) = name.strip_prefix(prefix) else {
             continue;
         };
-        if !rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+        // kotlinc rules out only nothing or a lower-case ASCII letter after the prefix
+        // (`propertyNameFromAccessorMethodName`): `get_x` is `_x`, `get2D` is `2D`
+        if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_lowercase()) {
             continue;
         }
         let prop = if role == Role::Is {
@@ -137,6 +139,15 @@ mod tests {
         assert_eq!(java_role("isOn"), Some((Role::Is, "isOn".into())));
         assert_eq!(java_role("setOn"), Some((Role::Set, "on".into())));
         assert_eq!(java_role("setURL"), Some((Role::Set, "url".into())));
+    }
+
+    #[test]
+    fn only_a_lowercase_letter_after_the_prefix_rules_an_accessor_out_like_kotlinc() {
+        // kotlinc's propertyNameFromAccessorMethodName: `identifier[prefix.length] in 'a'..'z'`
+        assert_eq!(java_role("get_x"), Some((Role::Get, "_x".into())));
+        assert_eq!(java_role("get2D"), Some((Role::Get, "2D".into())));
+        assert_eq!(java_role("set_x"), Some((Role::Set, "_x".into())));
+        assert_eq!(java_role("getfoo"), None);
     }
 
     #[test]
