@@ -1699,9 +1699,11 @@ impl<'a> Resolver<'a> {
                 })
                 .cloned()
                 .collect();
-            // Kotlin's `x.isOn` is the property, also when a Java method has that name
+            // Kotlin's `x.isOn` is the property, also when a Java method has that name; a Java
+            // field of that name wins over a getter
             let v = self.accessor_members(&c, &members, name, args);
-            if !v.is_empty() && (args.is_none() || found.is_empty()) {
+            let no_field = found.iter().all(|(_, d)| d.kind == Kind::Fun);
+            if !v.is_empty() && (found.is_empty() || args.is_none() && no_field) {
                 return v;
             }
             if let Some(v) = pick(found, args) {
@@ -1876,15 +1878,13 @@ impl<'a> Resolver<'a> {
     /// for a Kotlin `foo`) is none.
     fn by_accessor_use(&self, f: &FileInfo, i: usize, v: Vec<DeclRef>) -> Vec<DeclRef> {
         let name = f.name(i);
-        // Kotlin `x.isOn` (not called) is property syntax though the Java getter has that name
-        let property_syntax = !f.java && f.t(i + 1) != "(";
         let aliased = |r: &DeclRef| {
             self.decl(r).and_then(|(g, gi)| {
                 let d = &g.syms.decls[gi];
                 let java_accessor = g.java
                     && d.kind == Kind::Fun
-                    && (d.name != name || property_syntax)
-                    && java_role(&d.name).is_some();
+                    && java_role(&d.name).is_some()
+                    && (d.name != name || f.property_spelling(i, &d.name));
                 let kotlin_property = !g.java && d.kind == Kind::Property && d.name != name;
                 (java_accessor || kotlin_property)
                     .then(|| (g.java, java_role(&d.name).map(|x| x.0)))
@@ -1912,6 +1912,10 @@ impl<'a> Resolver<'a> {
         let decl = &g.syms.decls[gi];
         let called = f.t(i + 1) == "(";
         if decl.kind == Kind::Property {
+            // `Box(size = 1)` passes a value to the constructor: no read or write of the property
+            if i > 0 && matches!(f.t(i - 1), "(" | ",") && f.t(i + 1) == "=" && f.t(i + 2) != "=" {
+                return None;
+            }
             return Some(match java_role(f.name(i)) {
                 // a Kotlin property through its Java accessor call
                 Some((role, _)) if f.java && called => {
@@ -1925,7 +1929,7 @@ impl<'a> Resolver<'a> {
             });
         }
         let (_, role) = g.java.then(|| self.java_property(&g, gi)).flatten()?;
-        Some(if called {
+        Some(if !f.property_spelling(i, &decl.name) {
             if role == Role::Set {
                 Access::Write
             } else {
@@ -3850,6 +3854,22 @@ impl FileInfo {
         l
     }
 
+    /// Whether the name token `i` reaches the Java method `method` through Kotlin's property
+    /// spelling: another name (`x.foo` for `getFoo`), or its own name (an `isFoo` getter) used
+    /// neither as a call (`(`, `<`, a trailing `{`) nor as a reference (`::isFoo`).
+    fn property_spelling(&self, i: usize, method: &str) -> bool {
+        if self.java {
+            return false;
+        }
+        if self.name(i) != method {
+            return true;
+        }
+        let call = matches!(self.t(i + 1), "(" | "<")
+            || self.t(i + 1) == "{" && !self.newline_before(i + 1);
+        let reference = i > 1 && self.t(i - 1) == ":" && self.t(i - 2) == ":";
+        !call && !reference
+    }
+
     /// How the name token `i` is used as a property, from the code around it: `x.foo = v` and
     /// `x?.foo = v` write, `x.foo += 1`, `x.foo++` and `++x.foo` read and write, `Type::foo`
     /// may do both, anything else (`x.foo == v`, `::foo`, an argument) reads.
@@ -3874,17 +3894,12 @@ impl FileInfo {
         if matches!(n1, "+" | "-") && n2 == n1 && glued(i + 1, i + 2) {
             return Access::Both;
         }
-        // `++x.foo`: back over the receiver chain
-        let mut k = i;
-        while k >= 2 && self.t(k - 1) == "." {
-            k -= 2;
-            if k > 0 && self.t(k) == "?" {
-                k -= 1;
-            }
-            if !(self.ident(k) || self.t(k) == "this") {
-                break;
-            }
-        }
+        // `++x.foo`, `++a.b().foo`: before the receiver
+        let k = match i.checked_sub(1).filter(|&d| self.t(d) == ".") {
+            Some(d) if d > 0 && self.t(d - 1) == "?" => self.expr_start(d - 1),
+            Some(d) => self.expr_start(d),
+            None => i,
+        };
         if k >= 2
             && matches!(self.t(k - 1), "+" | "-")
             && self.t(k - 2) == self.t(k - 1)
@@ -7342,6 +7357,117 @@ abstract class Sub : Prefs {
             tagged(&r, "/p/Prefs.java", "getPendingAttempt", 3, &["/p/T.kt"]),
             ["/p/T.kt:5 R"]
         );
+    }
+
+    #[test]
+    fn a_java_setter_called_with_a_lambda_type_arguments_or_referenced_keeps_its_meaning() {
+        // review M1: only the property spelling is filtered by read / write, like the parent
+        let (i, t) = project(&[
+            (
+                "/p/V.java",
+                "package a;\npublic class V {\n    public void setOnClick(Runnable r) {}\n    public <T> void setThing(T t) {}\n    public void setName(String n) {}\n    public String getName() { return null; }\n    public boolean isOn() { return true; }\n    public void setOn(boolean on) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(v: V) {\n    v.setOnClick { }\n    v.setThing<String>(\"x\")\n    val m = v::setName\n    val g = v::getName\n    val s = V::setName\n    if (v.isOn) {}\n    v.isOn { }\n    val k = V::isOn\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            at(&r, "/p/U.kt", "setOnClick", 1),
+            "/p/V.java:3",
+            "a trailing lambda"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "setThing", 1),
+            "/p/V.java:4",
+            "type arguments"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "setName", 1),
+            "/p/V.java:5",
+            "a bound reference"
+        );
+        assert_eq!(at(&r, "/p/U.kt", "getName", 1), "/p/V.java:6");
+        assert_eq!(
+            at(&r, "/p/U.kt", "setName", 2),
+            "/p/V.java:5",
+            "an unbound reference"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "isOn", 1),
+            "/p/V.java:7",
+            "the property spelling reads"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "isOn", 2),
+            "/p/V.java:7",
+            "a call with a lambda"
+        );
+        // the tags: an explicit reference has the accessor's role, not both
+        assert_eq!(
+            tagged(&r, "/p/V.java", "setName", 5, &["/p/U.kt"]),
+            ["/p/U.kt:5 W", "/p/U.kt:7 W"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/V.java", "getName", 6, &["/p/U.kt"]),
+            ["/p/U.kt:6 R"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/V.java", "isOn", 7, &["/p/U.kt"]),
+            ["/p/U.kt:8 R", "/p/U.kt:9 R", "/p/U.kt:10 R"],
+            "a reference to the getter itself reads"
+        );
+    }
+
+    #[test]
+    fn a_java_field_beats_a_getter_of_the_same_property_name() {
+        // review minor 3: Kotlin reads `x.foo` as the public field when there is one
+        let (i, t) = project(&[
+            (
+                "/p/F.java",
+                "package a;\npublic class F {\n    public int foo;\n    public int getFoo() { return foo; }\n}\n",
+            ),
+            ("/p/U.kt", "package a\nfun f(x: F) = x.foo\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "foo", 1), "/p/F.java:3");
+    }
+
+    #[test]
+    fn a_prefix_increment_on_a_call_chain_is_both_and_a_named_argument_is_no_write() {
+        // review minor 3
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/U.kt",
+                "package a\nclass Box(var size: Int)\nclass H(val p: Prefs) { fun p() = p }\nfun f(h: H) {\n    ++h.p().count\n    val b = Box(size = 1)\n    b.size = 2\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getCount", 11, &["/p/U.kt"]),
+            ["/p/U.kt:5 B"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/U.kt", "size", 2, &["/p/U.kt"]),
+            ["/p/U.kt:6 -", "/p/U.kt:7 W"],
+            "a named argument passes a value: neither read nor write of the property"
+        );
+    }
+
+    #[test]
+    fn property_syntax_on_an_unknown_receiver_needs_the_class_named_in_the_file() {
+        // review minor 4
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/T.kt",
+                "package a\nclass T {\n    val p = make()\n    fun f() {\n        every { p.pendingAttempt = any() } answers { 2 }\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert!(tagged(&r, "/p/Prefs.java", "setPendingAttempt", 4, &["/p/T.kt"]).is_empty());
     }
 
     #[test]
