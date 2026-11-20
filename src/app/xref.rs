@@ -309,6 +309,8 @@ fn uses_in_files(
         .collect();
     // a name that is not one plain word (a backticked name) cannot be looked up: read every file
     let plain = names.iter().all(|n| crate::words::is_word(n));
+    // words read for this project only: a project opened meanwhile has its own index
+    let project = s.words.project();
     let (mut next, mut ready) = (0, VecDeque::new());
     loop {
         if stale() {
@@ -322,32 +324,33 @@ fn uses_in_files(
                 .iter()
                 .map(|f| (!texts.open.contains_key(f)).then(|| stamp(f)).flatten())
                 .collect();
-            let skip: Vec<bool> = if plain {
-                let mut i = s.words.lock();
-                let w = i.words();
-                let ids = w.ids_of(&names);
-                files[next..end]
-                    .iter()
-                    .zip(&stamps)
-                    .map(|(f, st)| {
-                        st.as_ref()
-                            .is_some_and(|(st, _)| w.spells(f, st, &ids) == Some(false))
-                    })
-                    .collect()
-            } else {
-                vec![false; end - next]
+            // the index thread may hold the words (a chunk, a save): then these files are read
+            let held = plain.then(|| s.words.try_lock()).flatten();
+            let skip: Vec<bool> = match held {
+                Some(mut i) => {
+                    let w = i.words();
+                    let ids = w.ids_of(&names);
+                    files[next..end]
+                        .iter()
+                        .zip(&stamps)
+                        .map(|(f, st)| {
+                            st.as_ref()
+                                .is_some_and(|(st, _)| w.spells(f, st, &ids) == Some(false))
+                        })
+                        .collect()
+                }
+                None => vec![false; end - next],
             };
             for ((f, on_disk), skip) in files[next..end].iter().zip(stamps).zip(skip) {
                 if skip {
                     continue;
                 }
-                let Some(t) = texts.read(f) else { continue };
+                // read now, after its stamp: a copy read ahead earlier may be older
+                let Some(t) = texts.read_fresh(f) else {
+                    continue;
+                };
                 if let Some((st, trusted)) = on_disk {
-                    let words: Vec<&str> = words_of(&t).into_iter().collect();
-                    s.words
-                        .lock()
-                        .words()
-                        .set_words(f, Some(st), trusted, &words);
+                    keep_words(s, project, f, st, trusted, &t);
                 }
                 if names.iter().any(|n| t.contains(n.as_str())) {
                     ready.push_back((f, t));
@@ -377,6 +380,17 @@ fn uses_in_files(
         s.read_missed(texts, cache);
         s.serve_waiting();
         std::thread::yield_now();
+    }
+}
+
+/// Puts the words of file `f` (read at stamp `st`) in the word index, when it is still for
+/// `project` and the index thread does not hold it now (the next search reads the file again).
+fn keep_words(s: &State, project: u64, f: &Path, st: Stamp, trusted: bool, text: &str) {
+    let words: Vec<&str> = words_of(text).into_iter().collect();
+    if let Some(mut i) = s.words.try_lock()
+        && s.words.project() == project
+    {
+        i.words().set_words(f, Some(st), trusted, &words);
     }
 }
 
@@ -2155,9 +2169,15 @@ mod tests {
             }
         };
         let first = Arc::new(WordIndex::new(Some(cache.clone()), Arc::new(|| false)));
+        let hold = || crate::words::LONGEST_HOLD.swap(0, std::sync::atomic::Ordering::Relaxed);
+        hold();
         let t = Instant::now();
         first.open(&root, code.clone());
         ready(&first);
+        println!(
+            "longest lock hold, first build and save: {:.1} ms",
+            hold() as f64 / 1000.0
+        );
         println!(
             "word index first build: {:?} ({} code files)",
             t.elapsed(),
@@ -2177,12 +2197,26 @@ mod tests {
         );
         let words = Arc::new(WordIndex::new(Some(cache.clone()), Arc::new(|| false)));
         let t = Instant::now();
-        words.open(&root, code);
+        words.open(&root, code.clone());
         ready(&words);
         println!(
             "word index reopen: {:?} (files read again: {})",
             t.elapsed(),
             words.lock().read
+        );
+        // a branch checkout that changes 500 files
+        hold();
+        let n = 500.min(code.len());
+        let before = words.lock().read;
+        let t = Instant::now();
+        words.changed(code[..n].to_vec());
+        while words.lock().read < before + n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!(
+            "{n} changed files read again: {:?}, longest lock hold {:.1} ms",
+            t.elapsed(),
+            hold() as f64 / 1000.0
         );
         let text = std::fs::read_to_string(&file).unwrap();
         let at = crate::kotlin::scan_file(&file, &text)
@@ -2221,5 +2255,103 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// The uses of class `A` (declared in `A.kt` of `dir`) in `files`, by file name.
+    fn uses_of_class_a(s: &State, texts: &Texts, dir: &Path, files: &[PathBuf]) -> Vec<String> {
+        let a = dir.join("A.kt");
+        let at = std::fs::read_to_string(&a)
+            .unwrap()
+            .find("class A")
+            .unwrap()
+            + 6;
+        let mut found = Vec::new();
+        uses_in_files(
+            s,
+            texts,
+            &Cache::default(),
+            &|| false,
+            files,
+            &[(a, at)],
+            |f, _, _, _, _| found.push(f.file_name().unwrap().to_string_lossy().into_owned()),
+        );
+        found
+    }
+
+    #[test]
+    fn a_file_read_ahead_before_it_changed_never_gives_the_index_old_words() {
+        // review r2 m6: the index keeps words with the stamp they were read at
+        let (dir, shared, words) = disk_project(
+            "ahead",
+            &[
+                ("A.kt", "package a\nclass A\n"),
+                ("V.kt", "package a\nfun yy(x: Int) = 2\n"),
+            ],
+        );
+        let v = dir.join("V.kt");
+        let files = vec![dir.join("A.kt"), v.clone()];
+        let s = State::new(shared, None, words);
+        let texts = Texts::new(HashMap::new());
+        texts.read_ahead([v.as_path()]);
+        std::fs::write(&v, "package a\nfun yy(x: A) = 2\n").unwrap();
+        let back = std::time::SystemTime::now() - Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&v)
+            .unwrap()
+            .set_modified(back)
+            .unwrap();
+        let first = uses_of_class_a(&s, &texts, &dir, &files);
+        let again = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first, ["V.kt"], "the search reads the file as it is now");
+        assert_eq!(again, ["V.kt"], "and the index did not keep its old words");
+    }
+
+    #[test]
+    fn a_search_of_the_old_project_puts_nothing_in_the_new_ones_index() {
+        // review r2 m4
+        let (dir, shared, words) = disk_project("old-search", &[("A.kt", "package a\nclass A\n")]);
+        let s = State::new(shared, None, words.clone());
+        let project = words.project();
+        words.open(&dir.join("other"), Vec::new());
+        let v = dir.join("A.kt");
+        let (st, trusted) = stamp(&v).unwrap();
+        keep_words(&s, project, &v, st, trusted, "package a\nclass A\n");
+        let kept = words.lock().words().stamp(&v).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!kept, "an old search's file is not put in");
+    }
+
+    #[test]
+    fn a_search_does_not_wait_while_the_word_index_is_held() {
+        // review r2 m2: a save or a chunk holding the index lock never stalls Find usages
+        let (dir, shared, words) = disk_project(
+            "held",
+            &[
+                ("A.kt", "package a\nclass A\n"),
+                ("V.kt", "package a\nfun yy(x: A) = 2\n"),
+            ],
+        );
+        let files = vec![dir.join("A.kt"), dir.join("V.kt")];
+        let s = State::new(shared, None, words.clone());
+        let (tx, rx) = channel();
+        let w = words.clone();
+        let holder = std::thread::spawn(move || {
+            let g = w.lock();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(g);
+        });
+        rx.recv().unwrap();
+        let t = Instant::now();
+        let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
+        let status = words.status();
+        let took = t.elapsed();
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, ["V.kt"]);
+        assert_eq!(status, None);
+        assert!(took < Duration::from_millis(1000), "waited {took:?}");
     }
 }

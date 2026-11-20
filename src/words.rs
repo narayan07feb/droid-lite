@@ -84,9 +84,106 @@ impl Words {
 
     /// Puts `path` in with its `words` ([`words_of`] its text, split before taking a lock).
     pub fn set_words(&mut self, path: &Path, stamp: Option<Stamp>, trusted: bool, words: &[&str]) {
-        let mut ids: Vec<u32> = words.iter().map(|w| self.intern(w)).collect();
-        ids.sort_unstable();
-        self.put(path, stamp, trusted, ids.into());
+        self.put_batch(&[(path, Some((stamp, trusted, words)))]);
+    }
+
+    /// Puts each file of `batch` in (replacing what it had) or takes it out: each touched word's
+    /// file list is filtered and extended once for the whole batch, not once per file.
+    pub fn put_batch(&mut self, batch: &[Batched]) {
+        let mut gone: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (path, _) in batch {
+            let Some(id) = self.by_path.remove(*path) else {
+                continue;
+            };
+            if let Some(f) = self.files[id as usize].take() {
+                for &w in f.words.iter() {
+                    gone.entry(w).or_default().push(id);
+                }
+            }
+            self.free.push(id);
+        }
+        for (w, mut ids) in gone {
+            let p = &mut self.postings[w as usize];
+            if ids.len() <= FEW {
+                for id in ids {
+                    if let Ok(at) = p.binary_search(&id) {
+                        p.remove(at);
+                    }
+                }
+            } else {
+                ids.sort_unstable();
+                p.retain(|f| ids.binary_search(f).is_err());
+            }
+        }
+        let mut added: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (path, put) in batch {
+            let Some((stamp, trusted, words)) = put else {
+                continue;
+            };
+            let mut ids: Vec<u32> = words.iter().map(|w| self.intern(w)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let id = self.free.pop().unwrap_or(self.files.len() as u32);
+            for &w in &ids {
+                added.entry(w).or_default().push(id);
+            }
+            let entry = FileWords {
+                path: path.to_path_buf(),
+                stamp: *stamp,
+                trusted: *trusted,
+                words: ids.into(),
+            };
+            match self.files.get_mut(id as usize) {
+                Some(slot) => *slot = Some(entry),
+                None => self.files.push(Some(entry)),
+            }
+            self.by_path.insert(path.to_path_buf(), id);
+        }
+        for (w, ids) in added {
+            let p = &mut self.postings[w as usize];
+            if ids.len() <= FEW {
+                for id in ids {
+                    if let Err(at) = p.binary_search(&id) {
+                        p.insert(at, id);
+                    }
+                }
+            } else {
+                merge(p, ids);
+            }
+        }
+    }
+
+    /// How many words no file spells any more.
+    fn dead(&self) -> usize {
+        self.postings.iter().filter(|p| p.is_empty()).count()
+    }
+
+    /// Drops the words no file spells any more (their ids are given again from 0).
+    fn compact(&mut self) {
+        let mut map = vec![u32::MAX; self.names.len()];
+        let (mut names, mut postings) = (Vec::new(), Vec::new());
+        for (old, (n, p)) in self
+            .names
+            .drain(..)
+            .zip(self.postings.drain(..))
+            .enumerate()
+        {
+            if !p.is_empty() {
+                map[old] = names.len() as u32;
+                names.push(n);
+                postings.push(p);
+            }
+        }
+        // the map keeps the order: a file's sorted ids stay sorted
+        for f in self.files.iter_mut().flatten() {
+            f.words = f.words.iter().map(|&w| map[w as usize]).collect();
+        }
+        self.ids = names
+            .iter()
+            .enumerate()
+            .map(|(k, n)| (n.clone(), k as u32))
+            .collect();
+        (self.names, self.postings) = (names, postings);
     }
 
     /// The ids of `names` that some file spells (a name never seen is in no file). For
@@ -109,8 +206,8 @@ impl Words {
         id
     }
 
+    /// Puts a file read from a saved copy in (each path once, in order: ids grow).
     fn put(&mut self, path: &Path, stamp: Option<Stamp>, trusted: bool, words: Box<[u32]>) {
-        self.remove(path);
         let id = self.free.pop().unwrap_or(self.files.len() as u32);
         for &w in words.iter() {
             let p = &mut self.postings[w as usize];
@@ -132,19 +229,9 @@ impl Words {
     }
 
     /// Takes `path` out.
+    #[cfg(test)]
     pub fn remove(&mut self, path: &Path) {
-        let Some(id) = self.by_path.remove(path) else {
-            return;
-        };
-        if let Some(f) = self.files[id as usize].take() {
-            for &w in f.words.iter() {
-                let p = &mut self.postings[w as usize];
-                if let Ok(at) = p.binary_search(&id) {
-                    p.remove(at);
-                }
-            }
-        }
-        self.free.push(id);
+        self.put_batch(&[(path, None)]);
     }
 
     /// The stamp `path` was read with and whether it can be trusted; `None` when not indexed.
@@ -248,12 +335,23 @@ enum Msg {
 /// file is in, a search reads it ([`Words::spells`] says `None`), so a search is never wrong,
 /// only slower. While mac-guard says memory is critical, reading waits.
 pub struct WordIndex {
-    shared: Arc<Mutex<Inner>>,
+    shared: Arc<Shared>,
     tx: Mutex<Option<Sender<Msg>>>,
     /// Says whether memory is critical now (mac-guard's status; tests set their own).
     critical: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where saved copies go; `None` saves nothing.
     dir: Option<PathBuf>,
+}
+
+/// What the window, the searches and the index thread share. The words have their own lock;
+/// how far the index is and which project it is for are read without it, so a search or the
+/// status line never waits for a chunk or a save.
+#[derive(Default)]
+struct Shared {
+    inner: Mutex<Inner>,
+    progress: Mutex<Option<Progress>>,
+    /// Counts opened projects: words read for an older one are dropped.
+    project: AtomicU64,
 }
 
 #[derive(Default)]
@@ -262,11 +360,9 @@ pub struct Inner {
     /// Files read from disk so far (tests count them).
     #[cfg(test)]
     pub read: usize,
-    progress: Option<Progress>,
-    /// Counts opened projects: a chunk read for an older one is dropped.
-    project: u64,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -282,6 +378,11 @@ const MEMORY_CHECK: Duration = Duration::from_secs(2);
 const SAVE_AFTER: Duration = Duration::from_secs(30);
 /// Saved copies kept per project (the newest commits).
 const KEEP: usize = 3;
+/// The most all saved copies may take on disk; the oldest go first.
+const CAP: u64 = 200 << 20;
+
+/// The longest the index thread held the words' lock, in microseconds (a chunk or a save).
+pub static LONGEST_HOLD: AtomicU64 = AtomicU64::new(0);
 
 impl Default for WordIndex {
     fn default() -> Self {
@@ -292,6 +393,18 @@ impl Default for WordIndex {
 /// Whether mac-guard says memory is critical now.
 fn memory_critical() -> bool {
     crate::preview::room().contains("memory is critical")
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set_progress(&self, p: Option<Progress>) {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+    fn is(&self, project: u64) -> bool {
+        self.project.load(Ordering::SeqCst) == project
+    }
 }
 
 impl WordIndex {
@@ -329,13 +442,10 @@ impl WordIndex {
 
     /// Starts the index of the project at `root` with its code files (the old one is dropped).
     pub fn open(&self, root: &Path, files: Vec<PathBuf>) {
-        let (old, project) = {
-            let mut i = self.lock();
-            i.project += 1;
-            i.progress = Some(Progress::Loading);
-            (std::mem::take(&mut i.words), i.project)
-        };
-        drop(old); // freeing a big index does not hold the lock (the window takes it)
+        let project = self.shared.project.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.set_progress(Some(Progress::Loading));
+        let old = std::mem::take(&mut self.lock().words);
+        drop(old); // freeing a big index does not hold the lock
         self.send(Msg::Open {
             root: root.to_path_buf(),
             files,
@@ -345,12 +455,9 @@ impl WordIndex {
 
     /// Drops the index (another project opens, or none).
     pub fn close(&self) {
-        let old = {
-            let mut i = self.lock();
-            i.project += 1;
-            i.progress = None;
-            std::mem::take(&mut i.words)
-        };
+        self.shared.project.fetch_add(1, Ordering::SeqCst);
+        self.shared.set_progress(None);
+        let old = std::mem::take(&mut self.lock().words);
         drop(old);
         if self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             self.send(Msg::Close);
@@ -359,17 +466,37 @@ impl WordIndex {
 
     /// Code files that changed on disk (a save, another editor, a branch checkout): read again.
     pub fn changed(&self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() && self.lock().progress.is_some() {
+        if !paths.is_empty() && self.progress() != Progress::Idle {
             self.send(Msg::Changed(paths));
         }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.lock()
+    }
+
+    /// The words, unless the index thread holds them now (a chunk or a save): a search then
+    /// reads the files instead of waiting.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Inner>> {
+        match self.shared.inner.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Which opened project the words are for ([`WordIndex::open`] counts them).
+    pub fn project(&self) -> u64 {
+        self.shared.project.load(Ordering::SeqCst)
     }
 
     pub fn progress(&self) -> Progress {
-        self.lock().progress.clone().unwrap_or(Progress::Idle)
+        let p = self
+            .shared
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        p.clone().unwrap_or(Progress::Idle)
     }
 
     /// What a search should say while the index is not ready (`None` when it is, or no project).
@@ -401,14 +528,18 @@ fn below_the_editor() {
     }
 }
 
+/// Notes how long the words' lock was held since `t`.
+fn held(t: Instant) {
+    LONGEST_HOLD.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
 /// The word index thread: one project at a time; a newer message wins over the work at hand.
 fn run(
     rx: Receiver<Msg>,
-    shared: Arc<Mutex<Inner>>,
+    shared: Arc<Shared>,
     critical: Arc<dyn Fn() -> bool + Send + Sync>,
     dir: Option<PathBuf>,
 ) {
-    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
     let mut next: Option<Msg> = None;
     let mut root: Option<PathBuf> = None;
     let mut todo: Vec<PathBuf> = Vec::new();
@@ -445,25 +576,25 @@ fn run(
                 project: p,
             }) => {
                 project = p;
-                if lock().project != project {
+                if !shared.is(project) {
                     continue; // a newer project is on its way
                 }
                 let kept = dir.as_deref().and_then(|d| load_copy(d, &r, &files));
-                let mut i = lock();
-                if i.project != project {
+                let (words, left) = kept.unwrap_or_else(|| (Words::default(), files));
+                let mut i = shared.lock();
+                if !shared.is(project) {
                     continue;
                 }
-                let (words, left) = kept.unwrap_or_else(|| (Words::default(), files));
                 let old = std::mem::replace(&mut i.words, words);
+                drop(i);
+                drop(old);
                 total = left.len();
                 building = total > 0;
-                i.progress = Some(if building {
+                shared.set_progress(Some(if building {
                     Progress::Reading { done: 0, total }
                 } else {
                     Progress::Ready
-                });
-                drop(i);
-                drop(old);
+                }));
                 todo = left;
                 todo.reverse(); // taken from the end: in file order
                 root = Some(r);
@@ -496,8 +627,8 @@ fn run(
             checked = Instant::now();
             if critical() {
                 let done = total - todo.len().min(total);
-                if building {
-                    lock().progress = Some(Progress::Paused { done, total });
+                if building && shared.is(project) {
+                    shared.set_progress(Some(Progress::Paused { done, total }));
                 }
                 match rx.recv_timeout(MEMORY_CHECK) {
                     Ok(m) => next = Some(m),
@@ -508,7 +639,7 @@ fn run(
                 continue;
             }
         }
-        // a chunk: read without the lock, put in under it
+        // a chunk: read and split into words without the lock, put in under it in one batch
         let take = todo.len().min(CHUNK);
         let chunk: Vec<PathBuf> = todo.split_off(todo.len() - take);
         let read: Vec<ReadFile> = chunk
@@ -521,7 +652,6 @@ fn run(
                 (p, got)
             })
             .collect();
-        // split into words before the lock: only the lookups and the lists are under it
         let split: Vec<Option<Vec<&str>>> = read
             .iter()
             .map(|(_, got)| {
@@ -529,28 +659,34 @@ fn run(
                     .map(|(_, _, text)| words_of(text).into_iter().collect())
             })
             .collect();
-        let mut i = lock();
-        if i.project != project {
+        let batch: Vec<Batched> = read
+            .iter()
+            .zip(&split)
+            .map(|((p, got), words)| {
+                let put = match (got, words) {
+                    (Some((st, trusted, _)), Some(w)) => Some((Some(*st), *trusted, w.as_slice())),
+                    _ => None,
+                };
+                (p.as_path(), put)
+            })
+            .collect();
+        let mut i = shared.lock();
+        if !shared.is(project) {
             todo.clear();
             continue;
         }
+        let t = Instant::now();
         #[cfg(test)]
         {
-            i.read += split.len();
+            i.read += batch.len();
         }
-        for ((p, got), words) in read.iter().zip(&split) {
-            match (got, words) {
-                (Some((st, trusted, _)), Some(words)) => {
-                    i.words.set_words(p, Some(*st), *trusted, words)
-                }
-                _ => i.words.remove(p),
-            }
-        }
+        i.words.put_batch(&batch);
+        held(t);
+        drop(i);
         if building && !todo.is_empty() {
             let done = total - todo.len();
-            i.progress = Some(Progress::Reading { done, total });
+            shared.set_progress(Some(Progress::Reading { done, total }));
         }
-        drop(i);
         dirty = true;
         if todo.is_empty() && building {
             building = false;
@@ -559,13 +695,48 @@ fn run(
                 save_copy(dir.as_deref(), r, &shared, project);
             }
             dirty = false;
-            let mut i = lock();
-            if i.project == project {
-                i.progress = Some(Progress::Ready);
+            if shared.is(project) {
+                shared.set_progress(Some(Progress::Ready));
             }
         }
     }
 }
+
+/// Merges the file ids `new` into the sorted list `p` (new files take the highest ids, so
+/// most of the time they just go on the end).
+fn merge(p: &mut Vec<u32>, mut new: Vec<u32>) {
+    new.sort_unstable();
+    new.dedup();
+    if p.last().is_none_or(|&l| l < new[0]) {
+        p.extend(new);
+        return;
+    }
+    let old = std::mem::take(p);
+    p.reserve(old.len() + new.len());
+    let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x < y => a.next(),
+            (Some(x), Some(y)) if x > y => b.next(),
+            (Some(_), Some(_)) => {
+                b.next();
+                a.next()
+            }
+            (Some(_), None) => a.next(),
+            (None, Some(_)) => b.next(),
+            (None, None) => break,
+        };
+        p.extend(next);
+    }
+}
+
+/// Up to this many files of a batch touching one word go in or out one by one (a binary
+/// search each); more are merged with one pass over the word's file list.
+const FEW: usize = 4;
+
+/// One file of a batch: its path and, when it is to be put in (`None`: taken out), its stamp,
+/// whether that tells a later change, and its words.
+pub type Batched<'a> = (&'a Path, Option<(Option<Stamp>, bool, &'a [&'a str])>);
 
 /// The saved copy for `root` (its commit's, else the newest), with the files of `files` whose
 /// stamp on disk is the saved one; the rest are returned to be read. Files that are no longer
@@ -573,19 +744,21 @@ fn run(
 fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<PathBuf>)> {
     let head = crate::git::head_sha(root).unwrap_or_default();
     let exact = cache_file(dir, root, &head);
-    let candidates = std::iter::once(exact).chain(saved_of(dir, root));
-    let (r, _, mut words) = candidates
+    let others = saved_of(dir, root).into_iter().filter(|f| *f != exact);
+    let (_, _, mut words) = std::iter::once(exact.clone())
+        .chain(others)
         .filter_map(|f| load(&f))
         .find(|(r, _, _)| r == root)?;
-    debug_assert_eq!(r, root);
-    let mut left = Vec::new();
     let want: std::collections::HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
-    let saved: Vec<PathBuf> = words.by_path.keys().cloned().collect();
-    for p in saved {
-        if !want.contains(p.as_path()) {
-            words.remove(&p);
-        }
-    }
+    let gone: Vec<PathBuf> = words
+        .by_path
+        .keys()
+        .filter(|p| !want.contains(p.as_path()))
+        .cloned()
+        .collect();
+    let gone: Vec<Batched> = gone.iter().map(|p| (p.as_path(), None)).collect();
+    words.put_batch(&gone);
+    let mut left = Vec::new();
     for p in files {
         let now = disk_stamp(p);
         let same = match (words.stamp(p), &now) {
@@ -599,18 +772,25 @@ fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<P
     Some((words, left))
 }
 
-/// Saves the index of `root` as its commit's copy (older copies past [`KEEP`] go).
-fn save_copy(dir: Option<&Path>, root: &Path, shared: &Mutex<Inner>, project: u64) {
+/// Saves the index of `root` as its commit's copy (older copies past [`KEEP`] go). Under the
+/// lock only the copy into memory is made (with the words no file spells any more dropped
+/// first when they are many); the disk is written after it is let go.
+fn save_copy(dir: Option<&Path>, root: &Path, shared: &Shared, project: u64) {
     let Some(dir) = dir else { return };
     let head = crate::git::head_sha(root).unwrap_or_default();
     let file = cache_file(dir, root, &head);
-    // only the copy into memory holds the lock; the disk is written after it is let go
     let bytes = {
-        let i = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if i.project != project {
+        let mut i = shared.lock();
+        if !shared.is(project) {
             return;
         }
-        encode(root, &head, &i.words)
+        let t = Instant::now();
+        if i.words.dead() * 4 > i.words.names.len() {
+            i.words.compact();
+        }
+        let b = encode(root, &head, &i.words);
+        held(t);
+        b
     };
     if let Err(e) = write_file(&file, &bytes) {
         eprintln!("droid-lite: the word index was not saved: {e}");
@@ -619,22 +799,21 @@ fn save_copy(dir: Option<&Path>, root: &Path, shared: &Mutex<Inner>, project: u6
     for old in saved_of(dir, root).into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(old);
     }
-    prune(dir, SystemTime::now());
+    prune(dir, SystemTime::now(), CAP);
 }
 
 /// How long a saved copy of a project not opened since is kept.
 const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// Removes copies (of any project) not written for [`STALE`] and copies left half written by
-/// a crash (`.tmp…` older than a day).
-fn prune(dir: &Path, now: SystemTime) {
+/// Removes copies (of any project) not written for [`STALE`], copies left half written by a
+/// crash (`.tmp…` older than a day), and the oldest copies past `cap` bytes in all.
+fn prune(dir: &Path, now: SystemTime, cap: u64) {
+    let mut kept: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let age = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok());
+        let Ok(meta) = e.metadata() else { continue };
+        let time = meta.modified().ok();
+        let age = time.and_then(|t| now.duration_since(t).ok());
         let old = match name.rsplit_once('.') {
             Some((_, "words")) => age.is_some_and(|a| a > STALE),
             Some((_, ext)) if ext.starts_with("tmp") => {
@@ -644,6 +823,16 @@ fn prune(dir: &Path, now: SystemTime) {
         };
         if old {
             let _ = std::fs::remove_file(e.path());
+        } else if name.ends_with(".words") {
+            kept.push((time.unwrap_or(UNIX_EPOCH), meta.len(), e.path()));
+        }
+    }
+    kept.sort_by_key(|k| std::cmp::Reverse(k.0));
+    let mut total = 0;
+    for (_, size, p) in kept {
+        total += size;
+        if total > cap {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
@@ -681,7 +870,8 @@ pub fn cache_file(dir: &Path, root: &Path, head: &str) -> PathBuf {
 
 /// Saves `words` of `root` at `head` to `file` (written aside, then moved over).
 #[cfg(test)]
-pub fn save(file: &Path, root: &Path, head: &str, words: &Words) -> std::io::Result<()> {
+pub fn save(file: &Path, root: &Path, head: &str, words: &mut Words) -> std::io::Result<()> {
+    words.compact();
     write_file(file, &encode(root, head, words))
 }
 
@@ -948,7 +1138,7 @@ mod tests {
         w.set(Path::new("/p/A.kt"), Some(st), true, "alpha beta");
         w.set(Path::new("/p/B.kt"), None, false, "beta gamma");
         let file = cache_file(&dir, Path::new("/p"), "abc");
-        save(&file, Path::new("/p"), "abc", &w).unwrap();
+        save(&file, Path::new("/p"), "abc", &mut w).unwrap();
         let (root, head, back) = load(&file).unwrap();
         assert_eq!((root, head.as_str()), (PathBuf::from("/p"), "abc"));
         assert_eq!(files(&back, "beta"), ["/p/A.kt", "/p/B.kt"]);
@@ -1148,7 +1338,7 @@ mod tests {
         let mut w = Words::default();
         w.set(Path::new("/p/A.kt"), None, true, "alpha beta gamma");
         let file = cache_file(&dir, Path::new("/p"), "abc");
-        save(&file, Path::new("/p"), "abc", &w).unwrap();
+        save(&file, Path::new("/p"), "abc", &mut w).unwrap();
         let mut bytes = std::fs::read(&file).unwrap();
         assert!(load(&file).is_some());
         // the last word id of the file: a flipped bit would drop or change a word
@@ -1195,8 +1385,126 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
-        prune(&dir, now);
+        prune(&dir, now, u64::MAX);
         assert_eq!(names(&dir), ["b.tmp9", "new.words"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_of_changed_files_gives_the_same_index_as_one_at_a_time() {
+        // review r2 m2: a checkout's many files go in with one pass over each word's list
+        let texts: Vec<(String, String)> = (0..40)
+            .map(|k| {
+                (
+                    format!("/p/F{k}.kt"),
+                    format!("val common = {k} // w{k} w{}", k % 3),
+                )
+            })
+            .collect();
+        let mut one = Words::default();
+        let mut batch = Words::default();
+        for (p, t) in &texts {
+            one.set(Path::new(p), None, true, t);
+            batch.set(Path::new(p), None, true, t);
+        }
+        // half of them change, two are gone
+        let changed: Vec<(String, Option<String>)> = (0..20)
+            .map(|k| {
+                let p = format!("/p/F{}.kt", k * 2);
+                (
+                    p,
+                    (k % 10 != 0).then(|| format!("val other = {k} // w{}", k % 4)),
+                )
+            })
+            .collect();
+        for (p, t) in &changed {
+            match t {
+                Some(t) => one.set(Path::new(p), None, true, t),
+                None => one.remove(Path::new(p)),
+            }
+        }
+        let split: Vec<(&Path, Option<Vec<&str>>)> = changed
+            .iter()
+            .map(|(p, t)| {
+                (
+                    Path::new(p.as_str()),
+                    t.as_ref().map(|t| words_of(t).into_iter().collect()),
+                )
+            })
+            .collect();
+        let items: Vec<Batched> = split
+            .iter()
+            .map(|(p, w)| (*p, w.as_ref().map(|w| (None, true, w.as_slice()))))
+            .collect();
+        batch.put_batch(&items);
+        for word in ["common", "other", "w0", "w1", "w2", "w3", "val"] {
+            let mut a: Vec<_> = one.files_with(word).collect();
+            let mut b: Vec<_> = batch.files_with(word).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{word}");
+        }
+        assert_eq!(one.len(), batch.len());
+        assert!(
+            batch
+                .postings
+                .iter()
+                .all(|p| p.windows(2).all(|w| w[0] < w[1])),
+            "each word's files stay sorted (lookups search them)"
+        );
+    }
+
+    #[test]
+    fn a_save_drops_words_no_file_spells_any_more() {
+        // review r2 m3
+        let dir = std::env::temp_dir().join(format!("dl-words-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = Words::default();
+        let many: String = (0..100).map(|k| format!("gone{k} ")).collect();
+        w.set(Path::new("/p/A.kt"), None, true, &many);
+        w.set(Path::new("/p/A.kt"), None, true, "kept alpha");
+        w.set(Path::new("/p/B.kt"), None, true, "alpha beta");
+        let file = cache_file(&dir, Path::new("/p"), "abc");
+        save(&file, Path::new("/p"), "abc", &mut w).unwrap();
+        let (_, _, back) = load(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.names.len(), 3, "only kept, alpha and beta");
+        let mut a: Vec<_> = back.files_with("alpha").collect();
+        a.sort();
+        assert_eq!(a, [Path::new("/p/A.kt"), Path::new("/p/B.kt")]);
+        assert_eq!(
+            back.files_with("beta").collect::<Vec<_>>(),
+            [Path::new("/p/B.kt")]
+        );
+        assert!(back.files_with("gone1").next().is_none());
+    }
+
+    #[test]
+    fn saved_copies_past_the_size_cap_go_oldest_first() {
+        // review r2 m3
+        let dir = std::env::temp_dir().join(format!("dl-words-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        for (n, hours) in [("a.words", 3), ("b.words", 2), ("c.words", 1)] {
+            let p = dir.join(n);
+            std::fs::write(&p, vec![0u8; 400]).unwrap();
+            let t = now - Duration::from_secs(hours * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        prune(&dir, now, 900);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["b.words", "c.words"]);
     }
 }
