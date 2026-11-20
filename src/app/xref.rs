@@ -302,11 +302,8 @@ fn uses_in_files(
     decls: &[DeclRef],
     mut hit: impl FnMut(&Path, &str, usize, usize, Option<Access>),
 ) -> Option<()> {
-    let names: Vec<String> = s
-        .resolve(texts, cache, |r| r.names_of(decls))
-        .into_iter()
-        .flatten()
-        .collect();
+    let spellings = s.resolve(texts, cache, |r| r.names_of(decls));
+    let names: Vec<String> = spellings.iter().flatten().cloned().collect();
     // a name that is not one plain word (a backticked name) cannot be looked up: read every file
     let plain = names.iter().all(|n| crate::words::is_word(n));
     // words read for this project only: a project opened meanwhile has its own index
@@ -324,32 +321,32 @@ fn uses_in_files(
                 .iter()
                 .map(|f| (!texts.open.contains_key(f)).then(|| stamp(f)).flatten())
                 .collect();
-            // the index thread may hold the words (a chunk, a save): then these files are read
-            let held = plain.then(|| s.words.try_lock()).flatten();
-            let skip: Vec<bool> = match held {
+            // what the index knows of each file (`None`: not in, or changed since): the index
+            // thread may hold the words (a chunk, a save), then these files are read
+            let known: Vec<Option<bool>> = match s.words.try_lock() {
                 Some(mut i) => {
                     let w = i.words();
                     let ids = w.ids_of(&names);
                     files[next..end]
                         .iter()
                         .zip(&stamps)
-                        .map(|(f, st)| {
-                            st.as_ref()
-                                .is_some_and(|(st, _)| w.spells(f, st, &ids) == Some(false))
-                        })
+                        .map(|(f, st)| st.as_ref().and_then(|(st, _)| w.spells(f, st, &ids)))
                         .collect()
                 }
-                None => vec![false; end - next],
+                None => vec![None; end - next],
             };
-            for ((f, on_disk), skip) in files[next..end].iter().zip(stamps).zip(skip) {
-                if skip {
+            for ((f, on_disk), known) in files[next..end].iter().zip(stamps).zip(known) {
+                if plain && known == Some(false) {
                     continue;
                 }
                 // read now, after its stamp: a copy read ahead earlier may be older
                 let Some(t) = texts.read_fresh(f) else {
                     continue;
                 };
-                if let Some((st, trusted)) = on_disk {
+                // put in only what the index lacks or holds from before
+                if let Some((st, trusted)) = on_disk
+                    && known.is_none()
+                {
                     keep_words(s, project, f, st, trusted, &t);
                 }
                 if names.iter().any(|n| t.contains(n.as_str())) {
@@ -364,7 +361,7 @@ fn uses_in_files(
         let t = Instant::now();
         s.with(texts, cache, |r| {
             while let Some((f, text)) = ready.pop_front() {
-                let found = r.usages_with_access(decls, f, &text);
+                let found = r.usages_with_access(decls, &spellings, f, &text);
                 if texts.missed() {
                     ready.push_front((f, text));
                     break;
@@ -2353,5 +2350,25 @@ mod tests {
         assert_eq!(found, ["V.kt"]);
         assert_eq!(status, None);
         assert!(took < Duration::from_millis(1000), "waited {took:?}");
+    }
+
+    #[test]
+    fn a_search_puts_only_files_the_index_did_not_hold_as_they_are() {
+        // review r3 minor 4: an indexed file whose stamp still matches is not put in again
+        let (dir, shared, words) = disk_project(
+            "puts",
+            &[
+                ("A.kt", "package a\nclass A\n"),
+                ("V.kt", "package a\nfun yy(x: A) = 2\n"),
+            ],
+        );
+        let files = vec![dir.join("A.kt"), dir.join("V.kt")];
+        let s = State::new(shared, None, words.clone());
+        let before = words.lock().words().puts;
+        let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
+        let puts = words.lock().words().puts - before;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, ["V.kt"]);
+        assert_eq!(puts, 0, "both files were already in, unchanged");
     }
 }
