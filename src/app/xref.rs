@@ -84,64 +84,7 @@ struct Snapshot {
 }
 
 use crate::project::Stamp;
-
-/// A file's [`Stamp`] on disk, and whether it can be trusted to tell a later change: not when the
-/// file was modified within [`RACY`] of now, as a same-size edit in the same tick of a coarse
-/// clock (FAT, exFAT) would keep every time the same (like git's "racily clean").
-fn stamp(p: &Path) -> Option<(Stamp, bool)> {
-    let now = now();
-    let st = crate::project::stamp(&std::fs::metadata(p).ok()?);
-    let trusted = st.1.is_some_and(|t| t + RACY <= now);
-    Some((st, trusted))
-}
-
-/// The coarsest file time a disk may keep (FAT's two seconds).
-const RACY: Duration = Duration::from_secs(2);
-
-/// The wall clock ([`TEST_NOW`] in tests that set it).
-fn now() -> std::time::SystemTime {
-    #[cfg(test)]
-    if let Some(t) = TEST_NOW.get() {
-        return t;
-    }
-    std::time::SystemTime::now()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What [`now`] says on this thread.
-    static TEST_NOW: std::cell::Cell<Option<std::time::SystemTime>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The words a text spells, as 4096 bits (two per word): "maybe" or "no".
-type Spelling = [u64; 64];
-
-fn word_bits(word: &str) -> [usize; 2] {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    word.hash(&mut h);
-    let h = h.finish();
-    [(h % 4096) as usize, ((h >> 32) % 4096) as usize]
-}
-
-fn spelling(text: &str) -> Box<Spelling> {
-    let mut bits = Box::new([0u64; 64]);
-    for w in words_of(text) {
-        for b in word_bits(w) {
-            bits[b / 64] |= 1 << (b % 64);
-        }
-    }
-    bits
-}
-
-/// Whether `bits` may spell `name` (a name that is not one plain word always may).
-fn may_spell(bits: &Spelling, name: &str) -> bool {
-    words_of(name).into_iter().ne([name])
-        || word_bits(name)
-            .iter()
-            .all(|&b| bits[b / 64] & (1 << (b % 64)) != 0)
-}
+use crate::words::{WordIndex, disk_stamp as stamp, words_of};
 
 /// What the worker keeps between tasks.
 pub(super) struct State {
@@ -151,9 +94,9 @@ pub(super) struct State {
     done: RefCell<HashMap<PathBuf, Kept>>,
     /// Counts uses of kept results, so the least recently used one goes first.
     uses: Cell<u64>,
-    /// The names each project file on disk spells, with its size and time then: an unchanged
-    /// file that spells none of the names looked for is not read again.
-    spells: RefCell<HashMap<PathBuf, (Stamp, Box<Spelling>)>>,
+    /// The words each project file on disk spells, with its stamp then: an unchanged file that
+    /// spells none of the names looked for is not read again.
+    words: Arc<WordIndex>,
     ctx: Option<egui::Context>,
     /// How long one chunk may hold the index's read lock.
     budget: Duration,
@@ -190,13 +133,13 @@ struct Kept {
 }
 
 impl State {
-    fn new(index: Shared, ctx: Option<egui::Context>) -> State {
+    fn new(index: Shared, ctx: Option<egui::Context>, words: Arc<WordIndex>) -> State {
         State {
             index,
             graph: RefCell::default(),
             done: RefCell::default(),
             uses: Cell::new(0),
-            spells: RefCell::default(),
+            words,
             ctx,
             budget: CHUNK,
             holds: Cell::new(0),
@@ -270,7 +213,6 @@ impl State {
     /// Drops what the worker kept of the old project (another one opens).
     fn forget(&self) {
         self.done.borrow_mut().clear();
-        self.spells.borrow_mut().clear();
         self.graph.replace(HiltGraph::default());
     }
 
@@ -373,23 +315,29 @@ fn uses_in_files(
         // without the lock: the next files that spell one of the names
         while ready.is_empty() && next < files.len() {
             let end = (next + AHEAD).min(files.len());
-            for f in &files[next..end] {
-                let on_disk = (!texts.open.contains_key(f)).then(|| stamp(f)).flatten();
-                if let Some((st, _)) = &on_disk
-                    && let Some((was, bits)) = s.spells.borrow().get(f)
-                    && was == st
-                    && !names.iter().any(|n| may_spell(bits, n))
-                {
+            // an open tab's text is its own (maybe unsaved): never the index's
+            let stamps: Vec<Option<(Stamp, bool)>> = files[next..end]
+                .iter()
+                .map(|f| (!texts.open.contains_key(f)).then(|| stamp(f)).flatten())
+                .collect();
+            let skip: Vec<bool> = {
+                let mut w = s.words.lock();
+                files[next..end]
+                    .iter()
+                    .zip(&stamps)
+                    .map(|(f, st)| {
+                        st.as_ref()
+                            .is_some_and(|(st, _)| w.words().spells(f, st, &names) == Some(false))
+                    })
+                    .collect()
+            };
+            for ((f, on_disk), skip) in files[next..end].iter().zip(stamps).zip(skip) {
+                if skip {
                     continue;
                 }
                 let Some(t) = texts.read(f) else { continue };
-                match on_disk {
-                    Some((st, true)) => {
-                        s.spells.borrow_mut().insert(f.clone(), (st, spelling(&t)));
-                    }
-                    _ => {
-                        s.spells.borrow_mut().remove(f);
-                    }
+                if let Some((st, trusted)) = on_disk {
+                    s.words.lock().words().set(f, Some(st), trusted, &t);
                 }
                 if names.iter().any(|n| t.contains(n.as_str())) {
                     ready.push_back((f, t));
@@ -438,6 +386,8 @@ fn below_the_editor() {
 /// The handle the editor keeps: sends tasks to the worker thread.
 pub(super) struct Xref {
     tx: Sender<Queued>,
+    /// The project's word index (the worker reads it; the window tells it what changed).
+    pub words: Arc<WordIndex>,
     latest: HashMap<&'static str, Arc<AtomicU64>>,
     seq: u64,
     /// The newest file result, and where the next ones arrive.
@@ -449,14 +399,19 @@ pub(super) struct Xref {
 
 impl Xref {
     pub fn start(index: Shared, ctx: Option<egui::Context>) -> Xref {
+        Xref::start_with(index, ctx, Arc::new(WordIndex::default()))
+    }
+
+    pub fn start_with(index: Shared, ctx: Option<egui::Context>, words: Arc<WordIndex>) -> Xref {
         let (tx, rx) = channel::<Queued>();
+        let w = words.clone();
         let spawned = std::thread::Builder::new()
             .name("droid-lite-xref".into())
             // name resolution recurses through receivers and supertypes
             .stack_size(64 << 20)
             .spawn(move || {
                 below_the_editor();
-                let mut state = State::new(index, ctx);
+                let mut state = State::new(index, ctx, w);
                 state.inbox = Some(rx);
                 while let Some((kind, task)) = state.next(true) {
                     run(&state, kind, task);
@@ -467,6 +422,7 @@ impl Xref {
         }
         Xref {
             tx,
+            words,
             latest: HashMap::new(),
             seq: 0,
             file: None,
@@ -756,13 +712,6 @@ fn key_hash(text: &str, targets: &[((Option<String>, String), usize)]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (text, targets).hash(&mut h);
     h.finish()
-}
-
-/// Each name the text spells (comments and strings too: more is safe).
-fn words_of(text: &str) -> HashSet<&str> {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| w.starts_with(|c: char| c.is_alphabetic() || c == '_'))
-        .collect()
 }
 
 /// A digest of what the index holds for `path`: its package and each declaration's name, place,
@@ -1171,6 +1120,7 @@ mod tests {
 
     use super::*;
     use crate::index::Index;
+    use crate::words::TEST_NOW;
 
     /// The shared index of `files` (path, text) and their texts as open tabs.
     fn project(files: &[(&str, &str)]) -> (Shared, HashMap<PathBuf, Arc<str>>) {
@@ -1259,7 +1209,7 @@ mod tests {
         let (a, u) = ("/p/A.kt", "/p/U.kt");
         let use_a = "package a\nfun zz(x: A) = 1\n";
         let (shared, mut open) = project(&[(a, "package a\nclass A\n"), (u, use_a)]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(
             meaning(&pass(&s, u, 1, &open), &open, u, "A", 1),
             "/p/A.kt:2"
@@ -1283,7 +1233,7 @@ mod tests {
             (a, "package a\nclass A\n"),
             (u, "package a\nfun zz(x: A) = 1\n"),
         ]);
-        let s = State::new(shared, None);
+        let s = State::new(shared, None, Default::default());
         assert_eq!(
             meaning(&pass(&s, u, 1, &open), &open, u, "A", 1),
             "/p/A.kt:2"
@@ -1306,7 +1256,7 @@ mod tests {
             (f, "package b\nclass Foo\n"),
             (u, "package a\nfun zz() = Foo()\n"),
         ]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(meaning(&pass(&s, u, 1, &open), &open, u, "Foo", 1), "-");
         // only the `package` line of the other file changes
         change(&shared, &mut open, f, "package a\nclass Foo\n");
@@ -1338,7 +1288,7 @@ mod tests {
             ("/p/C.kt", "package a\nclass C : M()\n"),
             (u, "package a\nfun zz(c: C) = c.go()\n"),
         ]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(
             meaning(&pass(&s, u, 1, &open), &open, u, "go", 1),
             "/p/Base.kt:3"
@@ -1363,7 +1313,7 @@ mod tests {
             (f, "package a\nclass Foo\n"),
             (u, "package a\nfun zz() = Foo()\n"),
         ]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(
             meaning(&pass(&s, u, 1, &open), &open, u, "Foo", 1),
             "/p/F.kt:2"
@@ -1378,7 +1328,7 @@ mod tests {
     fn a_kept_result_shares_its_names_and_usages_not_a_copy() {
         let u = "/p/U.kt";
         let (shared, open) = project(&[(u, "package a\nclass A\nfun zz(x: A) = 1\n")]);
-        let s = State::new(shared, None);
+        let s = State::new(shared, None, Default::default());
         let (one, two) = (pass(&s, u, 1, &open), pass(&s, u, 2, &open));
         assert!(Arc::ptr_eq(&one.refs, &two.refs));
         assert!(Arc::ptr_eq(&one.usages, &two.usages));
@@ -1527,7 +1477,7 @@ mod tests {
         let holder =
             "package a\nclass Holder @Inject constructor(@Named(\"a\") val value: String)\n";
         let (shared, mut open) = project(&[(m, &module("a")), (h, holder)]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         let links = |x: &FileXref| -> Vec<String> {
             x.hilt
                 .iter()
@@ -1549,7 +1499,7 @@ mod tests {
     fn a_name_declared_later_is_found() {
         let u = "/p/U.kt";
         let (shared, mut open) = project(&[(u, "package a\nfun zz() = Foo()\n")]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(meaning(&pass(&s, u, 1, &open), &open, u, "Foo", 1), "-");
         // an unrelated change keeps the kept result
         change(&shared, &mut open, "/p/B.kt", "package a\nclass Bar\n");
@@ -1574,10 +1524,10 @@ mod tests {
             text.push_str(&format!("fun f{n}(x: A) = x.go()\n"));
         }
         let (shared, open) = project(&[(a, &text)]);
-        let mut long = State::new(shared.clone(), None);
+        let mut long = State::new(shared.clone(), None, Default::default());
         long.budget = Duration::from_secs(60);
         let one = pass(&long, a, 1, &open);
-        let mut short = State::new(shared, None);
+        let mut short = State::new(shared, None, Default::default());
         short.budget = Duration::ZERO;
         let other = pass(&short, a, 1, &open);
         assert_eq!(format!("{:?}", one.refs), format!("{:?}", other.refs));
@@ -1651,7 +1601,7 @@ mod tests {
         let old = "package a\nclass A\n";
         let new = "package a\n// a line typed above\nclass A\n";
         let (shared, mut open) = project(&[(u, old), (v, "package a\nfun yy(x: A) = 2\n")]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         change(&shared, &mut open, u, new);
         // the tab's symbols are still those of the old text (offsets above the typed line)
         let snap = s.snapshot(Path::new("/p"), Path::new(u));
@@ -1687,7 +1637,7 @@ mod tests {
             (u, "package a\nclass A\n"),
             (v, "package a\nfun yy(x: A) = 2\n"),
         ]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         // the tab's text and symbols changed; the index still has the old place of A
         open.insert(PathBuf::from(u), Arc::from(new));
         pass(&s, u, 1, &open);
@@ -1700,7 +1650,7 @@ mod tests {
     fn a_file_added_after_the_pass_started_is_seen_by_the_next_pass() {
         let u = "/p/U.kt";
         let (shared, mut open) = project(&[(u, "package a\nclass A\n")]);
-        let s = State::new(shared.clone(), None);
+        let s = State::new(shared.clone(), None, Default::default());
         let snap = s.snapshot(Path::new("/p"), Path::new(u));
         // created between the file list and the rest of the pass
         change(
@@ -1739,7 +1689,7 @@ mod tests {
             .map(|(p, t)| (p.as_str(), t.as_str()))
             .collect();
         let (shared, open) = project(&files);
-        let s = State::new(shared, None);
+        let s = State::new(shared, None, Default::default());
         for p in &names[..24] {
             pass(&s, p, 1, &open);
         }
@@ -1811,7 +1761,7 @@ mod tests {
         let open: HashMap<PathBuf, Arc<str>> = [(u.clone(), Arc::from(u_text))].into();
         let (inner, path) = (shared.clone(), u.clone());
         let pass = std::thread::spawn(move || {
-            let s = State::new(inner, None);
+            let s = State::new(inner, None, Default::default());
             let snap = Snapshot {
                 generation: s.index.read().generation,
                 files: Arc::new(vec![path.clone()]),
@@ -1896,7 +1846,7 @@ mod tests {
         index.update(&u, "package a\nclass A\n");
         shared.set(index);
         shared.settle();
-        (dir, u, v, State::new(shared, None))
+        (dir, u, v, State::new(shared, None, Default::default()))
     }
 
     fn pass_u(s: &State, root: &Path, u: &Path, text: &str) -> usize {
@@ -1917,12 +1867,9 @@ mod tests {
         uses_of_a(&x.unwrap())
     }
 
-    /// The spelling kept for `v`, by address: a file read again gets a new one.
+    /// The words kept for `v`, by address: a file read again gets new ones.
     fn kept_spelling(s: &State, v: &Path) -> Option<usize> {
-        s.spells
-            .borrow()
-            .get(v)
-            .map(|(_, b)| &**b as *const Spelling as usize)
+        s.words.lock().words().kept(v)
     }
 
     #[test]
@@ -2000,7 +1947,7 @@ mod tests {
             .map(|f| (std::fs::metadata(f).map_or(0, |m| m.len()), f.clone()))
             .collect();
         by_size.sort();
-        let state = State::new(index.clone(), None);
+        let state = State::new(index.clone(), None, Default::default());
         // what the editor does on its thread per request: copy the file list, look a name up
         let t = Instant::now();
         let copy: Vec<PathBuf> = files
@@ -2079,5 +2026,189 @@ mod tests {
             .unwrap();
             eprintln!("  again: {:?}", t.elapsed());
         }
+    }
+
+    /// A project on disk whose files are old enough to be trusted, with its word index read.
+    fn disk_project(name: &str, files: &[(&str, &str)]) -> (PathBuf, Shared, Arc<WordIndex>) {
+        let dir =
+            std::env::temp_dir().join(format!("droid-lite-xref-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut index = Index::default();
+        let mut paths = Vec::new();
+        for (p, t) in files {
+            let p = dir.join(p);
+            std::fs::write(&p, t).unwrap();
+            let back = std::time::SystemTime::now() - Duration::from_secs(10);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(back)
+                .unwrap();
+            index.update(&p, t);
+            paths.push(p);
+        }
+        let shared = Shared::default();
+        shared.set(index);
+        shared.settle();
+        let words = Arc::new(WordIndex::new(None, Arc::new(|| false)));
+        words.open(&dir, paths);
+        let t = Instant::now();
+        while words.progress() != crate::words::Progress::Ready {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the word index is never ready"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (dir, shared, words)
+    }
+
+    #[test]
+    fn find_usages_of_a_java_setter_reads_the_files_that_spell_only_the_kotlin_property() {
+        // edge cases 9 and 10: the word index must give the file that never spells the setter
+        let prefs = "package a;\npublic interface Prefs {\n    String getAttempt();\n    void setAttempt(String v);\n}\n";
+        let sync = "package a\nclass Sync(val prefs: Prefs) {\n    fun run() {\n        prefs.attempt = \"x\"\n        val a = prefs.attempt\n        prefs.attempt += \"y\"\n    }\n}\n";
+        let (dir, shared, words) =
+            disk_project("setter", &[("Prefs.java", prefs), ("Sync.kt", sync)]);
+        let sync_path = dir.join("Sync.kt");
+        assert_eq!(
+            words.lock().words().spells(
+                &sync_path,
+                &stamp(&sync_path).unwrap().0,
+                &["setAttempt".into()]
+            ),
+            Some(false),
+            "the index alone would skip Sync.kt"
+        );
+        let mut x = Xref::start_with(shared, None, words);
+        let target = (dir.join("Prefs.java"), prefs.find("setAttempt").unwrap());
+        let (tx, rx) = channel();
+        x.find_usages("find", target, HashMap::new(), dir.clone(), move |f| {
+            let _ = tx.send(f);
+        });
+        let found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let got: Vec<(String, usize, Option<Access>)> = found
+            .iter()
+            .map(|f| {
+                (
+                    f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    f.line,
+                    f.access,
+                )
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            got,
+            [
+                ("Prefs.java".to_string(), 4, None),
+                ("Sync.kt".to_string(), 4, Some(Access::Write)),
+                ("Sync.kt".to_string(), 6, Some(Access::Both)),
+            ],
+            "the declaration once, the write and the `+=`; the read is the getter's"
+        );
+    }
+
+    /// The word index and Find usages on a real project, read-only:
+    /// `DROID_LITE_BUDGET_PROJECT=<dir> DROID_LITE_BUDGET_FILE=<file under it>
+    /// DROID_LITE_BUDGET_DECL=<name> DROID_LITE_BUDGET_CACHE=<folder>`. Prints the first build,
+    /// the reopen from the saved copy, the index size and each Find usages hit with its tag.
+    #[test]
+    #[ignore]
+    fn usages_budget_on_a_real_project() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let root = PathBuf::from(var("DROID_LITE_BUDGET_PROJECT"));
+        let file = root.join(var("DROID_LITE_BUDGET_FILE"));
+        let decl = var("DROID_LITE_BUDGET_DECL");
+        let cache = PathBuf::from(var("DROID_LITE_BUDGET_CACHE"));
+        let _ = std::fs::remove_dir_all(&cache);
+        let t = Instant::now();
+        let project = crate::project::Project::open(&root);
+        let index = Index::build(&project.files);
+        println!(
+            "open and index: {:?} ({} files)",
+            t.elapsed(),
+            project.files.len()
+        );
+        let code: Vec<PathBuf> = project
+            .files
+            .iter()
+            .filter(|f| crate::project::is_code(f))
+            .cloned()
+            .collect();
+        let ready = |w: &WordIndex| {
+            while w.progress() != crate::words::Progress::Ready {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let first = Arc::new(WordIndex::new(Some(cache.clone()), Arc::new(|| false)));
+        let t = Instant::now();
+        first.open(&root, code.clone());
+        ready(&first);
+        println!(
+            "word index first build: {:?} ({} code files)",
+            t.elapsed(),
+            code.len()
+        );
+        let heap = first.lock().words().heap_bytes();
+        drop(first);
+        let saved: u64 = crate::words::saved_of(&cache, &root)
+            .iter()
+            .filter_map(|f| std::fs::metadata(f).ok())
+            .map(|m| m.len())
+            .sum();
+        println!(
+            "word index: {:.1} MB in memory, {:.1} MB saved",
+            heap as f64 / 1e6,
+            saved as f64 / 1e6
+        );
+        let words = Arc::new(WordIndex::new(Some(cache.clone()), Arc::new(|| false)));
+        let t = Instant::now();
+        words.open(&root, code);
+        ready(&words);
+        println!(
+            "word index reopen: {:?} (files read again: {})",
+            t.elapsed(),
+            words.lock().read
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        let at = crate::kotlin::scan_file(&file, &text)
+            .decls
+            .iter()
+            .find(|d| d.name == decl)
+            .expect("no such declaration")
+            .offset;
+        let shared = Shared::default();
+        shared.set(index);
+        shared.settle();
+        let mut x = Xref::start_with(shared, None, words);
+        for round in ["cold", "warm"] {
+            let (tx, rx) = channel();
+            let t = Instant::now();
+            x.find_usages(
+                "find",
+                (file.clone(), at),
+                HashMap::new(),
+                root.clone(),
+                move |f| {
+                    let _ = tx.send(f);
+                },
+            );
+            let found = rx.recv_timeout(Duration::from_secs(600)).unwrap();
+            println!(
+                "find usages ({round}): {:?}, {} lines",
+                t.elapsed(),
+                found.len()
+            );
+            if round == "warm" {
+                for f in &found {
+                    let rel = f.path.strip_prefix(&root).unwrap_or(&f.path);
+                    println!("  {:?} {}:{}  {}", f.access, rel.display(), f.line, f.text);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

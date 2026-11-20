@@ -29,6 +29,10 @@ impl App {
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
+            // the word index reads them again on its own thread
+            self.xref
+                .words
+                .changed(changed.iter().filter(|p| is_code(p)).cloned().collect());
             if !changed.is_empty() {
                 let (tx, rx) = channel();
                 let c = ctx.clone();

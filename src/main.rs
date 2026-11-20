@@ -38,6 +38,7 @@ mod usage;
 #[cfg(test)]
 mod accuracy;
 mod watch;
+mod words;
 
 fn main() -> eframe::Result {
     // the engine without the window, for the VS Code / Cursor plugin

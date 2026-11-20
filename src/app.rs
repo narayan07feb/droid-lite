@@ -889,6 +889,7 @@ impl App {
         self.recent.clear();
         // nothing the worker was doing for the old project answers here
         self.xref.cancel_all();
+        self.xref.words.close();
         self.find_rx = None;
         self.lsp_found = None;
         self.usages.clear();
@@ -942,6 +943,8 @@ impl App {
             self.index.put(t.path.clone(), t.syms.clone());
         }
         self.branch = branch;
+        let code: Vec<PathBuf> = project.files.iter().filter(|f| is_code(f)).cloned().collect();
+        self.xref.words.open(&project.root, code);
         self.reload_stability(&project, ctx);
         self.watcher = crate::watch::Watcher::start(&project.root, ctx.clone());
         self.status = format!(
@@ -1714,7 +1717,10 @@ impl App {
             .collect();
         let (tx, rx) = channel();
         let c = ctx.clone();
-        self.status = format!("Searching for `{word}`…");
+        self.status = match self.xref.words.status() {
+            Some(why) => format!("Searching for `{word}` ({why})…"),
+            None => format!("Searching for `{word}`…"),
+        };
         self.xref
             .find_usages("find", target, open, root, move |mut found| {
                 // layouts and the manifest name classes
