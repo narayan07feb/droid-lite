@@ -1,0 +1,172 @@
+//! How Kotlin and Java see each other's properties: a Java `getFoo()` / `setFoo(x)` pair is the
+//! Kotlin property `foo`, and a Kotlin property `foo` is `getFoo()` / `setFoo(x)` in Java. Only the
+//! name rules live here; which declarations they apply to is decided by the resolver.
+
+/// How a use touches a property: Kotlin's `x.foo = v` writes it (the Java setter), `x.foo += 1`
+/// and `x.foo++` do both, `Type::foo` (a property reference) may do both, anything else reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Both,
+}
+
+impl Access {
+    /// Whether a use of this kind calls an accessor of `role`.
+    pub fn calls(self, role: Role) -> bool {
+        match self {
+            Access::Both => true,
+            Access::Write => role == Role::Set,
+            Access::Read => role != Role::Set,
+        }
+    }
+}
+
+/// What a Java method is to Kotlin, by its name alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// `getFoo()`: the property `foo`.
+    Get,
+    /// `isFoo()` returning a boolean: the property `isFoo`.
+    Is,
+    /// `setFoo(x)`: writes the property `foo` (or `isFoo` when that getter exists).
+    Set,
+}
+
+/// The role of a Java method named `name` and the property name it gives (for [`Role::Set`],
+/// the plain one: `setFoo` gives `foo`; `isFoo` is tried by the caller too). A prefix followed by
+/// a lower-case letter or nothing (`getfoo`, `get`) is no accessor.
+pub fn java_role(name: &str) -> Option<(Role, String)> {
+    for (prefix, role) in [("get", Role::Get), ("is", Role::Is), ("set", Role::Set)] {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let prop = if role == Role::Is {
+            name.to_string()
+        } else {
+            decapitalize(rest)
+        };
+        return Some((role, prop));
+    }
+    None
+}
+
+/// Kotlin's rule for the property name of a getter's tail: `Foo` is `foo`, `URL` is `url`,
+/// `URLString` is `urlString` (a run of capitals is lowered up to the last one before a
+/// lower-case letter).
+pub fn decapitalize(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let upper = |i: usize| chars.get(i).is_some_and(|c| c.is_ascii_uppercase());
+    if !upper(0) {
+        return s.to_string();
+    }
+    if !upper(1) {
+        return chars[0].to_ascii_lowercase().to_string() + &s[chars[0].len_utf8()..];
+    }
+    // the run of capitals; the last of it starts the next word when a lower-case letter follows
+    let run = chars.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    let lower = if run == chars.len() { run } else { run - 1 };
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if i < lower {
+                c.to_ascii_lowercase()
+            } else {
+                *c
+            }
+        })
+        .collect()
+}
+
+/// `foo` to `Foo` (ASCII only, like the Kotlin compiler).
+pub fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Whether a Kotlin property name has the `is` form: `isOn` (getter `isOn()`, setter `setOn()`).
+pub fn is_form(prop: &str) -> bool {
+    prop.strip_prefix("is")
+        .is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_lowercase()))
+}
+
+/// The Java names of a Kotlin property's getter and setter when no `@JvmName` changes them.
+pub fn default_accessors(prop: &str) -> (String, String) {
+    if is_form(prop) {
+        (prop.to_string(), format!("set{}", &prop[2..]))
+    } else {
+        (
+            format!("get{}", capitalize(prop)),
+            format!("set{}", capitalize(prop)),
+        )
+    }
+}
+
+/// Whether a Java return type is a boolean (an `isFoo()` getter needs one).
+pub fn is_boolean(ty: &str) -> bool {
+    matches!(ty.trim(), "boolean" | "Boolean" | "java.lang.Boolean")
+}
+
+/// A Java type as text without generics, annotations or a package: what two accessors compare.
+pub fn plain_type(ty: &str) -> String {
+    let t = ty.split('<').next().unwrap_or(ty);
+    let t = t.split_whitespace().last().unwrap_or(t);
+    t.rsplit('.').next().unwrap_or(t).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_getter_name_gives_the_property_name_like_kotlinc() {
+        assert_eq!(java_role("getFoo"), Some((Role::Get, "foo".into())));
+        assert_eq!(java_role("getURL"), Some((Role::Get, "url".into())));
+        assert_eq!(
+            java_role("getURLString"),
+            Some((Role::Get, "urlString".into()))
+        );
+        assert_eq!(java_role("getX"), Some((Role::Get, "x".into())));
+        assert_eq!(java_role("isOn"), Some((Role::Is, "isOn".into())));
+        assert_eq!(java_role("setOn"), Some((Role::Set, "on".into())));
+        assert_eq!(java_role("setURL"), Some((Role::Set, "url".into())));
+    }
+
+    #[test]
+    fn a_prefix_without_a_capital_after_it_is_no_accessor() {
+        assert_eq!(java_role("getfoo"), None);
+        assert_eq!(java_role("get"), None);
+        assert_eq!(java_role("settle"), None);
+        assert_eq!(java_role("island"), None);
+        assert_eq!(java_role("foo"), None);
+    }
+
+    #[test]
+    fn a_kotlin_property_has_the_java_names_kotlinc_gives_it() {
+        assert_eq!(
+            default_accessors("size"),
+            ("getSize".into(), "setSize".into())
+        );
+        assert_eq!(default_accessors("url"), ("getUrl".into(), "setUrl".into()));
+        assert_eq!(default_accessors("isOn"), ("isOn".into(), "setOn".into()));
+        // `island` is no `is` form
+        assert_eq!(
+            default_accessors("island"),
+            ("getIsland".into(), "setIsland".into())
+        );
+    }
+
+    #[test]
+    fn types_compare_without_generics_annotations_or_package() {
+        assert_eq!(plain_type("java.util.List<String>"), "List");
+        assert_eq!(plain_type("@Nullable String"), "String");
+        assert_eq!(plain_type("int"), "int");
+    }
+}

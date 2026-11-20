@@ -427,6 +427,7 @@ fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
         offset: o,
         line: text[..o].matches('\n').count() + 1,
         text: text[ls..le].trim().chars().take(160).collect(),
+        access: None,
     }
 }
 
@@ -436,6 +437,8 @@ struct FoundLine {
     offset: usize,
     line: usize,
     text: String,
+    /// How a use of a property or accessor touches it (Find usages groups writes and reads).
+    access: Option<crate::accessors::Access>,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -4884,10 +4887,25 @@ impl App {
                         usage_filter::bar(ui, &mut self.settings, self.found.len() - shown.len());
                     });
                 }
+                let rows = usage_filter::rows(&self.found, &shown);
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
-                    .show_rows(ui, row_h, shown.len(), |ui, range| {
-                        for f in shown[range].iter().map(|&i| &self.found[i]) {
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for row in &rows[range] {
+                            let i = match row {
+                                usage_filter::Row::Line(i) => *i,
+                                usage_filter::Row::Group(title, n) => {
+                                    fixed_row(ui, row_h, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{title} ({n})"))
+                                                .strong()
+                                                .color(crate::theme::t().weak),
+                                        )
+                                    });
+                                    continue;
+                                }
+                            };
+                            let f = &self.found[i];
                             let rel = f
                                 .path
                                 .strip_prefix(&root)

@@ -27,6 +27,42 @@ pub(super) fn is_test(rel: &str) -> bool {
     source_set || module || ["Test", "Tests", "Spec"].iter().any(|s| stem.ends_with(s))
 }
 
+/// One row of the Find panel: a group title with its count, or a found line (by index).
+#[derive(Debug, PartialEq)]
+pub(super) enum Row {
+    Group(&'static str, usize),
+    Line(usize),
+}
+
+/// The rows for the `shown` lines of `found`: when some are tagged read or write (uses of a
+/// property or accessor), grouped like Android Studio: writes, then read-and-writes (`+=`,
+/// `++`), then reads, then the rest (the declaration, XML); else the lines as they are.
+pub(super) fn rows(found: &[FoundLine], shown: &[usize]) -> Vec<Row> {
+    use crate::accessors::Access;
+    if shown.iter().all(|&i| found[i].access.is_none()) {
+        return shown.iter().map(|&i| Row::Line(i)).collect();
+    }
+    let groups = [
+        ("Write", Some(Access::Write)),
+        ("Read and write", Some(Access::Both)),
+        ("Read", Some(Access::Read)),
+        ("Other", None),
+    ];
+    let mut out = Vec::new();
+    for (title, access) in groups {
+        let lines: Vec<usize> = shown
+            .iter()
+            .copied()
+            .filter(|&i| found[i].access == access)
+            .collect();
+        if !lines.is_empty() {
+            out.push(Row::Group(title, lines.len()));
+            out.extend(lines.into_iter().map(Row::Line));
+        }
+    }
+    out
+}
+
 /// Whether a found line passes the filters. `rel` is its path from the project root.
 pub(super) fn keep(s: &Settings, rel: &str, f: &FoundLine) -> bool {
     if s.hide_tests && is_test(rel) {
@@ -135,6 +171,7 @@ mod tests {
             offset: 0,
             line: 1,
             text: text.into(),
+            access: None,
         };
         let mut s = Settings::default();
         let main = "feature/card/src/main/kotlin/a/A.kt";
@@ -155,5 +192,42 @@ mod tests {
             "feature/lending/src/main/kotlin/B.kt",
             &line("a()")
         ));
+    }
+
+    #[test]
+    fn tagged_uses_are_grouped_writes_first_and_untagged_lists_stay_flat() {
+        use crate::accessors::Access;
+        let line = |access| FoundLine {
+            path: "x".into(),
+            offset: 0,
+            line: 1,
+            text: String::new(),
+            access,
+        };
+        let plain = [line(None), line(None)];
+        assert_eq!(rows(&plain, &[0, 1]), [Row::Line(0), Row::Line(1)]);
+        let found = [
+            line(Some(Access::Read)),
+            line(None),
+            line(Some(Access::Write)),
+            line(Some(Access::Both)),
+            line(Some(Access::Write)),
+        ];
+        assert_eq!(
+            rows(&found, &[0, 1, 2, 3, 4]),
+            [
+                Row::Group("Write", 2),
+                Row::Line(2),
+                Row::Line(4),
+                Row::Group("Read and write", 1),
+                Row::Line(3),
+                Row::Group("Read", 1),
+                Row::Line(0),
+                Row::Group("Other", 1),
+                Row::Line(1),
+            ]
+        );
+        // hidden lines are not counted
+        assert_eq!(rows(&found, &[0]), [Row::Group("Read", 1), Row::Line(0)]);
     }
 }

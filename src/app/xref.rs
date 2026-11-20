@@ -8,6 +8,7 @@
 //! the thread goes on.
 
 use super::FoundLine;
+use crate::accessors::Access;
 use crate::index::{Hit, Shared};
 use crate::resolve::{Cache, DeclRef, HiltGraph, Res, Resolver, Texts};
 use std::cell::{Cell, RefCell};
@@ -348,7 +349,8 @@ fn in_chunks(
 }
 
 /// The uses of `decls` in `files`: each file is read once, from disk before the lock is taken,
-/// and `hit` gets its text with each use (index into `decls`, offset). `None` when cancelled.
+/// and `hit` gets its text with each use (index into `decls`, offset, read or write for a
+/// property). `None` when cancelled.
 fn uses_in_files(
     s: &State,
     texts: &Texts,
@@ -356,7 +358,7 @@ fn uses_in_files(
     stale: &dyn Fn() -> bool,
     files: &[PathBuf],
     decls: &[DeclRef],
-    mut hit: impl FnMut(&Path, &str, usize, usize),
+    mut hit: impl FnMut(&Path, &str, usize, usize, Option<Access>),
 ) -> Option<()> {
     let names: Vec<String> = s
         .resolve(texts, cache, |r| r.names_of(decls))
@@ -401,13 +403,13 @@ fn uses_in_files(
         let t = Instant::now();
         s.with(texts, cache, |r| {
             while let Some((f, text)) = ready.pop_front() {
-                let found = r.usages_in(decls, f, &text);
+                let found = r.usages_with_access(decls, f, &text);
                 if texts.missed() {
                     ready.push_front((f, text));
                     break;
                 }
-                for (ti, at) in found {
-                    hit(f, &text, ti, at);
+                for (ti, at, access) in found {
+                    hit(f, &text, ti, at, access);
                 }
                 if t.elapsed() >= s.budget {
                     break;
@@ -596,8 +598,11 @@ impl Xref {
                 stale,
                 &files,
                 target,
-                |f, text, _, at| {
-                    found.push(super::found_line(f, text, at));
+                |f, text, _, at, access| {
+                    found.push(super::FoundLine {
+                        access,
+                        ..super::found_line(f, text, at)
+                    });
                 },
             );
             // the declaration is listed too, like the plain search does (the hover card and the
@@ -910,7 +915,7 @@ fn names_and_usages(
         stale,
         &snap.files,
         &decls,
-        |f, text, ti, at| {
+        |f, text, ti, at, _| {
             let l = super::found_line(f, text, at);
             let rel = f.strip_prefix(root).unwrap_or(f);
             usages.get_mut(&targets[ti].0).unwrap().push(Hit {

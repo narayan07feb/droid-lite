@@ -1,3 +1,4 @@
+mod accessors;
 #[cfg(any(test, feature = "memstats"))]
 mod alloc_count;
 mod android_kit;

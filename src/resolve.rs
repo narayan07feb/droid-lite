@@ -11,6 +11,9 @@
 //! The work is per file and on demand: a [`Resolver`] reads the files it needs (open tabs first)
 //! and caches what it learned for one job. The app runs it on its one background worker.
 
+use crate::accessors::{
+    Access, Role, default_accessors, is_boolean, is_form, java_role, plain_type,
+};
 use crate::index::Index;
 use crate::kotlin::{Decl, FileSyms, Kind, scan_file};
 use crate::lexer::{Tok, Token, lex};
@@ -1685,21 +1688,252 @@ impl<'a> Resolver<'a> {
     fn member_of(&self, t: &Ty, name: &str, args: Option<&Args>) -> Vec<DeclRef> {
         for c in self.hierarchy_up(t) {
             let Ty::Decl(c) = c else { continue };
-            let found: Vec<(DeclRef, Decl)> = self
-                .members(&c)
-                .into_iter()
+            let members = self.members(&c);
+            let found: Vec<(DeclRef, Decl)> = members
+                .iter()
                 // a Java `static` belongs to the class, not to its values
                 .filter(|(_, d)| {
                     d.name == name
                         && !d.kind.is_type()
                         && !(Self::is_java(&c) && d.has_modifier("static"))
                 })
+                .cloned()
                 .collect();
+            // Kotlin's `x.isOn` is the property, also when a Java method has that name
+            let v = self.accessor_members(&c, &members, name, args);
+            if !v.is_empty() && (args.is_none() || found.is_empty()) {
+                return v;
+            }
             if let Some(v) = pick(found, args) {
                 return v;
             }
         }
         Vec::new()
+    }
+
+    /// The members of class `c` that `name` reaches through the other language's spelling:
+    /// on a Java class, the getter and setter of the Kotlin property `name` (not called: `x.foo`);
+    /// on a Kotlin class, the property whose Java getter (no argument) or setter (one) is `name`.
+    /// Getters come first. Which of them a use means is decided by [`Resolver::by_accessor_use`].
+    fn accessor_members(
+        &self,
+        c: &DeclRef,
+        members: &[(DeclRef, Decl)],
+        name: &str,
+        args: Option<&Args>,
+    ) -> Vec<DeclRef> {
+        let mut out: Vec<(bool, DeclRef)> = Vec::new();
+        match args {
+            None if Self::is_java(c) => {
+                for (r, m) in members {
+                    // the name first: most members are no accessor of `name`
+                    let Some((role, prop)) = java_role(&m.name) else {
+                        continue;
+                    };
+                    let is_set = role == Role::Set && is_form(name) && m.name[3..] == name[2..];
+                    if prop != name && !is_set {
+                        continue;
+                    }
+                    let Some((f, i)) = self.decl(r) else { continue };
+                    if self.java_property(&f, i).is_some_and(|(p, _)| p == name) {
+                        out.push((role == Role::Set, r.clone()));
+                    }
+                }
+            }
+            Some(a) if !Self::is_java(c) && a.named.is_empty() && !a.lambda && a.count <= 1 => {
+                for (r, m) in members {
+                    if m.kind != Kind::Property {
+                        continue;
+                    }
+                    let Some((f, i)) = self.decl(r) else { continue };
+                    for (n, role) in self.kotlin_accessors(&f, i) {
+                        if n == name && (role == Role::Set) == (a.count == 1) {
+                            out.push((role == Role::Set, r.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.sort_by_key(|(set, _)| *set);
+        out.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// On a receiver of unknown type (`every { prefs.foo }` in a mocking lambda): the Java getter
+    /// and setter of the property `name`, like the one member of a name whose class the file names
+    /// ([`Resolver::qualified`]): all of one class, and that class's name is in the file.
+    fn accessors_named_in(&self, f: &FileInfo, name: &str) -> Vec<DeclRef> {
+        let cap = crate::accessors::capitalize(name);
+        let mut spellings = vec![format!("get{cap}"), format!("set{cap}")];
+        if is_form(name) {
+            spellings.extend([name.to_string(), format!("set{}", &name[2..])]);
+        }
+        let mut found: Vec<(bool, DeclRef, String)> = Vec::new();
+        for n in &spellings {
+            for (p, _, d) in self.index.named(n) {
+                let r = (p.clone(), d.offset);
+                let Some((g, gi)) = self.decl(&r) else {
+                    continue;
+                };
+                let Some(class) = d.container.as_deref() else {
+                    continue;
+                };
+                if has_word(&f.text, class)
+                    && let Some((prop, role)) = self.java_property(&g, gi)
+                    && prop == name
+                {
+                    found.push((role == Role::Set, r, class.to_string()));
+                }
+            }
+        }
+        if found.windows(2).any(|w| w[0].2 != w[1].2) {
+            return Vec::new();
+        }
+        found.sort_by_key(|(set, r, _)| (*set, r.clone()));
+        found.dedup_by(|a, b| a.1 == b.1);
+        found.into_iter().map(|(_, r, _)| r).collect()
+    }
+
+    /// The class a member declaration of `f` sits in.
+    fn class_of(&self, f: &FileInfo, d: &Decl) -> Option<DeclRef> {
+        let c = f.classes_at(d.offset).first().copied().or_else(|| {
+            f.syms
+                .decls
+                .iter()
+                .position(|x| x.kind.is_type() && Some(x.name.as_str()) == d.container.as_deref())
+        })?;
+        Some((f.path.clone(), f.syms.decls[c].offset))
+    }
+
+    /// The Kotlin property a Java method of `f` is, and its role: `getFoo()` (no parameter, not
+    /// `void`) and `isFoo()` (a boolean) are read as `foo` / `isFoo`; `setFoo(x)` writes it only
+    /// when the class or a class above it has that getter of the same type (Kotlin needs the
+    /// getter). Static and private methods are none.
+    fn java_property(&self, f: &FileInfo, di: usize) -> Option<(String, Role)> {
+        let d = &f.syms.decls[di];
+        if !f.java {
+            return None;
+        }
+        let (role, prop) = java_shape(d)?;
+        if role != Role::Set {
+            return Some((prop, role));
+        }
+        let class = self.class_of(f, d)?;
+        let ty = plain_type(&d.params[0].ty);
+        for want in [prop, format!("is{}", &d.name[3..])] {
+            let has_getter = self
+                .hierarchy_up(&Ty::Decl(class.clone()))
+                .into_iter()
+                .any(|t| {
+                    let Ty::Decl(c) = t else { return false };
+                    Self::is_java(&c)
+                        && self.members(&c).iter().any(|(_, m)| {
+                            java_shape(m).is_some_and(|(r, p)| r != Role::Set && p == want)
+                                && plain_type(&m.ty) == ty
+                        })
+                });
+            if has_getter {
+                return Some((want, Role::Set));
+            }
+        }
+        None
+    }
+
+    /// The Java names of a Kotlin member property of `f`: its getter (`getFoo`, `isFoo`, or its
+    /// `@get:JvmName`) and, for a `var`, its setter. None for a private, `@JvmField` or `const`
+    /// one (Java sees no accessors: a `@JvmField` or `const` is read as the field itself).
+    fn kotlin_accessors(&self, f: &FileInfo, di: usize) -> Vec<(String, Role)> {
+        let d = &f.syms.decls[di];
+        if f.java || d.kind != Kind::Property || d.container.is_none() {
+            return Vec::new();
+        }
+        let lead = f.lead(d.offset);
+        if lead.private
+            || lead.field
+            || d.has_modifier("private")
+            || d.has_modifier("const")
+            || d.has_annotation("JvmField")
+        {
+            return Vec::new();
+        }
+        let (get, set) = default_accessors(&d.name);
+        let role = if is_form(&d.name) {
+            Role::Is
+        } else {
+            Role::Get
+        };
+        let mut v = vec![(lead.get.unwrap_or(get), role)];
+        if d.mutable {
+            v.push((lead.set.unwrap_or(set), Role::Set));
+        }
+        v
+    }
+
+    /// Keeps of `v` (what the name token `i` of `f` resolved to) the declarations it means:
+    /// reached through the other language's spelling ([`Resolver::accessor_members`]), a Java
+    /// getter in Kotlin only for a read and a setter only for a write (`x.foo += 1` both); a
+    /// spelling of the declaring language itself (Java `x.foo` for `getFoo`, Kotlin `getFoo()`
+    /// for a Kotlin `foo`) is none.
+    fn by_accessor_use(&self, f: &FileInfo, i: usize, v: Vec<DeclRef>) -> Vec<DeclRef> {
+        let name = f.name(i);
+        // Kotlin `x.isOn` (not called) is property syntax though the Java getter has that name
+        let property_syntax = !f.java && f.t(i + 1) != "(";
+        let aliased = |r: &DeclRef| {
+            self.decl(r).and_then(|(g, gi)| {
+                let d = &g.syms.decls[gi];
+                let java_accessor = g.java
+                    && d.kind == Kind::Fun
+                    && (d.name != name || property_syntax)
+                    && java_role(&d.name).is_some();
+                let kotlin_property = !g.java && d.kind == Kind::Property && d.name != name;
+                (java_accessor || kotlin_property)
+                    .then(|| (g.java, java_role(&d.name).map(|x| x.0)))
+            })
+        };
+        if !v.iter().any(|r| aliased(r).is_some()) {
+            return v;
+        }
+        let access = f.access_at(i);
+        v.into_iter()
+            .filter(|r| match aliased(r) {
+                None => true,
+                Some((java, _)) if java == f.java => false,
+                Some((true, role)) => role.is_some_and(|role| access.calls(role)),
+                Some((false, _)) => true,
+            })
+            .collect()
+    }
+
+    /// How the use of the name token `i` of `f` touches `d` (the declaration searched for), when
+    /// that is a property or an accessor: through an accessor call by its role, else from the
+    /// code around it.
+    fn access_of(&self, f: &FileInfo, i: usize, d: &DeclRef) -> Option<Access> {
+        let (g, gi) = self.decl(d)?;
+        let decl = &g.syms.decls[gi];
+        let called = f.t(i + 1) == "(";
+        if decl.kind == Kind::Property {
+            return Some(match java_role(f.name(i)) {
+                // a Kotlin property through its Java accessor call
+                Some((role, _)) if f.java && called => {
+                    if role == Role::Set {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    }
+                }
+                _ => f.access_at(i),
+            });
+        }
+        let (_, role) = g.java.then(|| self.java_property(&g, gi)).flatten()?;
+        Some(if called {
+            if role == Role::Set {
+                Access::Write
+            } else {
+                Access::Read
+            }
+        } else {
+            f.access_at(i)
+        })
     }
 
     /// `Type.name`: nested types, companion and object members, enum entries, Java statics.
@@ -2596,7 +2830,14 @@ impl<'a> Resolver<'a> {
 
     fn resolve_tok(&self, f: &FileInfo, i: usize) -> Res {
         match self.resolve_tok_inner(f, i) {
-            Res::Decls(v) if v.len() > 1 => Res::Decls(self.by_arg_types(f, i, v)),
+            Res::Decls(v) => {
+                let v = self.by_accessor_use(f, i, v);
+                match v.len() {
+                    0 => Res::None,
+                    1 => Res::Decls(v),
+                    _ => Res::Decls(self.by_arg_types(f, i, v)),
+                }
+            }
             r => r,
         }
     }
@@ -3198,6 +3439,13 @@ impl<'a> Resolver<'a> {
                             return Res::Decls(m);
                         }
                     }
+                    // `Type::member`: a reference to the member of its values
+                    if f.t(dot) == ":" && !self.is_object(t) {
+                        let m = self.member_of(&Ty::Decl(t.clone()), name, args);
+                        if !m.is_empty() {
+                            return Res::Decls(m);
+                        }
+                    }
                     if !self.is_object(t) {
                         // `fun Foo.Companion.create()`
                         if let Some(c) = self.companion(t) {
@@ -3290,6 +3538,12 @@ impl<'a> Resolver<'a> {
         let members = pick(members, args).unwrap_or_default();
         if members.is_empty() && !ext.is_empty() {
             return Res::Decls(ext);
+        }
+        if members.is_empty() && args.is_none() && !f.java {
+            let v = self.accessors_named_in(f, name);
+            if !v.is_empty() {
+                return Res::Decls(v);
+            }
         }
         let named: Vec<DeclRef> = members
             .into_iter()
@@ -3408,17 +3662,45 @@ impl<'a> Resolver<'a> {
         out
     }
 
-    /// The names of `targets` (`None` for one not found).
-    pub fn names_of(&self, targets: &[DeclRef]) -> Vec<Option<String>> {
+    /// The names each of `targets` is spelled with (none for one not found): its own name, and
+    /// for a Java getter or setter the Kotlin property name (`setFoo`: `foo`), for a Kotlin
+    /// property its Java accessor names (`foo`: `getFoo`, `setFoo`).
+    pub fn names_of(&self, targets: &[DeclRef]) -> Vec<Vec<String>> {
         targets
             .iter()
-            .map(|t| self.decl(t).map(|(f, i)| f.syms.decls[i].name.clone()))
+            .map(|t| {
+                let Some((f, i)) = self.decl(t) else {
+                    return Vec::new();
+                };
+                let mut v = vec![f.syms.decls[i].name.clone()];
+                if let Some((p, _)) = self.java_property(&f, i) {
+                    v.push(p);
+                }
+                v.extend(self.kotlin_accessors(&f, i).into_iter().map(|(n, _)| n));
+                v.dedup();
+                v
+            })
             .collect()
     }
 
     /// The uses of each of `targets` in file `p` whose text the caller read, as (index into
     /// `targets`, offset).
+    #[cfg(test)]
     pub fn usages_in(&self, targets: &[DeclRef], p: &Path, text: &Arc<str>) -> Vec<(usize, usize)> {
+        self.usages_with_access(targets, p, text)
+            .into_iter()
+            .map(|(ti, at, _)| (ti, at))
+            .collect()
+    }
+
+    /// [`Resolver::usages_in`] with how each use touches a property or accessor target (read,
+    /// write or both; `None` for other targets).
+    pub fn usages_with_access(
+        &self,
+        targets: &[DeclRef],
+        p: &Path,
+        text: &Arc<str>,
+    ) -> Vec<(usize, usize, Option<Access>)> {
         let names = self.names_of(targets);
         let mut out = Vec::new();
         if !names.iter().flatten().any(|n| text.contains(n.as_str())) {
@@ -3446,10 +3728,9 @@ impl<'a> Resolver<'a> {
                 }
                 if let Res::Decls(v) = self.resolve(&f, r.start) {
                     for (ti, t) in targets.iter().enumerate() {
-                        if names[ti].as_deref() == Some(name.as_str())
-                            && v.iter().any(|d| self.means(d, t))
-                        {
-                            out.push((ti, r.start));
+                        if names[ti].contains(name) && v.iter().any(|d| self.means(d, t)) {
+                            let access = f.tok_at(r.start).and_then(|i| self.access_of(&f, i, t));
+                            out.push((ti, r.start, access));
                         }
                     }
                 }
@@ -3520,6 +3801,100 @@ impl<'a> Resolver<'a> {
 }
 
 impl FileInfo {
+    /// The modifiers and accessor annotations before the property name at byte `at`
+    /// (`@get:JvmName("n") private var x`), read back from its `val` / `var`.
+    fn lead(&self, at: usize) -> Lead {
+        let mut l = Lead::default();
+        let Some(i) = self.tok_at(at) else { return l };
+        if i == 0 || !matches!(self.t(i - 1), "val" | "var") {
+            return l;
+        }
+        let mut k = i - 1;
+        while k > 0 {
+            k -= 1;
+            let t = self.t(k);
+            if t == ")" {
+                let Some(open) = self.pair(k) else { break };
+                if open >= 3 && self.t(open - 1) == "JvmName" && self.t(open - 2) == ":" {
+                    let name = self.t(open + 1).trim_matches('"').to_string();
+                    match self.t(open - 3) {
+                        "@get" => l.get = Some(name),
+                        "@set" => l.set = Some(name),
+                        _ => {}
+                    }
+                    k = open - 3;
+                } else if open > 0 {
+                    // an annotation's arguments: on to its name
+                    k = open;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            match t {
+                "private" => l.private = true,
+                "const" | "@JvmField" => l.field = true,
+                _ if self.kind(k) == Some(Tok::Annotation) => {}
+                // `@get:Rule`: the name after the use-site target
+                _ if k >= 2
+                    && self.t(k - 1) == ":"
+                    && self.kind(k - 2) == Some(Tok::Annotation) =>
+                {
+                    k -= 2;
+                }
+                "public" | "protected" | "internal" | "override" | "open" | "final"
+                | "abstract" | "lateinit" | "actual" | "expect" | "external" => {}
+                _ => break,
+            }
+        }
+        l
+    }
+
+    /// How the name token `i` is used as a property, from the code around it: `x.foo = v` and
+    /// `x?.foo = v` write, `x.foo += 1`, `x.foo++` and `++x.foo` read and write, `Type::foo`
+    /// may do both, anything else (`x.foo == v`, `::foo`, an argument) reads.
+    fn access_at(&self, i: usize) -> Access {
+        let glued = |a: usize, b: usize| b < self.toks.len() && self.end(a) == self.start(b);
+        if i > 1 && self.t(i - 1) == ":" && self.t(i - 2) == ":" {
+            let typed =
+                i > 2 && self.ident(i - 3) && self.name(i - 3).starts_with(char::is_uppercase);
+            return if typed { Access::Both } else { Access::Read };
+        }
+        let (n1, n2) = (self.t(i + 1), self.t(i + 2));
+        if n1 == "=" && n2 != "=" {
+            return Access::Write;
+        }
+        if matches!(n1, "+" | "-" | "*" | "/" | "%")
+            && n2 == "="
+            && glued(i + 1, i + 2)
+            && self.t(i + 3) != "="
+        {
+            return Access::Both;
+        }
+        if matches!(n1, "+" | "-") && n2 == n1 && glued(i + 1, i + 2) {
+            return Access::Both;
+        }
+        // `++x.foo`: back over the receiver chain
+        let mut k = i;
+        while k >= 2 && self.t(k - 1) == "." {
+            k -= 2;
+            if k > 0 && self.t(k) == "?" {
+                k -= 1;
+            }
+            if !(self.ident(k) || self.t(k) == "this") {
+                break;
+            }
+        }
+        if k >= 2
+            && matches!(self.t(k - 1), "+" | "-")
+            && self.t(k - 2) == self.t(k - 1)
+            && glued(k - 2, k - 1)
+        {
+            return Access::Both;
+        }
+        Access::Read
+    }
+
     /// The name token of the nearest `x is Name` (or `is Name ->` branch of a `when`) before the
     /// receiver at tokens `start..dot`, inside the same function, whose name is one of `names`.
     fn smart_cast_before(&self, start: usize, dot: usize, names: &[&str]) -> Option<usize> {
@@ -3675,6 +4050,32 @@ fn visible(f: &FileInfo, p: &Path, d: &Decl) -> bool {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
+}
+
+/// A Java method's accessor role and Kotlin property name by its name and signature alone (a
+/// setter's getter is not looked for): `getFoo()` not `void`, `isFoo()` boolean, `setFoo(x)`.
+fn java_shape(d: &Decl) -> Option<(Role, String)> {
+    if d.kind != Kind::Fun || d.has_modifier("static") || d.has_modifier("private") {
+        return None;
+    }
+    let (role, prop) = java_role(&d.name)?;
+    let ok = match role {
+        Role::Get => d.params.is_empty() && !matches!(d.ty.trim(), "void" | ""),
+        Role::Is => d.params.is_empty() && is_boolean(&d.ty),
+        Role::Set => d.params.len() == 1,
+    };
+    ok.then_some((role, prop))
+}
+
+/// What stands before a Kotlin property's name ([`FileInfo::lead`]).
+#[derive(Default)]
+struct Lead {
+    private: bool,
+    /// `@JvmField` or `const`: Java reads the field, with no accessors.
+    field: bool,
+    /// `@get:JvmName("n")` / `@set:JvmName("n")`.
+    get: Option<String>,
+    set: Option<String>,
 }
 
 fn pick(found: Vec<(DeclRef, Decl)>, args: Option<&Args>) -> Option<Vec<DeclRef>> {
@@ -6698,6 +7099,397 @@ fun f(state: State, other: State) {
         assert!(
             (1..=TYPE_ARGS_SCAN).contains(&steps),
             "{steps} tokens read back"
+        );
+    }
+
+    // ---------------------------------------------------------------- Java accessors (bug 1)
+
+    const PREFS: &str = "package a;
+public interface Prefs {
+    String getPendingAttempt();
+    void setPendingAttempt(String v);
+    boolean isEnabled();
+    void setEnabled(boolean on);
+    String getURL();
+    String getURLString();
+    static Prefs create() { return null; }
+    void setOnlyWrite(int v);
+    int getCount();
+    void setCount(int c);
+    void setCount(String c);
+    static String getShared() { return \"\"; }
+    private String getHidden() { return \"\"; }
+}
+";
+
+    const SYNC: &str = "package a
+class Sync(private val prefs: Prefs, private val other: Other, private val k: K) {
+    fun run() {
+        prefs.pendingAttempt = \"x\"
+        val a = prefs.pendingAttempt
+        prefs?.pendingAttempt = null
+        if (prefs.pendingAttempt == \"y\") {}
+        other.pendingAttempt = \"z\"
+        with(prefs) { pendingAttempt = null }
+        prefs.apply { pendingAttempt = \"q\" }
+        prefs.count += 1
+        prefs.count++
+        val g = prefs.getPendingAttempt()
+        prefs.setPendingAttempt(\"e\")
+        val u = prefs.url + prefs.urlString
+        val e = prefs.isEnabled
+        prefs.isEnabled = false
+        val r = Prefs::pendingAttempt
+        val s = prefs.shared
+        prefs.onlyWrite = 3
+        val h = prefs.hidden
+        ++prefs.count
+        val t = k.thing
+    }
+}
+abstract class Sub : Prefs {
+    fun f() { pendingAttempt = \"s\"; val b = pendingAttempt }
+}
+";
+
+    const OTHER: &str = "package a\nclass Other { var pendingAttempt: String? = null }\nclass K { fun getThing(): Int = 1 }\n";
+
+    fn accessor_project() -> (Index, Texts) {
+        project(&[
+            ("/p/Prefs.java", PREFS),
+            ("/p/Sync.kt", SYNC),
+            ("/p/Other.kt", OTHER),
+        ])
+    }
+
+    /// Uses of the declaration `name` on `line` of `path` in `files`, as `file:line` and its
+    /// read / write tag (`R`, `W`, `B`, `-`).
+    fn tagged(r: &Resolver, path: &str, name: &str, line: usize, files: &[&str]) -> Vec<String> {
+        let f = r.file(Path::new(path)).unwrap();
+        let d = f
+            .syms
+            .decls
+            .iter()
+            .find(|d| d.name == name && f.text[..d.offset].matches('\n').count() + 1 == line)
+            .unwrap_or_else(|| panic!("no {name} on line {line} of {path}"));
+        let target = (PathBuf::from(path), d.offset);
+        let mut out = Vec::new();
+        for p in files {
+            let text = r.texts.read(Path::new(p)).unwrap();
+            for (_, o, a) in
+                r.usages_with_access(std::slice::from_ref(&target), Path::new(p), &text)
+            {
+                let tag = match a {
+                    Some(Access::Read) => "R",
+                    Some(Access::Write) => "W",
+                    Some(Access::Both) => "B",
+                    None => "-",
+                };
+                out.push((p.to_string(), text[..o].matches('\n').count() + 1, tag));
+            }
+        }
+        out.sort();
+        out.into_iter()
+            .map(|(p, l, tag)| format!("{p}:{l} {tag}"))
+            .collect()
+    }
+
+    #[test]
+    fn kotlin_property_syntax_writes_mean_the_java_setter_and_reads_the_getter() {
+        // edge cases 3, 4, 5, 6: receiver-typed, implicit receivers, read / write, explicit calls
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        let files = ["/p/Sync.kt", "/p/Other.kt"];
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "setPendingAttempt", 4, &files),
+            [
+                "/p/Sync.kt:4 W",
+                "/p/Sync.kt:6 W",
+                "/p/Sync.kt:9 W",
+                "/p/Sync.kt:10 W",
+                "/p/Sync.kt:14 W",
+                "/p/Sync.kt:18 B",
+                "/p/Sync.kt:27 W",
+            ]
+        );
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getPendingAttempt", 3, &files),
+            [
+                "/p/Sync.kt:5 R",
+                "/p/Sync.kt:7 R",
+                "/p/Sync.kt:13 R",
+                "/p/Sync.kt:18 B",
+                "/p/Sync.kt:27 R",
+            ]
+        );
+    }
+
+    #[test]
+    fn another_type_with_the_same_property_name_is_no_use_of_the_java_accessor() {
+        // edge case 3
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/Sync.kt", "pendingAttempt", 5), "/p/Other.kt:2");
+        assert_eq!(
+            tagged(&r, "/p/Other.kt", "pendingAttempt", 2, &["/p/Sync.kt"]),
+            ["/p/Sync.kt:8 W"]
+        );
+    }
+
+    #[test]
+    fn compound_assignments_and_increments_are_both_read_and_write() {
+        // edge case 5: `+=`, `++` after and before
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        let both = ["/p/Sync.kt:11 B", "/p/Sync.kt:12 B", "/p/Sync.kt:22 B"];
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getCount", 11, &["/p/Sync.kt"]),
+            both
+        );
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "setCount", 12, &["/p/Sync.kt"]),
+            both
+        );
+        assert!(
+            tagged(&r, "/p/Prefs.java", "setCount", 13, &["/p/Sync.kt"]).is_empty(),
+            "a setter of another type than the getter is no property setter"
+        );
+    }
+
+    #[test]
+    fn go_to_declaration_on_kotlin_property_syntax_opens_the_getter_or_the_setter() {
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "pendingAttempt", 1),
+            "/p/Prefs.java:4",
+            "a write"
+        );
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "pendingAttempt", 2),
+            "/p/Prefs.java:3",
+            "a read"
+        );
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "pendingAttempt", 4),
+            "/p/Prefs.java:3",
+            "a comparison reads"
+        );
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "count", 1),
+            "/p/Prefs.java:11 /p/Prefs.java:12",
+            "`+=` calls both"
+        );
+    }
+
+    #[test]
+    fn java_getters_get_kotlins_property_names_for_capitals_and_is() {
+        // edge case 1: getURL is `url`, getURLString `urlString`, isEnabled / setEnabled `isEnabled`
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/Sync.kt", "url", 1), "/p/Prefs.java:7");
+        assert_eq!(at(&r, "/p/Sync.kt", "urlString", 1), "/p/Prefs.java:8");
+        assert_eq!(at(&r, "/p/Sync.kt", "isEnabled", 1), "/p/Prefs.java:5");
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "isEnabled", 2),
+            "/p/Prefs.java:6",
+            "a write: setEnabled"
+        );
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "setEnabled", 6, &["/p/Sync.kt"]),
+            ["/p/Sync.kt:17 W"]
+        );
+    }
+
+    #[test]
+    fn static_private_setter_only_and_kotlin_get_functions_are_no_property() {
+        // edge case 2
+        let (i, t) = accessor_project();
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/Sync.kt", "shared", 1), "-", "a static getter");
+        assert_eq!(at(&r, "/p/Sync.kt", "hidden", 1), "-", "a private getter");
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "onlyWrite", 1),
+            "-",
+            "a setter with no getter"
+        );
+        assert_eq!(
+            at(&r, "/p/Sync.kt", "thing", 1),
+            "-",
+            "a Kotlin fun getThing()"
+        );
+        assert!(tagged(&r, "/p/Prefs.java", "getShared", 14, &["/p/Sync.kt"]).is_empty());
+        assert!(tagged(&r, "/p/Prefs.java", "setOnlyWrite", 10, &["/p/Sync.kt"]).is_empty());
+    }
+
+    #[test]
+    fn property_syntax_on_a_receiver_of_unknown_type_means_the_accessor_of_the_class_the_file_names()
+     {
+        // a mocking lambda (`every { }`) hides the receiver's type, like for a plain member
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/T.kt",
+                "package a\nclass T {\n    val prefs: Prefs = mockk()\n    fun f() {\n        every { prefs.pendingAttempt } answers { 1 }\n        every { prefs.pendingAttempt = any() } answers { 2 }\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "setPendingAttempt", 4, &["/p/T.kt"]),
+            ["/p/T.kt:6 W"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getPendingAttempt", 3, &["/p/T.kt"]),
+            ["/p/T.kt:5 R"]
+        );
+    }
+
+    #[test]
+    fn a_java_file_does_not_read_a_java_getter_as_a_property() {
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/J.java",
+                "package a;\nclass J {\n    void f(Prefs p) {\n        Object o = p.pendingAttempt;\n        Object q = p.getPendingAttempt();\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/J.java", "pendingAttempt", 1), "-");
+        assert_eq!(
+            at(&r, "/p/J.java", "getPendingAttempt", 1),
+            "/p/Prefs.java:3"
+        );
+    }
+
+    #[test]
+    fn a_use_through_a_kotlin_override_of_the_java_getter_counts() {
+        // edge case 7
+        let (i, t) = project(&[
+            ("/p/Prefs.java", PREFS),
+            (
+                "/p/Over.kt",
+                "package a\nabstract class Over : Prefs {\n    override fun getPendingAttempt(): String = \"\"\n}\nclass U(val o: Over) {\n    val x = o.pendingAttempt\n    val y = o.getPendingAttempt()\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getPendingAttempt", 3, &["/p/Over.kt"]),
+            ["/p/Over.kt:6 R", "/p/Over.kt:7 R"]
+        );
+    }
+
+    const BOX: &str = "package a
+class Box(var size: Int, private var hidden: Int, @JvmField var direct: Int) {
+    @get:JvmName(\"total\") val sum: Int = 0
+    @JvmField var raw: Int = 0
+    private var secret: Int = 0
+    val isOn: Boolean = true
+    var name: String = \"\"
+}
+";
+
+    const USE: &str = "package a;
+class Use {
+    void f(Box b) {
+        int a = b.getSize();
+        b.setSize(3);
+        int t = b.total();
+        int g = b.getSum();
+        int w = b.raw;
+        b.getRaw();
+        b.getSecret();
+        boolean o = b.isOn();
+        b.setName(\"n\");
+        b.getHidden();
+        int d = b.direct;
+        b.getDirect();
+    }
+}
+";
+
+    #[test]
+    fn java_calls_of_a_kotlin_propertys_accessors_are_its_uses() {
+        // edge case 8: get / set / is, @get:JvmName, @JvmField, private
+        let (i, t) = project(&[("/p/Box.kt", BOX), ("/p/Use.java", USE)]);
+        let r = Resolver::new(&i, &t);
+        let f = ["/p/Use.java"];
+        assert_eq!(
+            tagged(&r, "/p/Box.kt", "size", 2, &f),
+            ["/p/Use.java:4 R", "/p/Use.java:5 W"]
+        );
+        assert_eq!(
+            tagged(&r, "/p/Box.kt", "sum", 3, &f),
+            ["/p/Use.java:6 R"],
+            "its @get:JvmName only"
+        );
+        assert_eq!(
+            tagged(&r, "/p/Box.kt", "raw", 4, &f),
+            ["/p/Use.java:8 R"],
+            "@JvmField: the field"
+        );
+        assert!(
+            tagged(&r, "/p/Box.kt", "secret", 5, &f).is_empty(),
+            "private: no accessors"
+        );
+        assert_eq!(tagged(&r, "/p/Box.kt", "isOn", 6, &f), ["/p/Use.java:11 R"]);
+        assert_eq!(tagged(&r, "/p/Box.kt", "name", 7, &f), ["/p/Use.java:12 W"]);
+        // constructor properties: their modifiers and annotations are read before `var`
+        assert!(
+            tagged(&r, "/p/Box.kt", "hidden", 2, &f).is_empty(),
+            "private"
+        );
+        assert_eq!(
+            tagged(&r, "/p/Box.kt", "direct", 2, &f),
+            ["/p/Use.java:14 R"],
+            "@JvmField"
+        );
+        assert_eq!(
+            at(&r, "/p/Use.java", "getSize", 1),
+            "/p/Box.kt:2",
+            "go to declaration too"
+        );
+    }
+
+    #[test]
+    fn a_kotlin_call_of_a_kotlin_propertys_java_getter_is_no_use() {
+        let (i, t) = project(&[
+            ("/p/Box.kt", BOX),
+            ("/p/K.kt", "package a\nfun f(b: Box) = b.getSize()\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert!(tagged(&r, "/p/Box.kt", "size", 2, &["/p/K.kt"]).is_empty());
+    }
+
+    #[test]
+    fn the_search_names_of_an_accessor_are_its_property_names() {
+        // edge case 10: the file filter must look for the other spelling
+        let (i, t) = project(&[("/p/Prefs.java", PREFS), ("/p/Box.kt", BOX)]);
+        let r = Resolver::new(&i, &t);
+        let decl = |p: &str, name: &str| {
+            let f = r.file(Path::new(p)).unwrap();
+            (
+                PathBuf::from(p),
+                f.syms.decls.iter().find(|d| d.name == name).unwrap().offset,
+            )
+        };
+        assert_eq!(
+            r.names_of(&[decl("/p/Prefs.java", "setPendingAttempt")]),
+            [vec![
+                "setPendingAttempt".to_string(),
+                "pendingAttempt".into()
+            ]]
+        );
+        assert_eq!(
+            r.names_of(&[decl("/p/Prefs.java", "getShared")]),
+            [vec!["getShared".to_string()]]
+        );
+        assert_eq!(
+            r.names_of(&[decl("/p/Box.kt", "size")]),
+            [vec!["size".to_string(), "getSize".into(), "setSize".into()]]
+        );
+        assert_eq!(
+            r.names_of(&[decl("/p/Box.kt", "secret")]),
+            [vec!["secret".to_string()]]
         );
     }
 }
