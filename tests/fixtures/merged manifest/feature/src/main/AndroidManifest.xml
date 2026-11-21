@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Feature" android:allowBackup="true">
+        <activity android:name=".Shared" android:enabled="true" />
+        <service android:name=".Removed" />
+        <provider android:name=".Provider" android:authorities="example.fixture.provider" />
+    </application>
+</manifest>

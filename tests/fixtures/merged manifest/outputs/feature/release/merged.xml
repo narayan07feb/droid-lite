@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="example.fixture.feature" >
+
+    <uses-sdk android:minSdkVersion="23" />
+
+    <application
+        android:allowBackup="true"
+        android:label="Feature" >
+        <activity
+            android:name="example.fixture.feature.Shared"
+            android:enabled="true" />
+
+        <service android:name="example.fixture.feature.Removed" />
+
+        <provider
+            android:name="example.fixture.feature.Provider"
+            android:authorities="example.fixture.provider" />
+    </application>
+
+</manifest>

@@ -12,6 +12,7 @@ mod git_ui;
 mod gutter;
 mod libs_ui;
 mod logcat_ui;
+mod manifest_ui;
 mod perf;
 mod prs_ui;
 mod refactor_ui;
@@ -367,6 +368,7 @@ pub struct App {
     stability_rx: Option<Receiver<HashMap<String, Stability>>>,
     lsp: Option<Lsp>,
     tabs: Vec<Tab>,
+    manifest_view: manifest_ui::View,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -495,6 +497,7 @@ impl App {
             stability_rx: None,
             lsp: None,
             tabs: Vec::new(),
+            manifest_view: Default::default(),
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),
@@ -608,6 +611,7 @@ impl App {
         self.history.clear();
         self.forward.clear();
         self.recent.clear();
+        self.manifest_view = Default::default();
         self.index = Index::default();
         self.gradle = None; // Drop stops a running build of the old project
         self.compose_view = None;
@@ -715,7 +719,7 @@ impl App {
 
     /// Opens or focuses a tab without touching the back/forward history.
     fn show_file(&mut self, path: &Path, offset: Option<usize>) {
-        self.completion = None;
+        self.select_merged_manifest(None);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
@@ -750,7 +754,9 @@ impl App {
                 selection: 0..0,
                 disk_changed: false,
                 deleted: false,
-                readonly: crate::libs::is_archive_path(path),
+                readonly: crate::libs::is_archive_path(path)
+                    || (path.file_name().is_some_and(|name| name == "AndroidManifest.xml")
+                        && crate::manifest::gradle_cache(path)),
                 git: Default::default(),
                 rev: 0,
                 annotations: None,
@@ -866,6 +872,9 @@ impl App {
     }
 
     fn goto_definition(&mut self) {
+        if self.goto_manifest_source() {
+            return;
+        }
         self.settle(true);
         let Some((word, at)) = self.word_at_cursor() else {
             return;
@@ -1329,6 +1338,11 @@ impl App {
     // ---------- keyboard ----------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.merged_manifest_selected()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B))
+        {
+            self.goto_manifest_source();
+        }
         for (action, chord) in keymap::bindings(self.keymap) {
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
                 self.run(action, ctx);
@@ -1468,6 +1482,17 @@ impl App {
 
     /// Runs one command, from a shortcut or a menu.
     fn run(&mut self, action: Action, ctx: &egui::Context) {
+        if self.merged_manifest_selected()
+            && matches!(action, Action::Complete | Action::Find | Action::Replace | Action::FindNext
+                | Action::FindPrev | Action::Save)
+        {
+            return;
+        }
+        if self.active_editor_readonly()
+            && matches!(action, Action::Rename | Action::ExtractVariable | Action::OptimizeImports | Action::QuickFix)
+        {
+            return;
+        }
         self.settle(true);
         let open = |kind| {
             Some(Search {
@@ -1558,8 +1583,15 @@ impl App {
         }
     }
 
+    fn active_editor_readonly(&self) -> bool {
+        self.merged_manifest_selected() || self.tabs.get(self.active).is_some_and(|tab| tab.readonly)
+    }
+
     /// Applies a line command to the active tab's selection (or cursor line).
     fn line_edit(&mut self, f: impl Fn(&str, std::ops::Range<usize>) -> Option<(String, usize)>) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -2412,16 +2444,22 @@ impl App {
             return;
         }
         let mut close = None;
+        let mut select = None;
         egui::ScrollArea::horizontal()
             .id_salt("tabs")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (i, t) in self.tabs.iter().enumerate() {
-                        let (clicked, closed) = tab_widget(ui, t, i == self.active);
+                        let merged = i == self.active && self.merged_manifest_selected();
+                        let (clicked, closed) = tab_widget(ui, t, i == self.active && !merged);
                         if clicked {
-                            self.active = i;
-                            self.completion = None;
+                            select = Some((i, None));
+                        }
+                        if i == self.active && !t.readonly && self.manifest_tab_available(&t.path)
+                            && ui.selectable_label(merged, "Merged Manifest").clicked()
+                        {
+                            select = Some((i, Some(t.path.clone())));
                         }
                         if closed {
                             close = Some(i);
@@ -2431,6 +2469,14 @@ impl App {
             });
         if let Some(i) = close {
             self.close_tab(i);
+            return;
+        }
+        if let Some((i, merged)) = select {
+            self.active = i;
+            self.select_merged_manifest(merged);
+        }
+        if self.merged_manifest_selected() {
+            self.merged_manifest(ui);
             return;
         }
         let crumb_id = self.breadcrumb(ui);

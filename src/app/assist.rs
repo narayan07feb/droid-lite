@@ -548,7 +548,7 @@ impl App {
             self.load_variants();
         }
         r.response
-            .on_hover_text("Build variant: ▶ App installs it, and unit tests run for it");
+            .on_hover_text("Variant for Run App, unit tests, and the Merged Manifest view");
     }
 
     // ---------- JUnit ----------

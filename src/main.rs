@@ -19,6 +19,7 @@ mod lexer;
 mod libs;
 mod logcat;
 mod lsp;
+mod manifest;
 mod plugins;
 mod preview;
 mod preview_spec;

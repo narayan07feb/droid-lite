@@ -1,0 +1,740 @@
+//! Resolves AGP manifest-merger decisions against the generated XML.
+
+use crate::project::Project;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+
+const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+const TOOLS: &str = "http://schemas.android.com/tools";
+const NAME: &str = "AndroidManifest.xml";
+
+type Position = (u32, u32);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Kind {
+    Own,
+    Module,
+    Library,
+    Generated,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Source {
+    pub path: Arc<Path>,
+    pub position: Option<Position>,
+    pub kind: Kind,
+    pub library: Option<Arc<str>>,
+}
+
+pub struct Span {
+    pub range: Range<usize>,
+    pub sources: Arc<[Source]>,
+}
+
+pub struct Manifest {
+    pub xml: String,
+    pub spans: Vec<Span>,
+    pub sources: Vec<Source>,
+    lines: Vec<usize>,
+    pub longest_line: usize,
+}
+
+impl Manifest {
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn line_of(&self, byte: usize) -> usize {
+        self.lines.partition_point(|&start| start <= byte) - 1
+    }
+
+    pub fn line_range(&self, row: usize) -> Range<usize> {
+        let end = self
+            .lines
+            .get(row + 1)
+            .map_or(self.xml.len(), |next| next - 1);
+        self.lines[row]..end
+    }
+
+    pub fn spans_in(&self, range: &Range<usize>) -> impl Iterator<Item = &Span> {
+        let first = self
+            .spans
+            .partition_point(|span| span.range.end <= range.start);
+        self.spans[first..]
+            .iter()
+            .take_while(|span| span.range.start < range.end)
+    }
+
+    pub fn link_at(&self, byte: usize) -> Option<&Span> {
+        self.spans
+            .get(self.spans.partition_point(|span| span.range.end <= byte))
+            .filter(|span| span.range.contains(&byte))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unavailable {
+    Missing,
+    Stale,
+    Invalid,
+}
+
+pub struct Snapshot {
+    pub result: Result<Manifest, Unavailable>,
+    inputs: HashMap<PathBuf, Option<SystemTime>>,
+}
+
+impl Snapshot {
+    pub fn load(project: &Project, module: &Path, variant: &str) -> Self {
+        let mut build = Build::new(module, variant);
+        let mut resolver = Resolver {
+            project,
+            owner: module,
+            inputs: HashMap::new(),
+            documents: HashMap::new(),
+            latest_inputs: HashMap::new(),
+            sources: BTreeMap::new(),
+        };
+        if resolver.stamp(&build.xml).is_none() {
+            for xml in build.library_xml_candidates() {
+                if resolver.stamp(&xml).is_some() {
+                    build.xml = xml;
+                    break;
+                }
+            }
+        }
+        let result = resolver
+            .load(&build, module, variant)
+            .and_then(|_| {
+                resolver
+                    .documents
+                    .remove(&build.xml)
+                    .ok_or(Unavailable::Invalid)
+            })
+            .map(|mut manifest| {
+                manifest.sources = resolver.sources.into_values().collect();
+                manifest
+            });
+        Self {
+            result,
+            inputs: resolver.inputs,
+        }
+    }
+
+    pub fn changed(&self) -> bool {
+        self.inputs.iter().any(|(path, old)| modified(path) != *old)
+    }
+
+    pub fn uses(&self, path: &Path) -> bool {
+        self.inputs.contains_key(path)
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+struct Build {
+    xml: PathBuf,
+    report: PathBuf,
+}
+
+impl Build {
+    fn new(module: &Path, variant: &str) -> Self {
+        let mut letters = variant.chars();
+        let capitalized = letters
+            .next()
+            .into_iter()
+            .flat_map(char::to_uppercase)
+            .chain(letters)
+            .collect::<String>();
+        Self {
+            xml: module.join(format!(
+                "build/intermediates/merged_manifest/{variant}/process{capitalized}MainManifest/{NAME}"
+            )),
+            report: report_path(&module.join("build"), variant),
+        }
+    }
+
+    fn library_xml_candidates(&self) -> [PathBuf; 2] {
+        let task = self.xml.parent().unwrap();
+        let variant = task.parent().unwrap();
+        let name = task
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("MainManifest", "Manifest");
+        [variant.join(name).join(NAME), variant.join(NAME)]
+    }
+
+    /// Library tasks can use process<Variant>Manifest and omit the task directory on older AGP.
+    fn intermediate(path: &Path) -> Option<(Self, &Path, &str)> {
+        let mut dir = path.parent()?;
+        if dir.file_name()?.to_str()?.starts_with("process") {
+            dir = dir.parent()?;
+        }
+        let variant = dir.file_name()?.to_str()?;
+        let artifact = dir.parent()?;
+        if !matches!(
+            artifact.file_name()?.to_str()?,
+            "merged_manifest" | "merged_manifests"
+        ) || artifact.parent()?.file_name()? != "intermediates"
+        {
+            return None;
+        }
+        let build = artifact.parent()?.parent()?;
+        Some((
+            Self {
+                xml: path.to_path_buf(),
+                report: report_path(build, variant),
+            },
+            build.parent()?,
+            variant,
+        ))
+    }
+}
+
+fn report_path(build: &Path, variant: &str) -> PathBuf {
+    build.join(format!("outputs/logs/manifest-merger-{variant}-report.txt"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Added,
+    Merged,
+    Injected,
+    Other,
+}
+
+struct Decision {
+    action: Action,
+    path: Arc<Path>,
+    label: Option<Arc<str>>,
+    start: Option<Position>,
+    end: Option<Position>,
+}
+
+impl Decision {
+    fn contains(&self, other: &Self) -> bool {
+        self.path == other.path
+            && matches!((self.start, self.end, other.start), (Some(start), Some(end), Some(at)) if start <= at && at <= end)
+    }
+
+    fn parse(action: Action, origin: &str, module: &Path) -> Option<Self> {
+        let mut origin = origin.trim();
+        let label = if let Some((label, rest)) =
+            origin.strip_prefix('[').and_then(|s| s.split_once("] "))
+        {
+            origin = rest;
+            Some(Arc::from(label))
+        } else {
+            None
+        };
+        let origin = origin
+            .split_once(" reason: ")
+            .map_or(origin, |(path, _)| path);
+        // The location suffix follows the filename. A space or colon in a directory stays in the path.
+        let end_of_file = [".xml", ".aar"]
+            .into_iter()
+            .filter_map(|ext| origin.rfind(ext).map(|i| i + ext.len()))
+            .max()?;
+        let (path, suffix) = origin.split_at(end_of_file);
+        let mut positions = suffix.strip_prefix(':').unwrap_or_default().splitn(2, '-');
+        let first = positions.next().unwrap_or_default();
+        let start = position(first).filter(|(line, _)| *line > 0);
+        let end = positions
+            .next()
+            .and_then(|last| {
+                if first.contains(':') && !last.contains(':') {
+                    Some((start?.0, last.parse().ok()?))
+                } else {
+                    position(last)
+                }
+            })
+            .or(start);
+        let path = Path::new(path);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            module.join(path)
+        };
+        Some(Self {
+            action,
+            path: path.into(),
+            label,
+            start,
+            end,
+        })
+    }
+}
+
+fn position(s: &str) -> Option<Position> {
+    let (line, column) = s.split_once(':').unwrap_or((s, "1"));
+    Some((line.parse().ok()?, column.parse::<u32>().ok()?.max(1)))
+}
+
+#[derive(Default)]
+struct NodeDecisions {
+    element: Vec<Decision>,
+    attributes: HashMap<String, Vec<Decision>>,
+}
+
+type Report = HashMap<String, NodeDecisions>;
+
+fn parse_report(text: &str, module: &Path) -> Report {
+    let mut report = Report::new();
+    let mut element: Option<&str> = None;
+    let mut attribute: Option<&str> = None;
+    for line in text.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with("--") {
+            continue;
+        }
+        let indented = line.starts_with(char::is_whitespace);
+        if let Some((action, origin)) = entry.split_once(" from ") {
+            let action = match action {
+                "ADDED" => Action::Added,
+                "MERGED" => Action::Merged,
+                "INJECTED" => Action::Injected,
+                _ => Action::Other,
+            };
+            if let Some(key) = element
+                && let Some(decision) = Decision::parse(action, origin, module)
+            {
+                let node = report.entry(key.to_owned()).or_default();
+                if let Some(name) = attribute.filter(|_| indented) {
+                    node.attributes
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(decision);
+                } else {
+                    node.element.push(decision);
+                }
+            }
+        } else if !indented {
+            element = Some(entry);
+            attribute = None;
+        } else {
+            attribute = Some(entry);
+        }
+    }
+    report
+}
+
+struct Resolver<'a> {
+    project: &'a Project,
+    owner: &'a Path,
+    inputs: HashMap<PathBuf, Option<SystemTime>>,
+    documents: HashMap<PathBuf, Manifest>,
+    latest_inputs: HashMap<PathBuf, Option<SystemTime>>,
+    sources: BTreeMap<(Kind, Arc<Path>), Source>,
+}
+
+impl Resolver<'_> {
+    fn stamp(&mut self, path: &Path) -> Option<SystemTime> {
+        if let Some(time) = self.inputs.get(path) {
+            return *time;
+        }
+        let time = modified(path);
+        self.inputs.insert(path.to_path_buf(), time);
+        time
+    }
+
+    fn load(
+        &mut self,
+        build: &Build,
+        module: &Path,
+        variant: &str,
+    ) -> Result<Option<SystemTime>, Unavailable> {
+        if let Some(time) = self.latest_inputs.get(&build.xml) {
+            return Ok(*time);
+        }
+        // Record the visit before loading dependencies in case reports refer to each other.
+        self.latest_inputs.insert(build.xml.clone(), None);
+        let mut newest = None;
+        let xml_time = self.stamp(&build.xml);
+        let report_time = self.stamp(&build.report);
+        let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
+            return Err(Unavailable::Missing);
+        };
+        let oldest = xml_time.min(report_time);
+        let src_dir = module.join("src");
+        self.stamp(&src_dir);
+        for set in fs::read_dir(src_dir).into_iter().flatten().flatten() {
+            if source_set_matches(&set.file_name().to_string_lossy(), variant) {
+                newest = newest.max(self.stamp(&set.path().join(NAME)));
+            }
+        }
+
+        let text = fs::read_to_string(&build.report).map_err(|_| Unavailable::Missing)?;
+        let report = parse_report(&text, module);
+        if report.is_empty() {
+            return Err(Unavailable::Invalid);
+        }
+        for node in report.values() {
+            for decision in node
+                .element
+                .iter()
+                .chain(node.attributes.values().flatten())
+            {
+                if let Some((dependency, module, variant)) = Build::intermediate(&decision.path) {
+                    newest = newest.max(self.load(&dependency, module, variant)?);
+                } else {
+                    let file = decision
+                        .path
+                        .to_str()
+                        .and_then(|path| path.split_once("!/"))
+                        .map_or(decision.path.as_ref(), |(archive, _)| Path::new(archive));
+                    let stamp = self.stamp(file);
+                    if stamp.is_none() && decision.start.is_some() {
+                        return Err(Unavailable::Stale);
+                    }
+                    newest = newest.max(stamp);
+                    let mut source = self.terminal_source(decision, module);
+                    if source.kind != Kind::Generated {
+                        source.position = Some((1, 1));
+                        self.sources
+                            .entry((source.kind, source.path.clone()))
+                            .or_insert(source);
+                    }
+                }
+            }
+        }
+
+        if newest.is_some_and(|time| time > oldest) {
+            return Err(Unavailable::Stale);
+        }
+        let xml = fs::read_to_string(&build.xml).map_err(|_| Unavailable::Missing)?;
+        let spans = build_spans(&xml, &report, self, module)?;
+        let longest_line = xml.lines().map(str::len).max().unwrap_or(0);
+        let lines = std::iter::once(0)
+            .chain(xml.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        self.documents.insert(
+            build.xml.clone(),
+            Manifest {
+                xml,
+                spans,
+                sources: Vec::new(),
+                lines,
+                longest_line,
+            },
+        );
+        self.latest_inputs.insert(build.xml.clone(), newest);
+        Ok(newest)
+    }
+
+    fn terminal_source(&self, decision: &Decision, module: &Path) -> Source {
+        let library = decision
+            .label
+            .as_ref()
+            .filter(|name| !name.starts_with(':'))
+            .cloned();
+        let kind = if decision.action == Action::Injected && decision.start.is_none() {
+            Kind::Generated
+        } else if library.is_some() || gradle_cache(&decision.path) {
+            Kind::Library
+        } else if let Some(project_module) = self.project.module_of(&decision.path) {
+            if project_module.dir == self.owner {
+                Kind::Own
+            } else {
+                Kind::Module
+            }
+        } else if decision.path.starts_with(module) || decision.label.is_some() {
+            Kind::Module
+        } else {
+            Kind::Library
+        };
+        let path =
+            if kind == Kind::Library && decision.path.extension().is_some_and(|ext| ext == "aar") {
+                PathBuf::from(format!("{}!/{NAME}", decision.path.display())).into()
+            } else {
+                decision.path.clone()
+            };
+        Source {
+            path,
+            position: decision.start,
+            kind,
+            library,
+        }
+    }
+
+    fn origins(&self, records: &[&Decision], module: &Path) -> Arc<[Source]> {
+        let mut sources = Vec::new();
+        for record in records
+            .iter()
+            .filter(|record| record.action != Action::Other)
+        {
+            if let Some(doc) = self.documents.get(record.path.as_ref()) {
+                let span = record.start.and_then(|(line, col)| {
+                    let start = *doc.lines.get((line - 1) as usize)?;
+                    doc.link_at(start + crate::lsp::offset(&doc.xml[start..], 0, col - 1))
+                });
+                if let Some(span) = span {
+                    for source in span.sources.iter() {
+                        if !sources.contains(source) {
+                            sources.push(source.clone());
+                        }
+                    }
+                }
+            } else if Build::intermediate(&record.path).is_none() {
+                let source = self.terminal_source(record, module);
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        sources.into()
+    }
+}
+
+fn source_set_matches(set: &str, variant: &str) -> bool {
+    set == "main"
+        || variant
+            .match_indices(|c: char| c.is_ascii_uppercase())
+            .map(|(i, _)| i)
+            .chain([variant.len()])
+            .any(|end| {
+                variant[..end].eq_ignore_ascii_case(set)
+                    || variant[..end]
+                        .get(end.saturating_sub(set.len())..)
+                        .is_some_and(|tail| {
+                            tail.eq_ignore_ascii_case(set)
+                                && variant
+                                    .as_bytes()
+                                    .get(end - set.len())
+                                    .is_some_and(u8::is_ascii_uppercase)
+                        })
+            })
+}
+
+pub fn gradle_cache(path: &Path) -> bool {
+    path.ancestors().any(|p| {
+        p.file_name().is_some_and(|name| name == "caches")
+            && (p
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == ".gradle")
+                || std::env::var_os("GRADLE_USER_HOME")
+                    .is_some_and(|root| p.parent() == Some(Path::new(&root))))
+    })
+}
+
+fn node_record<'a>(
+    report: &'a Report,
+    node: roxmltree::Node<'_, '_>,
+    package: &str,
+) -> Option<(&'a str, &'a NodeDecisions)> {
+    let tag = node.tag_name().name();
+    let android = |name| node.attribute((ANDROID, name));
+    let key = match tag {
+        "intent" | "intent-filter" => {
+            let mut parts = Vec::new();
+            for child in node.children().filter(roxmltree::Node::is_element) {
+                let tag = child.tag_name().name();
+                let names: &[&str] = match tag {
+                    "action" | "category" => &["name"],
+                    "data" => &[
+                        "scheme",
+                        "host",
+                        "mimeType",
+                        "port",
+                        "path",
+                        "pathPattern",
+                        "pathPrefix",
+                    ],
+                    _ => &[],
+                };
+                parts.extend(names.iter().filter_map(|name| {
+                    child
+                        .attribute((ANDROID, *name))
+                        .map(|value| format!("{tag}:{name}:{value}"))
+                }));
+            }
+            parts.sort_unstable();
+            Some(parts.join("+"))
+        }
+        "provider"
+            if node
+                .parent_element()
+                .is_some_and(|n| n.has_tag_name("queries")) =>
+        {
+            android("authorities").map(str::to_owned)
+        }
+        "screen"
+        | "sdk-library"
+        | "uses-sdk-library"
+        | "static-library"
+        | "uses-static-library" => {
+            let attributes = match tag {
+                "screen" => ["screenSize", "screenDensity"],
+                "sdk-library" | "uses-sdk-library" => ["name", "versionMajor"],
+                _ => ["name", "version"],
+            };
+            Some(
+                attributes
+                    .into_iter()
+                    .filter_map(android)
+                    .collect::<Vec<_>>()
+                    .join("+"),
+            )
+        }
+        _ => android("name")
+            .or_else(|| android("glEsVersion"))
+            .or_else(|| android("accessDefaultComponents"))
+            .map(str::to_owned),
+    };
+    let get = |key: &str| {
+        report
+            .get_key_value(key)
+            .map(|(key, node)| (key.as_str(), node))
+    };
+    if let Some(key) = key {
+        if let Some(entry) = get(&format!("{tag}#{key}")) {
+            return Some(entry);
+        }
+        if !package.is_empty() && (key.starts_with('.') || !key.contains('.')) {
+            let key = key.trim_start_matches('.');
+            if let Some(entry) = get(&format!("{tag}#{package}.{key}")) {
+                return Some(entry);
+            }
+        }
+    }
+    get(tag)
+}
+
+fn scoped<'a>(records: &'a [Decision], parents: &[&Decision]) -> Vec<&'a Decision> {
+    let within = |record: &Decision| parents.iter().any(|parent| parent.contains(record));
+    if records.iter().any(within) {
+        // Synthetic records have no range to match against.
+        records
+            .iter()
+            .filter(|record| record.start.is_none() || within(record))
+            .collect()
+    } else {
+        records.iter().collect()
+    }
+}
+
+fn build_spans(
+    xml: &str,
+    report: &Report,
+    resolver: &Resolver<'_>,
+    module: &Path,
+) -> Result<Vec<Span>, Unavailable> {
+    let doc = roxmltree::Document::parse(xml).map_err(|_| Unavailable::Invalid)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "manifest" {
+        return Err(Unavailable::Invalid);
+    }
+    let package = root.attribute("package").unwrap_or_default();
+    let mut records = HashMap::new();
+    let elements: Vec<_> = root
+        .descendants()
+        .filter(roxmltree::Node::is_element)
+        .map(|node| (node, node_record(report, node, package)))
+        .collect();
+    let mut occurrences = HashMap::new();
+    for (node, record) in &elements {
+        if let Some((key, _)) = record {
+            *occurrences
+                .entry((node.parent_element(), *key))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut seen = HashMap::new();
+    let mut spans = Vec::new();
+    for (node, record) in elements {
+        let (key, decision) = record.map_or(("", None), |(key, decision)| (key, Some(decision)));
+        let parent = node.parent_element();
+        let parents: &[&Decision] = parent
+            .and_then(|n| records.get(&n.id()))
+            .map_or(&[], Vec::as_slice);
+        let mut origins = decision.map_or_else(Vec::new, |d| scoped(&d.element, parents));
+        let occurrence = (parent, key);
+        if occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
+            let added: Vec<_> = origins
+                .iter()
+                .copied()
+                .filter(|d| d.action == Action::Added)
+                .collect();
+            let index = seen.entry(occurrence).or_insert(0);
+            if added.len() == occurrences[&occurrence] {
+                origins = vec![added[*index]];
+            }
+            *index += 1;
+        }
+        let source = resolver.origins(&origins, module);
+
+        let range = node.range();
+        let mut pos = range.start + 1;
+        pos += xml[pos..]
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .ok_or(Unavailable::Invalid)?;
+        spans.push(Span {
+            range: range.start..pos,
+            sources: source.clone(),
+        });
+        // roxmltree omits xmlns declarations from attributes. Scan the already-validated opening
+        // tag to preserve exact byte ranges for both namespace declarations and ordinary attributes.
+        loop {
+            pos += xml[pos..].len() - xml[pos..].trim_start().len();
+            if matches!(xml.as_bytes().get(pos), Some(b'/' | b'>')) {
+                let end = pos + if xml.as_bytes()[pos] == b'/' { 2 } else { 1 };
+                spans.push(Span {
+                    range: pos..end,
+                    sources: source.clone(),
+                });
+                if end < range.end
+                    && let Some(close) = xml[..range.end].rfind('<')
+                {
+                    spans.push(Span {
+                        range: close..range.end,
+                        sources: source.clone(),
+                    });
+                }
+                break;
+            }
+            let equals = pos + xml[pos..].find('=').ok_or(Unavailable::Invalid)?;
+            let name = xml[pos..equals].trim_end();
+            let value = xml[equals + 1..].trim_start();
+            let quote = value.chars().next().ok_or(Unavailable::Invalid)?;
+            let end =
+                xml.len() - value.len() + value[1..].find(quote).ok_or(Unavailable::Invalid)? + 2;
+            let canonical = name.split_once(':').and_then(|(prefix, local)| {
+                match node.lookup_namespace_uri(Some(prefix)) {
+                    Some(ANDROID) => Some(format!("android:{local}")),
+                    Some(TOOLS) => Some(format!("tools:{local}")),
+                    _ => None,
+                }
+            });
+            let actions = decision.and_then(|d| {
+                d.attributes
+                    .get(name)
+                    .or_else(|| d.attributes.get(canonical.as_deref()?))
+            });
+            let sources = actions.map_or_else(
+                || Arc::from([]),
+                |a| resolver.origins(&scoped(a, &origins), module),
+            );
+            spans.push(Span {
+                range: pos..end,
+                sources,
+            });
+            pos = end;
+        }
+        records.insert(node.id(), origins);
+    }
+    spans.sort_unstable_by_key(|span| span.range.start);
+    Ok(spans)
+}
+
+#[cfg(test)]
+#[path = "manifest_tests.rs"]
+pub(crate) mod tests;

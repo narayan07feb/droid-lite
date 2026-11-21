@@ -86,6 +86,9 @@ impl App {
     }
 
     pub(super) fn replace_current(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         self.refresh_find();
         let (Some(bar), Some(t)) = (self.find.as_ref(), self.tabs.get_mut(self.active)) else {
             return;
@@ -100,6 +103,9 @@ impl App {
     }
 
     pub(super) fn replace_all(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         self.refresh_find();
         let (Some(bar), Some(t)) = (self.find.as_ref(), self.tabs.get_mut(self.active)) else {
             return;
