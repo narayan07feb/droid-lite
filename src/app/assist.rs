@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 
 /// The ⌥Enter list at the caret.
 pub(super) struct FixPopup {
-    fixes: Vec<Fix>,
-    selected: usize,
-    pos: egui::Pos2,
+    pub(super) fixes: Vec<Fix>,
+    pub(super) selected: usize,
+    pub(super) pos: egui::Pos2,
     /// The frame it opened in: the key press that opened it is not a click outside.
-    frame: u64,
+    pub(super) frame: u64,
+    /// The tab and buffer revision the fixes were computed for.
+    pub(super) origin: PathBuf,
+    pub(super) rev: u64,
 }
 
 /// The New file window.
@@ -164,6 +167,8 @@ impl App {
             selected: 0,
             pos: self.caret_pos.unwrap_or(egui::pos2(200.0, 200.0)),
             frame: self.frames,
+            origin: t.path.clone(),
+            rev: t.rev,
         });
     }
 
@@ -215,7 +220,24 @@ impl App {
             .collect()
     }
 
+    /// Applies a fix of the popup only to the tab and buffer it was computed for, and never to a
+    /// read-only view.
+    fn apply_fix_for(&mut self, p: &FixPopup, i: usize) {
+        let current = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.path == p.origin && t.rev == p.rev);
+        if self.active_editor_readonly() || !current {
+            self.status = "The quick fix is out of date".into();
+            return;
+        }
+        self.apply_fix(p.fixes[i].clone());
+    }
+
     fn apply_fix(&mut self, f: Fix) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -295,7 +317,7 @@ impl App {
             self.fix_popup = None;
         } else if key(Key::Enter) {
             let p = self.fix_popup.take().expect("checked above");
-            self.apply_fix(p.fixes[p.selected].clone());
+            self.apply_fix_for(&p, p.selected);
         }
     }
 
@@ -324,7 +346,7 @@ impl App {
         let opened_now = p.frame == self.frames;
         if let Some(i) = chosen {
             let p = self.fix_popup.take().expect("shown above");
-            self.apply_fix(p.fixes[i].clone());
+            self.apply_fix_for(&p, i);
         } else if !opened_now && area.response.clicked_elsewhere() {
             self.fix_popup = None;
         }
@@ -519,7 +541,14 @@ impl App {
     /// Reads the app module's build variants (on open and when the picker opens).
     pub(super) fn load_variants(&mut self) {
         let Some(p) = &self.project else { return };
-        let Some((m, _)) = crate::device::app_modules(p).into_iter().next() else {
+        // The app module's variants (Run App, tests); a project with only Android libraries uses
+        // the first library, so the Merged Manifest view can pick its variant.
+        let module = crate::device::app_modules(p)
+            .into_iter()
+            .next()
+            .map(|(m, _)| m)
+            .or_else(|| p.modules.iter().find(|m| is_android(&build_text(m))).cloned());
+        let Some(m) = module else {
             self.variants.clear();
             return;
         };

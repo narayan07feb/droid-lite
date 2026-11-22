@@ -99,6 +99,7 @@ pub struct Snapshot {
     inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
     /// The merged XML and report of every build the view was resolved through.
     artifacts: Arc<Vec<PathBuf>>,
+    outside: Arc<HashMap<PathBuf, Option<SystemTime>>>,
 }
 
 /// The freshness data of a snapshot, cheap to move to a worker thread.
@@ -106,6 +107,7 @@ pub struct Snapshot {
 pub struct Checker {
     inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
     artifacts: Arc<Vec<PathBuf>>,
+    outside: Arc<HashMap<PathBuf, Option<SystemTime>>>,
 }
 
 impl Checker {
@@ -116,7 +118,8 @@ impl Checker {
         let text = path.to_string_lossy();
         let file = text.split_once("!/").map_or(path, |(archive, _)| Path::new(archive));
         let same = |path: &Path| self.inputs.get(path).is_none_or(|old| modified(path) == *old);
-        same(file) && self.artifacts.iter().all(|artifact| same(artifact))
+        let outside_same = self.outside.get(file).is_none_or(|old| modified(file) == *old);
+        same(file) && outside_same && self.artifacts.iter().all(|artifact| same(artifact))
     }
 }
 
@@ -139,6 +142,8 @@ impl Snapshot {
             owner: module,
             inputs: HashMap::new(),
             documents: HashMap::new(),
+            identities: Default::default(),
+            outside_inputs: HashMap::new(),
             latest_inputs: HashMap::new(),
             sources: BTreeMap::new(),
             depth: 0,
@@ -161,9 +166,10 @@ impl Snapshot {
                 if resolver.too_deep || cancel.load(Ordering::Relaxed) {
                     return Err(Unavailable::Invalid);
                 }
+                let identity = resolver.identity(&build.xml);
                 resolver
                     .documents
-                    .remove(&build.xml)
+                    .remove(&identity)
                     .ok_or(Unavailable::Invalid)
             })
             .map(|mut manifest| {
@@ -174,6 +180,7 @@ impl Snapshot {
             result,
             inputs: Arc::new(resolver.inputs),
             artifacts: Arc::new(resolver.artifacts),
+            outside: Arc::new(resolver.outside_inputs),
         }
     }
 
@@ -186,6 +193,7 @@ impl Snapshot {
         Checker {
             inputs: self.inputs.clone(),
             artifacts: self.artifacts.clone(),
+            outside: self.outside.clone(),
         }
     }
 
@@ -201,23 +209,27 @@ pub fn inputs_changed(inputs: &HashMap<PathBuf, Option<SystemTime>>) -> bool {
 /// A manifest the editor must not change: a library or archive entry, a generated file under a
 /// `build` folder, or any file that resolves (through symlinks too) outside the project.
 pub fn protected(root: Option<&Path>, path: &Path) -> bool {
-    if path.file_name().is_none_or(|name| name != NAME) {
-        return false;
-    }
-    if crate::libs::is_archive_path(path) || gradle_cache(path) {
-        return true;
+    if crate::libs::is_archive_path(path) {
+        return path.file_name().is_some_and(|name| name == NAME);
     }
     // Resolve the final link, or for a file that is not there the parent and the name. A link
-    // that leads nowhere can still be created through, so it counts as protected.
+    // that leads nowhere can still be created through, so it counts as protected. The target
+    // decides what the file is: an alias with another name is the same manifest.
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
-        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => return true,
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            return path.file_name().is_some_and(|name| name == NAME);
+        }
         Err(_) => match (path.parent().and_then(|p| fs::canonicalize(p).ok()), path.file_name()) {
             (Some(parent), Some(name)) => parent.join(name),
-            _ => return true,
+            _ => return path.file_name().is_some_and(|name| name == NAME),
         },
     };
-    if gradle_cache(&canonical) {
+    let named = |p: &Path| p.file_name().is_some_and(|name| name == NAME);
+    if !named(path) && !named(&canonical) {
+        return false;
+    }
+    if gradle_cache(path) || gradle_cache(&canonical) {
         return true;
     }
     let Some(root) = root else { return false };
@@ -446,7 +458,11 @@ struct Resolver<'a> {
     project: &'a Project,
     owner: &'a Path,
     inputs: HashMap<PathBuf, Option<SystemTime>>,
+    /// Merged documents by canonical identity, so two spellings of one file share a document.
     documents: HashMap<PathBuf, Manifest>,
+    identities: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Files that outside records open: checked per link, never for the whole view.
+    outside_inputs: HashMap<PathBuf, Option<SystemTime>>,
     latest_inputs: HashMap<PathBuf, Option<SystemTime>>,
     sources: BTreeMap<(Kind, Arc<Path>), Source>,
     depth: usize,
@@ -461,6 +477,16 @@ struct Resolver<'a> {
 const MAX_DEPTH: usize = 128;
 
 impl Resolver<'_> {
+    /// The canonical form of a path (cached): the identity of an artifact however it is spelled.
+    fn identity(&self, path: &Path) -> PathBuf {
+        if let Some(known) = self.identities.borrow().get(path) {
+            return known.clone();
+        }
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.identities.borrow_mut().insert(path.to_path_buf(), canonical.clone());
+        canonical
+    }
+
     fn stamp(&mut self, path: &Path) -> Option<SystemTime> {
         if let Some(time) = self.inputs.get(path) {
             return *time;
@@ -496,7 +522,7 @@ impl Resolver<'_> {
         variant: &str,
     ) -> Result<Option<SystemTime>, Unavailable> {
         // Aliases of one artifact (`a/../b`, symlinks) share a key.
-        let key = fs::canonicalize(&build.xml).unwrap_or_else(|_| build.xml.clone());
+        let key = self.identity(&build.xml);
         if let Some(time) = self.latest_inputs.get(&key) {
             return Ok(*time);
         }
@@ -560,6 +586,10 @@ impl Resolver<'_> {
                     // Build leftovers and files of another checkout say nothing about freshness.
                     let tracked = !decision.outside && !self.build_output(&decision.path);
                     let stamp = if tracked { self.stamp(file) } else { None };
+                    // An outside file only guards its own jump, not the whole view.
+                    if decision.outside && decision.start.is_some() {
+                        self.outside_inputs.insert(file.to_path_buf(), modified(file));
+                    }
                     // Only a missing source of this project's own modules means the merge is stale.
                     if tracked && stamp.is_none() && decision.start.is_some() && self.module_src(file)
                     {
@@ -589,8 +619,9 @@ impl Resolver<'_> {
         let lines = std::iter::once(0)
             .chain(xml.match_indices('\n').map(|(index, _)| index + 1))
             .collect();
+        let identity = self.identity(&build.xml);
         self.documents.insert(
-            build.xml.clone(),
+            identity,
             Manifest {
                 xml,
                 spans,
@@ -620,11 +651,59 @@ impl Resolver<'_> {
             .is_some_and(|m| path.strip_prefix(&m.dir).is_ok_and(|rel| rel.starts_with("src")))
     }
 
-    /// Where a path of another checkout lies in this one: the checkout prefix and the path below
-    /// this project's root. Only a project module named by the record's `[:module]` label, or the
-    /// report's own module for an unlabeled record, can be mapped. A library label, an unknown
-    /// module or a path that matches no module folder stays where it is.
-    fn relocation(&self, d: &Decision, own: &Path, restored: bool) -> Option<(String, PathBuf)> {
+    /// Relocation rule (build caches restore reports written by another checkout):
+    ///
+    /// 1. The old checkout prefix is PROVEN only by a contributing record (not REJECTED or
+    ///    IMPLIED) with no label that points at the report's OWN module manifest,
+    ///    `<prefix>/<module>/src/<set>/AndroidManifest.xml`, in a module whose build script does
+    ///    not move its manifest (`manifest.srcFile`). The most common such prefix wins.
+    /// 2. A record is mapped into this checkout only if its path starts with that prefix AND
+    ///    the mapped file is a local module's own default source manifest or merged-manifest
+    ///    output (`<module>/src/<set>/AndroidManifest.xml`, `<module>/build/intermediates/...`).
+    ///    A `[:module]` label must name that local module; a library label never maps.
+    /// 3. Everything else stays where it is: an outside, read-only file.
+    fn proven_prefix(&self, report: &Report, own: &Path) -> Option<String> {
+        let root = &self.project.root;
+        if self.custom_manifest(own) {
+            return None;
+        }
+        let rel = own.strip_prefix(root).ok()?;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for node in report.values() {
+            for d in node.element.iter().chain(node.attributes.values().flatten()) {
+                let foreign = d.path.is_absolute()
+                    && !d.path.starts_with(root)
+                    && !gradle_cache(&d.path)
+                    && !crate::libs::is_archive_path(&d.path);
+                if d.action == Action::Other || d.label.is_some() || !foreign {
+                    continue;
+                }
+                let Some(text) = d.path.to_str() else { continue };
+                let marker = Path::new("/").join(rel).join("src");
+                let Some(marker) = marker.to_str() else { continue };
+                // `<prefix><marker>/<set>/AndroidManifest.xml`
+                let Some(at) = text.rfind(&format!("{marker}/")) else { continue };
+                let tail = &text[at + marker.len() + 1..];
+                if tail.split('/').count() == 2 && tail.ends_with("/AndroidManifest.xml") {
+                    *counts.entry(text[..at].to_string()).or_default() += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(prefix, _)| prefix)
+    }
+
+    /// Whether the module's build script moves its manifest, so its default path says nothing.
+    fn custom_manifest(&self, dir: &Path) -> bool {
+        ["build.gradle", "build.gradle.kts"].iter().any(|name| {
+            fs::read_to_string(dir.join(name))
+                .is_ok_and(|t| t.contains("manifest.srcFile") || t.contains("manifest.setSrcFile"))
+        })
+    }
+
+    fn relocation(&self, d: &Decision, own: &Path, prefix: &str, restored: bool) -> Option<PathBuf> {
         let root = &self.project.root;
         let path: &Path = &d.path;
         if !path.is_absolute()
@@ -635,29 +714,33 @@ impl Resolver<'_> {
         {
             return None;
         }
-        let rel = match d.label.as_deref() {
+        let module_dir = match d.label.as_deref() {
             Some(name) if name.starts_with(':') => {
-                let module = self.project.modules.iter().find(|m| m.name == name)?;
-                module.dir.strip_prefix(root).ok()?.to_path_buf()
+                self.project.modules.iter().find(|m| m.name == name)?.dir.clone()
             }
             Some(_) => return None,
-            None => own.strip_prefix(root).ok()?.to_path_buf(),
+            None => own.to_path_buf(),
         };
-        let text = path.to_str()?;
-        ["src", "build"].into_iter().find_map(|folder| {
-            let marker = Path::new("/").join(&rel).join(folder);
-            let at = text.rfind(&format!("{}/", marker.to_str()?))?;
-            let candidate = root.join(&text[at + 1..]);
-            // The root module's folders are `/src/` and `/build/` in any path: only a report
-            // restored wholesale from another checkout, and a file that exists here, can use them.
-            let known = !rel.as_os_str().is_empty() || (restored && candidate.exists());
-            known.then(|| (text[..at].to_string(), candidate))
-        })
+        if self.custom_manifest(&module_dir) {
+            return None;
+        }
+        let relative = path.to_str()?.strip_prefix(prefix)?.strip_prefix('/')?;
+        let candidate = root.join(relative);
+        let inside = candidate.strip_prefix(&module_dir).ok()?;
+        let default_source = {
+            let mut parts = inside.components();
+            parts.next().is_some_and(|c| c.as_os_str() == "src")
+                && parts.clone().count() == 2
+                && candidate.file_name().is_some_and(|n| n == NAME)
+        };
+        let output = inside.starts_with("build") && Build::intermediate(&candidate).is_some();
+        let root_module = module_dir == *root;
+        // The root module's folders are `/src/` and `/build/` in any path: only a report restored
+        // wholesale from another checkout, and a file that exists here, can use them.
+        ((default_source || output) && (!root_module || (restored && candidate.exists())))
+            .then_some(candidate)
     }
 
-    /// Build caches restore reports written by another checkout. A foreign record is mapped into
-    /// this checkout only when its module is a local one AND it shares the checkout prefix of the
-    /// report's other records; everything else stays an outside file.
     fn relocate_report(&self, report: &mut Report, own: &Path) {
         let root = &self.project.root;
         // A report restored from another checkout has no record of this checkout's own sources.
@@ -667,25 +750,7 @@ impl Resolver<'_> {
                 .chain(node.attributes.values().flatten())
                 .any(|d| d.path.starts_with(root.join("src")))
         });
-        // The checkout prefix: the most common one among the unlabeled records of the report's
-        // own module (ties go to the smaller text), else among the labeled ones.
-        let mut own_count: BTreeMap<String, usize> = BTreeMap::new();
-        let mut labeled_count: BTreeMap<String, usize> = BTreeMap::new();
-        for node in report.values() {
-            for d in node.element.iter().chain(node.attributes.values().flatten()) {
-                if let Some((p, _)) = self.relocation(d, own, restored) {
-                    let counts = if d.label.is_none() { &mut own_count } else { &mut labeled_count };
-                    *counts.entry(p).or_default() += 1;
-                }
-            }
-        }
-        let common = |counts: BTreeMap<String, usize>| {
-            counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(prefix, _)| prefix)
-        };
-        let prefix = common(own_count).or_else(|| common(labeled_count));
+        let prefix = self.proven_prefix(report, own);
         for node in report.values_mut() {
             for d in node
                 .element
@@ -700,9 +765,9 @@ impl Resolver<'_> {
                 if !foreign {
                     continue;
                 }
-                match self.relocation(d, own, restored) {
-                    Some((p, mapped)) if prefix.as_deref() == Some(p.as_str()) => d.path = mapped.into(),
-                    _ => d.outside = true,
+                match prefix.as_deref().and_then(|p| self.relocation(d, own, p, restored)) {
+                    Some(mapped) => d.path = mapped.into(),
+                    None => d.outside = true,
                 }
             }
         }
@@ -751,7 +816,7 @@ impl Resolver<'_> {
             .iter()
             .filter(|record| record.action != Action::Other)
         {
-            if let Some(doc) = self.documents.get(record.path.as_ref()) {
+            if let Some(doc) = self.documents.get(&self.identity(&record.path)) {
                 let span = record.start.and_then(|(line, col)| {
                     let start = *doc.lines.get((line - 1) as usize)?;
                     doc.link_at(start + crate::lsp::offset(&doc.xml[start..], 0, col - 1))

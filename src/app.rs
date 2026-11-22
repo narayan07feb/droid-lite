@@ -380,6 +380,9 @@ pub struct App {
     readonly_paths: std::collections::HashSet<PathBuf>,
     /// Bumped when a Gradle run finishes: the generation of the merged manifest artifacts.
     manifest_gen: u64,
+    /// Whether a module's build script is a merged-view entry point (no source manifest), cached
+    /// so tab drawing does not stat a file every frame.
+    nosrc_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, bool)>>,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -509,8 +512,11 @@ impl App {
             lsp: None,
             tabs: Vec::new(),
             manifest_view: Default::default(),
-            readonly_paths: Default::default(),
+            readonly_paths: load_setting("readonly-paths")
+                .map(|t| t.lines().map(PathBuf::from).collect())
+                .unwrap_or_default(),
             manifest_gen: 0,
+            nosrc_cache: Default::default(),
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),

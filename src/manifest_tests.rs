@@ -519,10 +519,9 @@ fn a_restored_checkout_follows_the_local_feature_artifacts() {
     let fixture = Fixture::new("restored");
     let root = fixture.0.display().to_string();
     let old = "/Users/someone/OldCheckout";
+    // Both reports were restored wholesale: their own manifests prove the old prefix.
     fixture.edit_report("feature", "debug", |t| t.replace(&root, old));
-    fixture.edit_report("app", "debug", |t| {
-        t.replace(&format!("{root}/feature/"), &format!("{old}/feature/"))
-    });
+    fixture.edit_report("app", "debug", |t| t.replace(&root, old));
     assert!(!Path::new(old).exists());
     let doc = fixture
         .load("debug")
@@ -1049,4 +1048,76 @@ fn a_record_with_another_checkout_prefix_is_not_mapped_in() {
     let enabled = &contributors(&doc, "android:enabled")[0];
     assert!(!enabled.outside, "{enabled:?}");
     assert_eq!(enabled.path.as_ref(), fixture.0.join("feature/src/main/AndroidManifest.xml"));
+}
+
+#[test]
+fn a_configured_external_manifest_is_not_mapped_to_a_local_suffix() {
+    let fixture = Fixture::new("configured");
+    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let vendor = "/vendor/feature/src/main/AndroidManifest.xml";
+    fs::write(
+        fixture.0.join("feature/build.gradle"),
+        "plugins { id 'com.android.library' }\nandroid { sourceSets { main { manifest.srcFile '/vendor/feature/src/main/AndroidManifest.xml' } } }\n",
+    )
+    .unwrap();
+    fixture.edit_report("feature", "debug", |t| t.replace(&src, vendor));
+    let doc = fixture.load("debug").result.unwrap();
+    let activity = &contributors(&doc, "<activity")[1];
+    assert!(activity.outside, "{activity:?}");
+    assert_eq!(activity.path.to_str(), Some(vendor));
+}
+
+#[test]
+fn rejected_records_do_not_vote_for_the_checkout_prefix() {
+    let fixture = Fixture::new("votes");
+    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let a = "/old/A/feature/src/main/AndroidManifest.xml";
+    let b = "/other/B/feature/src/main/AndroidManifest.xml";
+    fixture.edit_report("feature", "debug", |t| {
+        let rejected: String = (1..=6).map(|i| format!("REJECTED from {b}:{i}:1-9\n")).collect();
+        t.replace(&src, a).replacen("activity#", &format!("service#example.rejected\n{rejected}activity#"), 1)
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let enabled = &contributors(&doc, "android:enabled")[0];
+    assert!(!enabled.outside, "{enabled:?}");
+    assert_eq!(enabled.path.as_ref(), fixture.0.join("feature/src/main/AndroidManifest.xml"));
+}
+
+#[test]
+fn two_spellings_of_one_dependency_artifact_keep_all_links() {
+    let fixture = Fixture::new("spellings");
+    let out = Build::new(&fixture.0.join("feature"), "debug").library_xml_candidates()[0].clone();
+    let alias = fixture.0.join("feature/../feature").join(out.strip_prefix(fixture.0.join("feature")).unwrap());
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            &format!("{}:12:13-35", out.display()),
+            &format!("{}:12:13-35", alias.display()),
+        )
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    assert_eq!(contributors(&doc, "<activity")[1].position, Some((3, 9)));
+    assert_eq!(contributors(&doc, "android:enabled")[0].position, Some((3, 42)));
+}
+
+#[test]
+fn an_outside_file_guards_only_its_own_jump() {
+    let fixture = Fixture::new("outside stamp");
+    let outside = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite stamped {}", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    let file = outside.join("AndroidManifest.xml");
+    fs::write(&file, fs::read_to_string(fixture.0.join("feature/src/main/AndroidManifest.xml")).unwrap()).unwrap();
+    let cache = fixture
+        .0
+        .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+    // The library is a file outside the project (no label cache, no module).
+    fixture.edit_report("app", "debug", |t| t.replace(&format!("[example.fixture:library:1.0] {}", cache.display()), &format!("[:ghost] {}", file.display())));
+    let snapshot = fixture.load("debug");
+    let own = fixture.0.join("app/src/main/AndroidManifest.xml");
+    let checker = snapshot.checker();
+    assert!(checker.is_current(&file) && checker.is_current(&own));
+    fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    assert!(!checker.is_current(&file), "the changed outside file is not followed");
+    assert!(checker.is_current(&own), "the other contributors still are");
+    assert!(!inputs_changed(&snapshot.watch()), "the whole view is not stale");
+    let _ = fs::remove_dir_all(&outside);
 }
