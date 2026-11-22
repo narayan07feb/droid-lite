@@ -397,6 +397,26 @@ impl App {
         });
     }
 
+    /// Extracts the selection into a variable, only in the tab the extraction started in and never
+    /// while a read-only view (the merged manifest) is shown.
+    pub(super) fn apply_extract(&mut self, path: &Path, sel: &Range<usize>, name: &str) -> bool {
+        if self.active_editor_readonly() {
+            return false;
+        }
+        self.tabs.get_mut(self.active).is_some_and(|t| {
+            t.path == path
+                && match refactor::extract_variable(&t.text, sel.clone(), name) {
+                    Some((text, at)) => {
+                        t.text = text;
+                        t.goto = Some(at);
+                        t.reanalyse();
+                        true
+                    }
+                    None => false,
+                }
+        })
+    }
+
     pub(super) fn refactor_window(&mut self, ctx: &egui::Context) {
         let Some(state) = self.refactor.take() else {
             return;
@@ -549,22 +569,7 @@ impl App {
                                 .small(),
                         );
                     });
-                // The edit applies only to the tab it started in, and never to a read-only view.
-                let editable = !self.active_editor_readonly();
-                let done = enter
-                    && editable
-                    && self.tabs.get_mut(self.active).is_some_and(|t| {
-                        t.path == path
-                            && match refactor::extract_variable(&t.text, sel.clone(), &name) {
-                            Some((text, at)) => {
-                                t.text = text;
-                                t.goto = Some(at);
-                                t.reanalyse();
-                                true
-                            }
-                            None => false,
-                        }
-                    });
+                let done = enter && self.apply_extract(&path, &sel, &name);
                 if done {
                     let t = &self.tabs[self.active];
                     let (path, text) = (t.path.clone(), t.text.clone());

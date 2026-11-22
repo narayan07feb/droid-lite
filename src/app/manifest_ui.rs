@@ -1726,26 +1726,30 @@ mod tests {
         let app = fixture.0.join("app/src/main/AndroidManifest.xml");
         h.state_mut().open_file(&app, None);
         h.step();
-        let active = h.state().active;
-        let at = h.state().tabs[active].text.find("Fixture").unwrap();
-        h.state_mut().tabs[active].selection = at..at + 7;
-        h.state_mut().tabs[active].cursor = at;
         show_merged(&mut h);
-        let before = h.state().tabs[active].text.clone();
+        // The hidden buffer holds an expression the extraction can act on, with it selected.
+        let active = h.state().active;
+        let code = "fun f() {\n    val a = 1 + 2\n}\n";
+        let at = code.find("1 + 2").unwrap();
+        {
+            let tab = &mut h.state_mut().tabs[active];
+            tab.text = code.to_string();
+            tab.selection = at..at + 5;
+            tab.cursor = at;
+        }
         h.state_mut().start_extract();
         assert!(h.state().refactor.is_none(), "the menu handler refuses");
         h.state_mut().start_rename();
         assert!(h.state().refactor.is_none());
-        h.state_mut().optimize_imports();
-        // A window already open still cannot apply to the hidden buffer.
-        h.state_mut().refactor = Some(refactor_ui::Refactor::Extract {
-            path: app.clone(),
-            sel: at..at + 7,
-            name: "value".into(),
-        });
-        h.key_press(Key::Enter);
-        h.step();
-        assert_eq!(h.state().tabs[active].text, before);
+        // Control: in the ordinary editor the extraction applies.
+        h.state_mut().select_merged_manifest(None);
+        assert!(h.state_mut().apply_extract(&app, &(at..at + 5), "total"));
+        assert_ne!(h.state().tabs[active].text, code);
+        h.state_mut().tabs[active].text = code.to_string();
+        // A confirmation of a window already open cannot apply to the hidden buffer.
+        h.state_mut().select_merged_manifest(Some(app.clone()));
+        assert!(!h.state_mut().apply_extract(&app, &(at..at + 5), "total"));
+        assert_eq!(h.state().tabs[active].text, code);
     }
 
     #[test]
