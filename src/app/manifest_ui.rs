@@ -15,6 +15,8 @@ pub(super) struct View {
     selected: Option<PathBuf>,
     loaded: Option<Loaded>,
     pending: Option<Pending>,
+    #[cfg(test)]
+    loads: usize,
 }
 
 /// A snapshot being loaded on a worker thread. At most one runs at a time.
@@ -215,6 +217,10 @@ impl App {
                 ctx.request_repaint();
             });
             view.pending = Some(pending);
+            #[cfg(test)]
+            {
+                view.loads += 1;
+            }
         }
     }
 
@@ -746,21 +752,21 @@ mod tests {
         let view = &h.state().manifest_view;
         assert!(view.loaded.is_some(), "the old snapshot stays visible");
         assert_eq!(view.pending.as_ref().map(|p| p.generation), Some(before + 1));
-        // A change while a load runs does not start a second one.
-        h.state_mut().outputs_gen = before + 2;
-        h.step();
-        let view = &h.state().manifest_view;
-        let running = view.pending.as_ref().map(|p| p.generation);
-        assert!(running.is_none_or(|g| g == before + 1), "{running:?}");
+        // Frames while that load runs must not start more loads.
+        for _ in 0..6 {
+            h.step();
+        }
+        assert_eq!(h.state().manifest_view.loads, 2);
         for _ in 0..500 {
             h.step();
             let view = &h.state().manifest_view;
-            if view.pending.is_none() && view.loaded.as_ref().is_some_and(|l| l.generation == before + 2) {
+            if view.pending.is_none() && view.loaded.as_ref().is_some_and(|l| l.generation == before + 1) {
+                assert_eq!(view.loads, 2);
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("the newest generation never loaded");
+        panic!("the new generation never loaded");
     }
 
     #[test]
