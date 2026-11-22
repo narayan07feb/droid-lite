@@ -394,6 +394,8 @@ fn uses_in_files(
 /// Puts the words of file `f` (read at stamp `st`) in the word index, when it is still for
 /// `project` and the index thread does not hold it now (the next search reads the file again).
 fn keep_words(s: &State, project: u64, f: &Path, st: Stamp, trusted: bool, text: &str) {
+    // a file that changed while it was read has words nobody can vouch for later
+    let trusted = trusted && crate::words::unchanged_since(f, &st);
     let words: Vec<&str> = words_of(text).into_iter().collect();
     if let Some(mut i) = s.words.try_lock()
         && s.words.project() == project
@@ -591,7 +593,7 @@ impl Xref {
             let texts = Texts::new(open);
             let cache = Cache::default();
             let mut found: Vec<super::FoundLine> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashMap::new();
             let _ = uses_in_files(
                 s,
                 &texts,
@@ -600,11 +602,21 @@ impl Xref {
                 &files,
                 &targets,
                 |f, text, _, at, access| {
-                    if seen.insert((f.to_path_buf(), at)) {
-                        found.push(super::FoundLine {
-                            access,
-                            ..super::found_line(f, text, at)
-                        });
+                    // a place that means both accessors is one, read and written
+                    match seen.entry((f.to_path_buf(), at)) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(found.len());
+                            found.push(super::FoundLine {
+                                access,
+                                ..super::found_line(f, text, at)
+                            });
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let kept = &mut found[*e.get()];
+                            if kept.access != access {
+                                kept.access = Some(crate::accessors::Access::Both);
+                            }
+                        }
                     }
                 },
             );
@@ -1773,6 +1785,21 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(stopped.is_none());
+    }
+
+    #[test]
+    fn words_kept_for_a_file_that_changed_after_its_stamp_are_not_trusted() {
+        // r8 #4: `keep_words` takes the stamp again
+        let (dir, shared, words) = disk_project("rechanged", &[("A.kt", "package a\nclass A\n")]);
+        let s = State::new(shared, None, words.clone());
+        let v = dir.join("A.kt");
+        let (st, _) = stamp(&v).unwrap();
+        std::fs::write(&v, "package a\nclass AA(val n: Int)\n").unwrap();
+        let project = words.project();
+        keep_words(&s, project, &v, st, true, "package a\nclass A\n");
+        let trusted = words.lock().words().kept(&v).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!trusted, "its words are of the older file");
     }
 
     /// The declarations of `text` as a tab passes them.

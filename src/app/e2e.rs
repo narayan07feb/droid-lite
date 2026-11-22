@@ -1112,6 +1112,10 @@ fn e2e_find_references_on_an_accessor_pair_declared_in_two_files_searches_both()
             ("Sync.kt".to_string(), 6),
         ]
     );
+    // `c.count++` is one place, read and written
+    let inc: Vec<_> = h.state().found.iter().filter(|x| x.line == 4 && x.path.ends_with("Sync.kt")).collect();
+    assert_eq!(inc.len(), 1);
+    assert_eq!(inc[0].access, Some(crate::accessors::Access::Both));
 }
 
 #[test]

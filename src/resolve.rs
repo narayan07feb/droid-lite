@@ -1310,6 +1310,8 @@ pub struct Cache {
     cut: std::cell::Cell<bool>,
     /// The token being resolved is in a Java file ([`Resolver::resolve_tok`]).
     java_site: std::cell::Cell<bool>,
+    /// Where that Java token is (its file and byte), for what only a subclass may call.
+    use_site: RefCell<Option<(PathBuf, usize)>>,
     /// Accessor names are not looked up ([`Resolver::accessor_members`]): the second try after
     /// what they reached was no use.
     no_accessors: std::cell::Cell<bool>,
@@ -1842,6 +1844,13 @@ impl<'a> Resolver<'a> {
                     let Some((f, i)) = self.decl(r) else { continue };
                     for (n, role) in self.kotlin_accessors(&f, i) {
                         if n == name && (role == Role::Set) == (a.count == 1) {
+                            // a `protected set`: for a subclass, or the same package, only
+                            if role == Role::Set
+                                && f.setter_narrowed(m.offset) == Some("protected")
+                                && !self.protected_reaches(c)
+                            {
+                                continue;
+                            }
                             out.push((role == Role::Set, r.clone()));
                         }
                     }
@@ -1851,6 +1860,24 @@ impl<'a> Resolver<'a> {
         }
         out.sort_by_key(|(set, _)| *set);
         out
+    }
+
+    /// Whether the Java use being resolved may call a protected member of class `c`: it is in a
+    /// subclass of `c`, or in its package.
+    fn protected_reaches(&self, c: &DeclRef) -> bool {
+        let Some((path, at)) = self.c.use_site.borrow().clone() else {
+            return false;
+        };
+        let (Some(site), Some((cf, _))) = (self.file(&path), self.decl(c)) else {
+            return false;
+        };
+        if site.syms.package == cf.syms.package {
+            return true;
+        }
+        site.classes_at(at).into_iter().any(|k| {
+            let u = (site.path.clone(), site.syms.decls[k].offset);
+            self.hierarchy_up(&Ty::Decl(u)).contains(&Ty::Decl(c.clone()))
+        })
     }
 
     /// On a receiver of unknown type (`every { prefs.foo }` in a mocking lambda): the Java getter
@@ -1870,11 +1897,12 @@ impl<'a> Resolver<'a> {
         let mut found: Vec<(bool, DeclRef, DeclRef)> = Vec::new();
         for n in &spellings {
             for (p, _, d) in self.index.named(n) {
-                let r = (p.clone(), d.offset);
-                let Some((g, gi)) = self.decl(&r) else {
+                // the class named in this file, before the owner's file is read
+                let Some(class) = d.container.as_deref().filter(|c| f.spells(c)) else {
                     continue;
                 };
-                let Some(class) = d.container.as_deref() else {
+                let r = (p.clone(), d.offset);
+                let Some((g, gi)) = self.decl(&r) else {
                     continue;
                 };
                 // the class itself, not its simple name: `a.Prefs` and `b.Prefs` are two
@@ -2030,8 +2058,9 @@ impl<'a> Resolver<'a> {
             Role::Get
         };
         let mut v = vec![(lead.get.unwrap_or(get), role)];
-        // `var x = 0; private set` has no setter Java can call
-        if d.mutable && !f.setter_hidden(d.offset) {
+        // `var x = 0; private set` has no setter Java can call; a `protected set` has one for
+        // subclasses (checked at the use, [`Resolver::accessor_members`])
+        if d.mutable && f.setter_narrowed(d.offset) != Some("private") {
             v.push((lead.set.unwrap_or(set), Role::Set));
         }
         v
@@ -2047,6 +2076,11 @@ impl<'a> Resolver<'a> {
         let aliased = |r: &DeclRef| {
             self.decl(r).and_then(|(g, gi)| {
                 let d = &g.syms.decls[gi];
+                // an explicit import (`import a.Settings.size as getSize`) is the declaration
+                // it names, whatever the alias is spelled like
+                if f.imported_as(i, &d.name) {
+                    return None;
+                }
                 // a Java accessor only through its own name or the property's spelling: an import
                 // alias (`import a.Flags.setFlag as update`) names the method itself
                 let java_accessor = g.java
@@ -2107,21 +2141,38 @@ impl<'a> Resolver<'a> {
         let Some(t) = self.type_of_decl(getter) else {
             return false;
         };
-        self.operator_found(f, i, &t, assign)
+        // the operand: the operator must take it, else (or when it cannot be told) `plus` and
+        // the setter stay possible
+        let end = f.expr_end(i + 3, f.toks.len());
+        let rhs = self.type_of_expr(f, i + 3, end);
+        self.operators(f, i, &t, assign)
+            .iter()
+            .any(|op| self.takes_operand(op, rhs.as_ref()) == Some(true))
     }
 
-    /// Whether a value of type `t` has an operator `name`: a member or an extension visible at
-    /// token `i` of `f` that is declared `operator` (a Java method of that name is one).
-    fn operator_found(&self, f: &FileInfo, i: usize, t: &Ty, name: &str) -> bool {
+    /// The operators `name` of a value of type `t`: members and extensions visible at token `i`
+    /// of `f` that are declared `operator` (a Java method of that name is one).
+    fn operators(&self, f: &FileInfo, i: usize, t: &Ty, name: &str) -> Vec<DeclRef> {
         let operator = |r: &DeclRef| {
             self.decl(r)
                 .is_some_and(|(g, gi)| g.java || g.syms.decls[gi].has_modifier("operator"))
         };
-        self.member_of(t, name, None).iter().any(operator)
-            || self
-                .extensions(f, name, Some(t), None, f.start(i))
-                .iter()
-                .any(operator)
+        let mut v = self.member_of(t, name, None);
+        v.extend(self.extensions(f, name, Some(t), None, f.start(i)));
+        v.retain(operator);
+        v
+    }
+
+    /// Whether the operator `op` takes an operand of type `rhs`: its one parameter's type is
+    /// read where it is declared; `None` when either type is not known.
+    fn takes_operand(&self, op: &DeclRef, rhs: Option<&Ty>) -> Option<bool> {
+        let (g, gi) = self.decl(op)?;
+        let d = &g.syms.decls[gi];
+        if d.params.len() != 1 {
+            return Some(false);
+        }
+        let want = self.type_text(&g, &d.params[0].ty, d.offset, &g.type_params(d))?;
+        Some(self.conforms(rhs?, &want))
     }
 
     /// How the use of the name token `i` of `f` touches `d` (the declaration searched for), when
@@ -2174,8 +2225,9 @@ impl<'a> Resolver<'a> {
         } else {
             match f.access_at(i) {
                 // `Prefs::url` of a getter with no setter cannot write
+                // (only a `::` reference: `x.foo++` calls the setter, which may sit in a subclass)
                 Access::Both
-                    if !self.has_java_setter(&g, gi, &prop)
+                    if f.t(i.wrapping_sub(1)) == ":" && !self.has_java_setter(&g, gi, &prop)
                         || self.assign_operator_read(f, i, d) =>
                 {
                     Access::Read
@@ -3120,7 +3172,10 @@ impl<'a> Resolver<'a> {
         // what the use site is (a Kotlin property's Java names count only from Java), for this
         // token: one in another file read on the way sets its own
         let outer = self.c.java_site.replace(f.java);
+        let site = f.java.then(|| (f.path.clone(), f.start(i)));
+        let was = self.c.use_site.replace(site);
         let r = self.resolve_tok_at(f, i);
+        self.c.use_site.replace(was);
         self.c.java_site.set(outer);
         r
     }
@@ -4162,12 +4217,10 @@ impl FileInfo {
         l
     }
 
-    /// Whether the property declared at byte `at` has a `private set` or `protected set` after it
-    /// (before the next declaration), which Java cannot call.
-    fn setter_hidden(&self, at: usize) -> bool {
-        let Some(i) = self.tok_at(at) else {
-            return false;
-        };
+    /// `private` or `protected` when the property declared at byte `at` has a `private set` or
+    /// `protected set` after it (before the next declaration).
+    fn setter_narrowed(&self, at: usize) -> Option<&'static str> {
+        let i = self.tok_at(at)?;
         let mut k = i + 1;
         while k < self.toks.len() {
             match self.t(k) {
@@ -4179,12 +4232,13 @@ impl FileInfo {
                 ")" | "]" | "}" => break,
                 "val" | "var" | "fun" | "class" | "interface" | "object" | "init"
                 | "constructor" => break,
-                "private" | "protected" if self.t(k + 1) == "set" => return true,
+                "private" if self.t(k + 1) == "set" => return Some("private"),
+                "protected" if self.t(k + 1) == "set" => return Some("protected"),
                 _ => {}
             }
             k += 1;
         }
-        false
+        None
     }
 
     /// Whether the name token `i` (not a member access) is an import alias of a declaration
@@ -8276,6 +8330,100 @@ class Use {
             "/p/Prefs.java:7",
             "an operator plusAssign beside a plus that is no operator: the getter only"
         );
+    }
+
+    // ---------------------------------------------------------------- review r8
+
+    #[test]
+    fn a_kotlin_import_alias_spelled_like_a_jvm_getter_keeps_its_property() {
+        // r8 #1: `import a.Settings.size as getSize`
+        let (i, t) = project(&[
+            ("/p/Settings.kt", "package a\nobject Settings {\n    val size = 1\n}\n"),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Settings.size as getSize\nfun f() {\n    val n = getSize\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        // (an object member imported by name is listed twice, as it always was)
+        let got = at(&r, "/p/U.kt", "getSize", 2);
+        assert!(got.split(' ').all(|d| d == "/p/Settings.kt:3"), "{got}");
+    }
+
+    #[test]
+    fn plus_assign_is_taken_only_when_it_takes_the_operand() {
+        // r8 #2: `plusAssign(String)` is no use for `+= 1`: `plus(Int)` and the setter are
+        let (i, t) = project(&[
+            (
+                "/p/Bag.kt",
+                "package a\nclass Bag {\n    operator fun plusAssign(s: String) {}\n    operator fun plus(n: Int): Bag = this\n}\n",
+            ),
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    public Bag getBag() { return null; }\n    public void setBag(Bag b) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(p: Prefs) {\n    p.bag += 1\n    p.bag += \"x\"\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/U.kt")).unwrap();
+        let on_line = |line: usize| {
+            let o = crate::refactor::occurrences(&f.text, "bag")[line].start;
+            match r.resolve(&f, o) {
+                Res::Decls(v) => v.len(),
+                _ => 0,
+            }
+        };
+        assert_eq!(on_line(0), 2, "an Int operand: plus and the setter, both accessors");
+        assert_eq!(on_line(1), 1, "a String operand: plusAssign, the getter only");
+    }
+
+    #[test]
+    fn a_protected_kotlin_setter_is_for_a_java_subclass_or_package_only() {
+        // r8 #3
+        let (i, t) = project(&[
+            (
+                "/p/Box.kt",
+                "package a\nopen class Box {\n    var size = 0\n        protected set\n}\n",
+            ),
+            (
+                "/p/Sub.java",
+                "package b;\nimport a.Box;\nclass Sub extends Box {\n    void f() {\n        this.setSize(1);\n    }\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package c;\nimport a.Box;\nclass W {\n    void f(Box box) {\n        box.setSize(1);\n        box.getSize();\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/Sub.java", "setSize", 1), "/p/Box.kt:3", "a subclass");
+        assert_eq!(at(&r, "/p/W.java", "setSize", 1), "-", "another class, another package");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 1), "/p/Box.kt:3", "the getter is public");
+    }
+
+    #[test]
+    fn an_unknown_receiver_reads_only_the_owners_the_file_names() {
+        // r8 #6: 200 `getName` owners, one named here: one owner's file is read
+        let mut files: Vec<(String, String)> = (0..200)
+            .map(|k| {
+                (
+                    format!("/p/C{k}.java"),
+                    format!("package a;\npublic class C{k} {{\n    public String getName() {{ return null; }}\n}}\n"),
+                )
+            })
+            .collect();
+        files.push((
+            "/p/T.kt".into(),
+            "package b\n// C7\nclass T {\n    val p = make()\n    fun f() {\n        every { p.name } answers { 1 }\n    }\n}\n".into(),
+        ));
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (i, t) = project(&refs);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/T.kt", "name", 1), "/p/C7.java:3");
+        let read = r.c.read.borrow().iter().filter(|p| p.to_string_lossy().contains("/C")).count();
+        assert_eq!(read, 1, "only C7's file");
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

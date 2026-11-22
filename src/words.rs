@@ -16,8 +16,36 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub fn disk_stamp(p: &Path) -> Option<(Stamp, bool)> {
     let now = now();
     let st = crate::project::stamp(&std::fs::metadata(p).ok()?);
-    let trusted = st.1.is_some_and(|t| t + RACY <= now);
+    // (tests cannot age a change time: a file they write has a new one)
+    let trusted = trusted_stamp(&st, now, !cfg!(test));
     Some((st, trusted))
+}
+
+/// Whether `st` can tell a later change at `now`: its modification time is [`RACY`] old, and so
+/// is its change time (`ctime`, which setting the modification time back does not set back),
+/// when `check_ctime` and the platform has one.
+fn trusted_stamp(st: &Stamp, now: SystemTime, check_ctime: bool) -> bool {
+    let old = |t: SystemTime| t + RACY <= now;
+    st.1.is_some_and(old) && (!check_ctime || ctime_of(st).is_some_and(old))
+}
+
+#[cfg(unix)]
+fn ctime_of(st: &Stamp) -> Option<SystemTime> {
+    let (secs, nanos) = (u64::try_from(st.2[1]).ok()?, u32::try_from(st.2[2]).ok()?);
+    (nanos < 1_000_000_000)
+        .then(|| UNIX_EPOCH.checked_add(Duration::new(secs, nanos)))
+        .flatten()
+}
+
+#[cfg(not(unix))]
+fn ctime_of(_: &Stamp) -> Option<SystemTime> {
+    Some(UNIX_EPOCH)
+}
+
+/// Whether `p` still has the stamp `st` (read before its body): a file that changed while it was
+/// read is not trusted to be what its words say.
+pub fn unchanged_since(p: &Path, st: &Stamp) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| crate::project::stamp(&m) == *st)
 }
 
 /// The coarsest file time a disk may keep (FAT's two seconds).
@@ -43,7 +71,7 @@ thread_local! {
 pub struct Words {
     ids: HashMap<Box<str>, u32>,
     /// Each word by id (for saving).
-    names: Vec<Box<str>>,
+    names: Vec<Arc<str>>,
     /// How many files spell each word, by id (a word nobody spells goes at the next save). No
     /// list of the files: a search asks each file for its own words.
     refs: Vec<u32>,
@@ -58,12 +86,12 @@ pub struct Words {
 
 #[derive(Clone)]
 struct FileWords {
-    path: PathBuf,
+    path: Arc<Path>,
     /// Size and times when it was read; `None` for a text that was not read from disk.
     stamp: Option<Stamp>,
     /// The stamp can tell a later change (the file was not modified just before it was read).
     trusted: bool,
-    words: Box<[u32]>,
+    words: Arc<[u32]>,
 }
 
 /// Each identifier word `text` spells, once (the same split as the worker's name filter).
@@ -144,10 +172,10 @@ impl Words {
                 self.refs[w as usize] += 1;
             }
             let entry = FileWords {
-                path: path.to_path_buf(),
+                path: Arc::from(path),
                 stamp,
                 trusted,
-                words,
+                words: Arc::from(words),
             };
             match self.files.get_mut(id as usize) {
                 Some(slot) => *slot = Some(entry),
@@ -180,7 +208,7 @@ impl Words {
         self.ids = names
             .iter()
             .enumerate()
-            .map(|(k, n)| (n.clone(), k as u32))
+            .map(|(k, n)| (Box::from(&**n), k as u32))
             .collect();
         (self.names, self.refs) = (names, refs);
     }
@@ -199,7 +227,7 @@ impl Words {
             return id;
         }
         let id = self.names.len() as u32;
-        self.names.push(w.into());
+        self.names.push(Arc::from(w));
         self.refs.push(0);
         self.ids.insert(w.into(), id);
         id
@@ -243,7 +271,7 @@ impl Words {
             .iter()
             .flatten()
             .filter(move |f| id.is_some_and(|id| f.words.binary_search(&id).is_ok()))
-            .map(|f| f.path.as_path())
+            .map(|f| &*f.path)
     }
 
     #[cfg(test)]
@@ -333,6 +361,8 @@ struct Shared {
     progress: Mutex<Option<Progress>>,
     /// Counts opened projects: words read for an older one are dropped.
     project: AtomicU64,
+    /// Queue entries looked at to move a file that was waiting already (tests bound it).
+    queue_scans: AtomicU64,
 }
 
 #[derive(Default)]
@@ -634,14 +664,25 @@ fn run(
                 continue;
             }
             Some(Msg::Changed(mut paths)) => {
+                // the reports that arrived meanwhile are one: the queue is walked once for all
+                loop {
+                    match rx.try_recv() {
+                        Ok(Msg::Changed(more)) => paths.extend(more),
+                        Ok(other) => {
+                            next = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 if root.is_some() {
                     // each once: one already waiting moves to the newest place
                     paths.sort();
                     paths.dedup();
                     if paths.iter().any(|p| queued.contains(p)) {
-                        #[cfg(test)]
-                        QUEUE_SCANS.fetch_add(1, Ordering::SeqCst);
-                        todo.retain(|p| paths.binary_search(p).is_err());
+                        shared.queue_scans.fetch_add(todo.len() as u64, Ordering::SeqCst);
+                        let again: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+                        todo.retain(|p| !again.contains(p));
                     }
                     // after the files already waiting
                     for p in paths.into_iter().rev() {
@@ -727,7 +768,9 @@ fn run(
             .rev()
             .map(|p| {
                 let got = disk_stamp(&p).and_then(|(st, trusted)| {
-                    Some((st, trusted, std::fs::read_to_string(&p).ok()?))
+                    let text = std::fs::read_to_string(&p).ok()?;
+                    // changed while it was read: its words are kept, but never trusted
+                    Some((st, trusted && unchanged_since(&p, &st), text))
                 });
                 (p, got)
             })
@@ -839,8 +882,8 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
     let Some(dir) = dir else { return };
     let head = crate::git::head_sha(root).unwrap_or_default();
     let file = cache_file(dir, root, &head);
-    // under the lock only the size is worked out and, when it fits, the words copied; the
-    // encoding and its checksum run after it is let go
+    // under the lock only the shared words are copied; the size, the encoding and its checksum
+    // are worked out after it is let go
     let snap = {
         let mut i = shared.lock();
         if !shared.is(project) {
@@ -850,17 +893,15 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
         if i.words.dead() * 4 > i.words.names.len() {
             i.words.compact();
         }
-        let snap = i.words.snapshot(root, &head, max);
+        let snap = i.words.snapshot();
         held(t);
         snap
     };
-    let snap = match snap {
-        Ok(s) => s,
-        Err(size) => {
-            eprintln!("droid-lite: the word index is too big to save ({size} bytes)");
-            return;
-        }
-    };
+    let size = snap.encoded_len(root, &head);
+    if size as u64 > max {
+        eprintln!("droid-lite: the word index is too big to save ({size} bytes)");
+        return;
+    }
     let bytes = snap.encode(root, &head);
     if let Err(e) = write_file(&file, &bytes) {
         eprintln!("droid-lite: the word index was not saved: {e}");
@@ -871,9 +912,6 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
     }
     prune(dir, SystemTime::now(), CAP);
 }
-
-#[cfg(test)]
-static QUEUE_SCANS: AtomicU64 = AtomicU64::new(0);
 
 /// How long a saved copy of a project not opened since is kept.
 const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -950,76 +988,67 @@ pub fn cache_file(dir: &Path, root: &Path, head: &str) -> PathBuf {
 #[cfg(test)]
 pub fn save(file: &Path, root: &Path, head: &str, words: &mut Words) -> std::io::Result<()> {
     words.compact();
-    let snap = words.snapshot(root, head, u64::MAX).unwrap_or_else(|n| panic!("{n} bytes"));
-    write_file(file, &snap.encode(root, head))
+    write_file(file, &words.snapshot().encode(root, head))
 }
 
-/// The words of an index copied for saving: the lock is let go before they are encoded.
+/// The words of an index copied for saving: only what is shared (the lock is let go before the
+/// size is worked out or anything is encoded).
 struct Snapshot {
-    names: Vec<Box<str>>,
+    names: Vec<Arc<str>>,
     files: Vec<FileWords>,
-    /// The size of the encoded index, as worked out before the copy.
-    len: usize,
 }
 
 impl Words {
-    /// A copy of the words to save for `root` at `head`, or `Err(size)` when the encoded index
-    /// would be past `max` bytes (nothing is copied or encoded then).
-    fn snapshot(&self, root: &Path, head: &str, max: u64) -> Result<Snapshot, u64> {
-        let files: Vec<&FileWords> = self.files.iter().flatten().collect();
-        let len = encoded_len(root, head, &self.names, &files);
-        if len as u64 > max {
-            return Err(len as u64);
-        }
-        Ok(Snapshot {
+    /// A copy of the words to save: reference counts, no word or path is copied.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
             names: self.names.clone(),
-            files: files.into_iter().cloned().collect(),
-            len,
-        })
-    }
-}
-
-/// How many bytes [`Snapshot::encode`] gives.
-fn encoded_len(root: &Path, head: &str, names: &[Box<str>], files: &[&FileWords]) -> usize {
-    let var = |mut v: u32| {
-        let mut n = 1;
-        while v >= 0x80 {
-            v >>= 7;
-            n += 1;
-        }
-        n
-    };
-    let mut n = MAGIC.len() + 4 + 4 + root.to_string_lossy().len() + 4 + head.len() + 4;
-    n += names.iter().map(|w| 4 + w.len()).sum::<usize>() + 4;
-    for f in files {
-        n += 4 + f.path.to_string_lossy().len();
-        n += match &f.stamp {
-            Some((_, time, _)) => {
-                1 + 8
-                    + 1
-                    + if time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_some() {
-                        12
-                    } else {
-                        0
-                    }
-                    + 24
-            }
-            None => 1,
-        };
-        n += 1 + 4;
-        let mut last = 0;
-        for &w in f.words.iter() {
-            n += var(w - last);
-            last = w;
+            files: self.files.iter().flatten().cloned().collect(),
         }
     }
-    n + 8
 }
 
 impl Snapshot {
+    /// How many bytes [`Snapshot::encode`] gives.
+    fn encoded_len(&self, root: &Path, head: &str) -> usize {
+        let var = |mut v: u32| {
+            let mut n = 1;
+            while v >= 0x80 {
+                v >>= 7;
+                n += 1;
+            }
+            n
+        };
+        let mut n = MAGIC.len() + 4 + 4 + root.to_string_lossy().len() + 4 + head.len() + 4;
+        n += self.names.iter().map(|w| 4 + w.len()).sum::<usize>() + 4;
+        for f in &self.files {
+            n += 4 + f.path.to_string_lossy().len();
+            n += match &f.stamp {
+                Some((_, time, _)) => {
+                    1 + 8
+                        + 1
+                        + if time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_some() {
+                            12
+                        } else {
+                            0
+                        }
+                        + 24
+                }
+                None => 1,
+            };
+            n += 1 + 4;
+            let mut last = 0;
+            for &w in f.words.iter() {
+                n += var(w - last);
+                last = w;
+            }
+        }
+        n + 8
+    }
+
     /// The snapshot of `root` at `head` as a saved index, ending in a checksum of the rest.
     fn encode(&self, root: &Path, head: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.len);
+        let mut out = Vec::with_capacity(self.encoded_len(root, head));
         out.extend_from_slice(MAGIC);
         put_u32(&mut out, FORMAT);
         put_str(&mut out, &root.to_string_lossy());
@@ -1901,7 +1930,11 @@ mod tests {
         again.open(&dir, files);
         wait(&again, |p| *p == Progress::Ready);
         let time = std::fs::metadata(&copy).unwrap().modified().unwrap();
+        let (read, copies) = (again.lock().read, saved_of(&cache, &dir).len());
         let _ = std::fs::remove_dir_all(&dir);
+        // a clean reopen: no file read again and no new copy, only the old one touched
+        assert_eq!(read, 0, "no source file was read");
+        assert_eq!(copies, 1, "no copy was written");
         assert!(
             time > month + Duration::from_secs(24 * 3600),
             "touched on the reopen"
@@ -2177,7 +2210,7 @@ mod tests {
     fn a_save_drops_the_dead_words_only_past_a_quarter_of_them() {
         // r6 #8: through the production save, below and above its threshold
         let root = Path::new("/p");
-        for (dead, kept_words) in [(1usize, 8usize), (40, 3)] {
+        for (dead, kept_words) in [(1usize, 8usize), (1, 3), (40, 3)] {
             let dir = std::env::temp_dir().join(format!("dl-words-q{dead}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let shared = Shared::default();
@@ -2198,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_of_many_files_sharing_words_costs_what_the_files_cost() {
+    fn a_checkout_of_many_files_sharing_words_keeps_exact_word_counts() {
         // r6 #5: 12,000 files that all spell the same 30 words, put in 64 at a time
         let common: Vec<String> = (0..30).map(|k| format!("common{k}")).collect();
         let mut w = Words::default();
@@ -2258,12 +2291,12 @@ mod tests {
         let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
         w.open(&dir, files);
         wait(&w, |p| matches!(p, Progress::Paused { .. }));
-        let before = QUEUE_SCANS.load(Ordering::SeqCst);
+        let before = w.shared.queue_scans.load(Ordering::SeqCst);
         for k in 0..10_000 {
             w.changed(vec![dir.join(format!("N{k}.kt"))]);
         }
         wait(&w, |p| matches!(p, Progress::Paused { total, .. } if *total >= 10_001));
-        let scans = QUEUE_SCANS.load(Ordering::SeqCst) - before;
+        let scans = w.shared.queue_scans.load(Ordering::SeqCst) - before;
         critical.store(false, Ordering::SeqCst);
         wait(&w, |p| *p == Progress::Ready);
         let read = w.lock().read;
@@ -2294,18 +2327,80 @@ mod tests {
     }
 
     #[test]
-    fn the_size_worked_out_before_a_save_is_the_size_encoded() {
-        // r7 M4: the budget is checked on the number, before anything is copied or encoded
+    fn a_snapshot_shares_the_words_and_encodes_the_size_it_says() {
+        // r8 #10: the copy under the lock holds reference counts; the size is worked out after
         let mut w = Words::default();
         let t = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
         w.set(Path::new("/p/A.kt"), Some((12, Some(t), [1, 2, 3])), true, "alpha beta gamma");
         w.set(Path::new("/p/B.kt"), None, false, "beta delta");
         w.set(Path::new("/p/C.kt"), Some((3, None, [0; 3])), true, "gamma");
-        let snap = w.snapshot(Path::new("/p"), "abc", u64::MAX).ok().unwrap();
+        let snap = w.snapshot();
+        let first = w.files.iter().flatten().next().unwrap();
+        assert!(Arc::ptr_eq(&first.words, &snap.files[0].words), "the ids are shared");
+        assert!(Arc::ptr_eq(&first.path, &snap.files[0].path), "the path is shared");
+        assert!(Arc::ptr_eq(&w.names[0], &snap.names[0]), "the words are shared");
         let bytes = snap.encode(Path::new("/p"), "abc");
-        assert_eq!(snap.len, bytes.len());
-        let over = w.snapshot(Path::new("/p"), "abc", bytes.len() as u64 - 1);
-        assert_eq!(over.err(), Some(bytes.len() as u64), "refused with its size, nothing copied");
-        assert!(w.snapshot(Path::new("/p"), "abc", bytes.len() as u64).is_ok());
+        assert_eq!(snap.encoded_len(Path::new("/p"), "abc"), bytes.len());
+        // later changes to the index leave the snapshot as it was
+        w.set(Path::new("/p/D.kt"), None, true, "epsilon");
+        assert_eq!(snap.encode(Path::new("/p"), "abc"), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_mtime_with_a_new_ctime_is_not_trusted() {
+        // r8 #4: setting a file's modification time back does not set its change time back
+        let now = UNIX_EPOCH + Duration::from_secs(10_000);
+        let st = |m: u64, c: i64| -> Stamp {
+            (1, Some(UNIX_EPOCH + Duration::from_secs(m)), [7, c, 0])
+        };
+        assert!(trusted_stamp(&st(100, 100), now, true));
+        assert!(!trusted_stamp(&st(100, 9_999), now, true), "mtime put back, ctime new");
+        assert!(trusted_stamp(&st(100, 9_999), now, false), "mtime alone, as in tests");
+        assert!(!trusted_stamp(&st(100, -1), now, true), "an unusable ctime");
+        assert!(!trusted_stamp(&(1, None, [7, 100, 0]), now, true), "no mtime");
+    }
+
+    #[test]
+    fn a_file_that_changed_while_it_was_read_is_not_trusted() {
+        // r8 #4: the stamp is taken again after the body
+        let dir = std::env::temp_dir().join(format!("dl-words-reread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("A.kt");
+        std::fs::write(&p, "val a = 1
+").unwrap();
+        let (st, _) = disk_stamp(&p).unwrap();
+        assert!(unchanged_since(&p, &st));
+        std::fs::write(&p, "val a = 12345
+").unwrap();
+        let again = unchanged_since(&p, &st);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!again);
+    }
+
+    #[test]
+    fn reports_for_files_already_waiting_cost_one_walk_of_the_queue_not_one_each() {
+        // r8 #5: 10,000 files wait; each is reported again, one message each
+        let dir = std::env::temp_dir().join(format!("dl-words-again-{}", std::process::id()));
+        let paths: Vec<PathBuf> = (0..10_000).map(|k| dir.join(format!("N{k}.kt"))).collect();
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, paths.clone());
+        wait(&w, |p| matches!(p, Progress::Paused { total: 10_000, .. }));
+        for p in &paths {
+            w.changed(vec![p.clone()]);
+        }
+        // a last, new one: the worker has taken every report once the total says so
+        w.changed(vec![dir.join("Last.kt")]);
+        wait(&w, |p| matches!(p, Progress::Paused { total: 10_001, .. }));
+        let looked = w.shared.queue_scans.load(Ordering::SeqCst);
+        critical.store(false, Ordering::SeqCst);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        assert_eq!(read, 10_001, "each file once");
+        // 10,000 walks of 10,000 would be 100 million; coalesced it is a few walks
+        assert!(looked < 1_000_000, "{looked} entries looked at");
     }
 }
