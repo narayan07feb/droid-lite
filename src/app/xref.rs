@@ -1940,6 +1940,67 @@ mod tests {
         assert_eq!(found, ["V.kt"], "the file the index called a negative was read again");
     }
 
+    #[test]
+    fn a_search_refreshes_its_ids_when_the_dictionary_is_swapped_for_an_equally_big_one() {
+        // r14 #8: between two batches the index's words are another dictionary with the same
+        // number of words, `A` under another id
+        let files: Vec<(String, String)> = std::iter::once(("A.kt".to_string(), "package a\nclass A\n".to_string()))
+            .chain((0..40).map(|k| {
+                let ty = if k % 10 == 0 { "A" } else { "Int" };
+                (format!("V{k:02}.kt"), format!("package a\nfun yy{k}(x: {ty}) = 2\n"))
+            }))
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (dir, shared, words) = disk_project("swap", &refs);
+        let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
+        // two dictionaries of the same words and files (so the same number of words): `A` first
+        // in one, last in the other, and id 0 of the second a word no file spells
+        let mut rest: Vec<&str> = files
+            .iter()
+            .flat_map(|(_, t)| words_of(t))
+            .collect::<std::collections::BTreeSet<&str>>()
+            .into_iter()
+            .filter(|w| *w != "A")
+            .collect();
+        rest.insert(0, "zzz_absent");
+        let build = |order: &[&str]| {
+            let mut d = crate::words::Words::default();
+            d.set_words(Path::new("/seed"), None, false, order);
+            for (p, (_, t)) in paths.iter().zip(&files) {
+                let (st, trusted) = stamp(p).unwrap();
+                let all: Vec<&str> = words_of(t).into_iter().collect();
+                d.set_words(p, Some(st), trusted, &all);
+            }
+            d
+        };
+        let mut first_order = vec!["A"];
+        first_order.extend(rest.iter().copied());
+        let mut second_order = rest.clone();
+        second_order.push("A");
+        let (first, second) = (build(&first_order), build(&second_order));
+        assert_eq!(first.version().1, second.version().1, "equally big");
+        drop(words.swap_words(first));
+        let second = std::cell::RefCell::new(Some(second));
+        let w = words.clone();
+        let later = paths[AHEAD + 1].clone();
+        STAT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |f| {
+                if f == later
+                    && let Some(d) = second.borrow_mut().take()
+                {
+                    drop(w.swap_words(d));
+                }
+            }))
+        });
+        let s = State::new(shared, None, words);
+        let mut hits = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &paths);
+        STAT_HOOK.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+        hits.sort();
+        let want: Vec<String> = (0..40).filter(|k| k % 10 == 0).map(|k| format!("V{k:02}.kt")).collect();
+        assert_eq!(hits, want, "the hits of both batches");
+    }
+
     /// The declarations of `text` as a tab passes them.
     fn targets_of(path: &str, text: &str) -> Vec<((Option<String>, String), usize)> {
         crate::kotlin::scan_file(Path::new(path), text)
@@ -2591,7 +2652,7 @@ mod tests {
         shared.set(index);
         shared.settle();
         let mut x = Xref::start_with(shared, None, words);
-        for round in ["cold", "warm"] {
+        for round in ["first search after the restore", "repeated search"] {
             let (tx, rx) = channel();
             let t = Instant::now();
             x.find_usages(

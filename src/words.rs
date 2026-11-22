@@ -132,7 +132,9 @@ pub fn words_of(text: &str) -> std::collections::HashSet<&str> {
 /// Whether `name` is one plain word the index can look up (a backticked name with a space is
 /// not).
 pub fn is_word(name: &str) -> bool {
-    words_of(name).into_iter().eq([name])
+    // (what [`words_of`] gives for it: the one word that is the whole name)
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 impl Words {
@@ -376,6 +378,8 @@ enum Msg {
     Changed(Vec<PathBuf>),
     /// Paths that are gone (files or folders): each file at or under one is taken out.
     Under(Vec<PathBuf>),
+    /// Files that are gone: each is taken out by its path, no walk of the index.
+    GoneFiles(Vec<PathBuf>),
     /// Answered when every message before it is applied (tests wait on it).
     #[cfg(test)]
     Barrier(Sender<()>),
@@ -415,6 +419,9 @@ struct Shared {
     /// The most files put in at once (tests bound it).
     #[cfg(test)]
     max_batch: AtomicU64,
+    /// Removals that walked the whole index (tests bound them).
+    #[cfg(test)]
+    full_walks: AtomicU64,
 }
 
 #[derive(Default)]
@@ -551,12 +558,33 @@ impl WordIndex {
         });
     }
 
-    /// Paths that are gone (the watcher may name only a deleted folder, even one called
-    /// `x.kt`): the files at or under them leave the index, and the copy saved next.
+    /// Files known to be gone: each leaves the index by its path (no walk of the index), and the
+    /// copy saved next.
+    pub fn gone_files(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() && self.progress() != Progress::Idle {
+            self.send(Msg::GoneFiles(paths));
+        }
+    }
+
+    /// Paths that are gone and not known to be files (the watcher may name only a deleted
+    /// folder, even one called `x.kt`): the files at or under them leave the index.
     pub fn gone_under(&self, dirs: Vec<PathBuf>) {
         if !dirs.is_empty() && self.progress() != Progress::Idle {
             self.send(Msg::Under(dirs));
         }
+    }
+
+    /// How many removals walked the whole index (tests).
+    #[cfg(test)]
+    pub fn full_walks(&self) -> u64 {
+        self.shared.full_walks.load(Ordering::SeqCst)
+    }
+
+    /// Puts `words` in place of the index's, giving back what was there (tests swap in another
+    /// dictionary).
+    #[cfg(test)]
+    pub fn swap_words(&self, words: Words) -> Words {
+        std::mem::replace(&mut self.shared.lock().words, words)
     }
 
     /// Returns when the index thread has applied every message sent before (tests).
@@ -745,6 +773,11 @@ fn run(
             None if dirty => match rx.recv_timeout(save_after) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => {
+                    // no copy is made while memory is critical: it stays to do, and is tried
+                    // again after the next quiet moment
+                    if critical() {
+                        continue;
+                    }
                     if let Some(r) = &root {
                         save_copy(dir.as_deref(), r, &shared, project);
                     }
@@ -821,6 +854,8 @@ fn run(
                 continue;
             }
             Some(Msg::Under(dirs)) => {
+                #[cfg(test)]
+                shared.full_walks.fetch_add(1, Ordering::SeqCst);
                 if root.is_some() {
                     let dirs: std::collections::HashSet<PathBuf> = dirs.into_iter().collect();
                     let under = |p: &PathBuf| p.ancestors().any(|a| dirs.contains(a));
@@ -848,6 +883,19 @@ fn run(
                         building = false;
                         total = 0;
                         dirty = true;
+                        shared.set_progress_if(project, Progress::Ready);
+                    }
+                }
+                continue;
+            }
+            Some(Msg::GoneFiles(paths)) => {
+                if root.is_some() {
+                    let batch: Vec<Batched> = paths.iter().map(|p| (p.as_path(), None)).collect();
+                    shared.lock().words.put_batch(&batch);
+                    dirty = true;
+                    if building && queue.is_empty() {
+                        building = false;
+                        total = 0;
                         shared.set_progress_if(project, Progress::Ready);
                     }
                 }
@@ -970,10 +1018,15 @@ fn run(
         if queue.is_empty() && building {
             building = false;
             total = 0;
-            if let Some(r) = &root {
-                save_copy(dir.as_deref(), r, &shared, project);
+            // (under critical memory the copy waits, as a later one does)
+            if critical() {
+                dirty = true;
+            } else {
+                if let Some(r) = &root {
+                    save_copy(dir.as_deref(), r, &shared, project);
+                }
+                dirty = false;
             }
-            dirty = false;
             shared.set_progress_if(project, Progress::Ready);
         }
     }
@@ -3151,5 +3204,53 @@ mod tests {
         b.set(Path::new("/p/A.kt"), None, true, "beta alpha");
         assert_ne!(a.version(), b.version());
         assert_ne!(Words::default().version(), Words::default().version());
+    }
+
+    #[test]
+    fn a_first_build_and_a_later_change_wait_for_memory_before_saving() {
+        // r14 #3: memory turns critical after the files are read; the copy comes when it clears
+        let (dir, files) = old_files("save-critical", 2);
+        let cache = dir.join("cache");
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c, c2) = (critical.clone(), critical.clone());
+        let w = WordIndex::new(Some(cache.clone()), Arc::new(move || c.load(Ordering::SeqCst)))
+            .with_save_after(Duration::from_millis(100))
+            .with_gap(Arc::new(move || c2.store(true, Ordering::SeqCst)));
+        w.open(&dir, files);
+        wait(&w, |p| *p == Progress::Ready);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(600) {
+            assert!(
+                saved_of(&cache, &dir).is_empty(),
+                "a copy was written under critical memory"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        critical.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        while saved_of(&cache, &dir).is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no copy after memory cleared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_known_to_be_gone_leave_the_index_by_path_without_a_walk() {
+        // r14 #5
+        let (dir, files) = old_files("gone-files", 40);
+        let w = WordIndex::new(None, Arc::new(|| false));
+        w.open(&dir, files.clone());
+        wait(&w, |p| *p == Progress::Ready);
+        let before = w.shared.full_walks.load(Ordering::SeqCst);
+        for f in &files[..30] {
+            w.gone_files(vec![f.clone()]);
+        }
+        w.barrier();
+        let walks = w.shared.full_walks.load(Ordering::SeqCst) - before;
+        let left = w.lock().words().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, 10, "30 of 40 went");
+        assert_eq!(walks, 0, "none by a walk of the whole index");
     }
 }

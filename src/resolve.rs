@@ -1818,6 +1818,17 @@ impl<'a> Resolver<'a> {
     fn pair_accessors(&self, found: Vec<(bool, DeclRef)>) -> Vec<DeclRef> {
         let name_of = |r: &DeclRef| self.decl(r).map(|(f, i)| f.syms.decls[i].name.clone());
         let getter = found.iter().find(|(set, _)| !set).map(|(_, r)| r.clone());
+        // Kotlin properties (a Java caller's view): each is its own declaration, with its own
+        // accessors, and which one a call means is told by its arguments ([`Resolver::by_arg_types`])
+        if getter.as_ref().is_some_and(|g| self.decl(g).is_some_and(|(f, _)| !f.java)) {
+            let mut out: Vec<DeclRef> = Vec::new();
+            for (_, r) in found {
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+            return out;
+        }
         // (a Kotlin property's accessors are the one declaration: no name to match)
         let want = getter
             .as_ref()
@@ -1827,13 +1838,25 @@ impl<'a> Resolver<'a> {
                 let tail = g.strip_prefix("is").or(g.strip_prefix("get")).unwrap_or(&g);
                 format!("set{tail}")
             });
+        // the setters of that name that kotlinc takes for this getter: when there are several
+        // (overloads), none is the property's setter
+        let mut setters: Vec<DeclRef> = Vec::new();
+        for (_, r) in found.iter().filter(|(set, _)| *set) {
+            let named = want.is_none() || name_of(r) == want;
+            let fits = match (&getter, want.is_some()) {
+                (Some(g), true) => self.setter_eligible(g, r),
+                _ => true,
+            };
+            if named && fits && !setters.contains(r) {
+                setters.push(r.clone());
+            }
+        }
+        let java = want.is_some();
         let mut out: Vec<DeclRef> = getter.into_iter().collect();
-        let setter = found
-            .iter()
-            .filter(|(set, _)| *set)
-            .find(|(_, r)| want.is_none() || name_of(r) == want)
-            .map(|(_, r)| r.clone());
-        out.extend(setter);
+        if java && setters.len() > 1 {
+            return out;
+        }
+        out.extend(setters.into_iter().next());
         out
     }
 
@@ -2034,11 +2057,23 @@ impl<'a> Resolver<'a> {
     /// supertypes are not all known here is taken to fit.
     fn setter_takes(
         &self,
+        use_at: (&FileInfo, usize),
+        getter_at: (&FileInfo, usize),
+        getter: &str,
+        setter: &str,
+    ) -> bool {
+        self.setter_fit(use_at, getter_at, getter, setter) != Fit::No
+    }
+
+    /// How a setter parameter type fits a getter's (the types as written near the byte given):
+    /// the same type (a primitive and its box are one), a broader one, or none.
+    fn setter_fit(
+        &self,
         (f, at): (&FileInfo, usize),
         (gf, gat): (&FileInfo, usize),
         getter: &str,
         setter: &str,
-    ) -> bool {
+    ) -> Fit {
         let (g, s) = (plain_type(getter), plain_type(setter));
         if g == s {
             // the same simple name: not the same type when they are two classes, or the
@@ -2048,12 +2083,12 @@ impl<'a> Resolver<'a> {
                 self.type_text(f, setter, at, &[]),
             ) && a != b
             {
-                return false;
+                return Fit::No;
             }
-            return same_type_args(getter, setter);
+            return if same_type_args(getter, setter) { Fit::Same } else { Fit::No };
         }
         if s == "Object" {
-            return true;
+            return Fit::Broader;
         }
         let boxed = |t: &str| -> Option<&'static str> {
             Some(match t {
@@ -2068,27 +2103,68 @@ impl<'a> Resolver<'a> {
                 _ => return None,
             })
         };
+        let broader = |yes: bool| if yes { Fit::Broader } else { Fit::No };
         match (boxed(&g), boxed(&s)) {
-            (Some(a), Some(b)) => return a == b,
+            (Some(a), Some(b)) => return if a == b { Fit::Same } else { Fit::No },
             (Some(a), None) => {
-                return matches!(s.as_str(), "Serializable" | "Comparable")
-                    || s == "Number" && !matches!(a, "Boolean" | "Character");
+                return broader(
+                    matches!(s.as_str(), "Serializable" | "Comparable")
+                        || s == "Number" && !matches!(a, "Boolean" | "Character"),
+                );
             }
-            (None, Some(_)) => return false,
+            (None, Some(_)) => return Fit::No,
             (None, None) => {}
         }
         if g == "String" {
-            return matches!(s.as_str(), "CharSequence" | "Comparable" | "Serializable");
+            return broader(matches!(s.as_str(), "CharSequence" | "Comparable" | "Serializable"));
         }
         let (Some(Ty::Decl(gt)), Some(st)) = (
             self.type_text(gf, getter, gat, &[]),
             self.type_text(f, setter, at, &[]),
         ) else {
-            return true; // not known here
+            return Fit::Broader; // not known here
         };
         let up = self.hierarchy_up(&Ty::Decl(gt));
         // a library type above the getter's: what is above it is not known
-        up.contains(&st) || up.iter().any(|t| matches!(t, Ty::Lib(..)))
+        broader(up.contains(&st) || up.iter().any(|t| matches!(t, Ty::Lib(..))))
+    }
+
+    /// Whether the Java `setter` is one kotlinc takes for `getter` (its `isGoodSetMethod`): its
+    /// parameter is the getter's type, or a broader one only when it overrides a method of a
+    /// class above it.
+    fn setter_eligible(&self, getter: &DeclRef, setter: &DeclRef) -> bool {
+        let (Some((gf, gi)), Some((sf, si))) = (self.decl(getter), self.decl(setter)) else {
+            return true;
+        };
+        let (gd, sd) = (&gf.syms.decls[gi], &sf.syms.decls[si]);
+        let Some(p) = sd.params.first() else {
+            return false;
+        };
+        match self.setter_fit((&sf, sd.offset), (&gf, gd.offset), &gd.ty, &p.ty) {
+            Fit::Same => true,
+            Fit::No => false,
+            Fit::Broader => self.setter_overrides(&sf, si),
+        }
+    }
+
+    /// Whether the Java method at `di` of `f` overrides a method of the same name and parameter
+    /// type in a class above its own.
+    fn setter_overrides(&self, f: &FileInfo, di: usize) -> bool {
+        let d = &f.syms.decls[di];
+        let Some(class) = self.class_of(f, d) else {
+            return false;
+        };
+        let Some(p) = d.params.first() else {
+            return false;
+        };
+        self.hierarchy_up(&Ty::Decl(class)).into_iter().skip(1).any(|t| {
+            let Ty::Decl(c) = t else { return false };
+            self.members(&c).iter().any(|(_, m)| {
+                m.name == d.name
+                    && m.params.len() == 1
+                    && plain_type(&m.params[0].ty) == plain_type(&p.ty)
+            })
+        })
     }
 
     /// The Java names of a Kotlin member property of `f`: its getter (`getFoo`, `isFoo`, or its
@@ -3426,6 +3502,23 @@ impl<'a> Resolver<'a> {
                     return true;
                 };
                 let d = &g.syms.decls[gi];
+                // Java calls a Kotlin extension property's accessor with the receiver first, then
+                // a setter's value: `getSize("abc")` and `getSize(7)` are two properties
+                if d.kind == Kind::Property
+                    && f.java
+                    && let Some(recv) = g.receiver_text(d)
+                {
+                    let mut params = vec![recv];
+                    if args.len() == 2 {
+                        params.push(d.ty.clone());
+                    }
+                    return args.iter().zip(&params).all(|(a, pt)| match a {
+                        None => true,
+                        Some(a) => self
+                            .type_text(&g, pt, d.offset, &[])
+                            .is_none_or(|pt| self.conforms(a, &pt)),
+                    });
+                }
                 if d.kind != Kind::Fun {
                     return true;
                 }
@@ -4168,7 +4261,7 @@ impl<'a> Resolver<'a> {
         // body; only a name with other characters (a backticked one) scans it
         let spelled = crate::words::words_of(text);
         let has = |n: &str| {
-            if n.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if crate::words::is_word(n) {
                 spelled.contains(n)
             } else {
                 #[cfg(test)]
@@ -4596,6 +4689,14 @@ fn same_type_args(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => x == y || open(&x) || open(&y),
         _ => true,
     }
+}
+
+/// How a setter parameter fits a getter's type ([`Resolver::setter_fit`]).
+#[derive(PartialEq, Eq)]
+enum Fit {
+    No,
+    Same,
+    Broader,
 }
 
 /// A word the lexer calls a keyword that Kotlin only reads as one in a modifier or declaration
@@ -8718,6 +8819,62 @@ class Use {
         assert_eq!(at(&r, "/p/W.java", "getSize", 2), "/p/Kb.kt:6", "a String: the extension's");
     }
 
+    // ---------------------------------------------------------------- review r14
+
+    #[test]
+    fn of_two_overloaded_java_setters_only_the_one_of_the_getters_type_is_the_property_setter() {
+        // kotlinc: a broader parameter (`Object`) only when it overrides; declaration order is
+        // no matter
+        let (i, t) = project(&[
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    public String getTitle() { return null; }\n    public void setTitle(Object o) {}\n    public void setTitle(String s) {}\n}\n",
+            ),
+            (
+                "/p/Rev.java",
+                "package a;\npublic class Rev {\n    public String getTitle() { return null; }\n    public void setTitle(String s) {}\n    public void setTitle(Object o) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(p: Prefs, r: Rev) {\n    p.title = \"dark\"\n    r.title = \"dark\"\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "title", 1), "/p/Prefs.java:5");
+        assert_eq!(at(&r, "/p/U.kt", "title", 2), "/p/Rev.java:4");
+        assert!(tagged(&r, "/p/Prefs.java", "setTitle", 4, &["/p/U.kt"]).is_empty());
+    }
+
+    #[test]
+    fn java_calls_of_overloaded_extension_property_getters_go_by_the_argument_type() {
+        let (i, t) = project(&[
+            (
+                "/p/K.kt",
+                "package a\nclass K {\n    val String.size: Int get() = length\n    val Int.size: Int get() = this\n}\nclass R {\n    val Int.size: Int get() = this\n    val String.size: Int get() = length\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.K;\nimport a.R;\nclass W {\n    void f(K k, R r) {\n        k.getSize(\"abc\");\n        k.getSize(7);\n        r.getSize(\"abc\");\n        r.getSize(7);\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/W.java", "getSize", 1), "/p/K.kt:3", "K, String");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 2), "/p/K.kt:4", "K, Int");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 3), "/p/K.kt:8", "R, String");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 4), "/p/K.kt:7", "R, Int");
+    }
+
+    #[test]
+    fn a_digit_leading_backticked_name_is_found_by_the_search() {
+        // r14 #4: one predicate for the word index and the resolver's scan
+        let (i, t) = project(&[
+            ("/p/Util.kt", "package a\nfun `2d`() {}\n"),
+            ("/p/Use.kt", "package a\nfun f() {\n    `2d`()\n}\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(usages_of(&r, "/p/Util.kt", "2d", 2, &["/p/Use.kt"]), ["/p/Use.kt:3"]);
+    }
+
     // ---------------------------------------------------------------- parity table (review r2)
 
     /// Every use form, as `form | file:line` of what it resolves to. Run on the parent commit
@@ -8966,7 +9123,7 @@ class Use {
     }
 
     #[test]
-    fn a_setter_taking_a_supertype_or_the_boxed_type_of_the_getter_is_its_setter() {
+    fn a_setter_taking_the_boxed_type_of_the_getter_is_its_setter_but_a_supertype_is_not_without_an_override() {
         // review r3 minor 7: kotlinc accepts these pairs
         let (i, t) = project(&[
             ("/p/Animal.java", "package a;\npublic class Animal {}\n"),
@@ -8984,7 +9141,9 @@ class Use {
             ),
         ]);
         let r = Resolver::new(&i, &t);
-        assert_eq!(at(&r, "/p/U.kt", "pet", 1), "/p/H.java:4");
+        // (kotlinc's `isGoodSetMethod`: a broader parameter only when the method overrides one
+        // above it, so `setPet(Animal)` is no setter of the `Dog` property here)
+        assert_eq!(at(&r, "/p/U.kt", "pet", 1), "-");
         assert_eq!(at(&r, "/p/U.kt", "age", 1), "/p/H.java:6");
         assert_eq!(at(&r, "/p/U.kt", "other", 1), "-", "a String is no Dog");
     }

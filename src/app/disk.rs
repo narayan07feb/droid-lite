@@ -8,6 +8,14 @@ use egui::RichText;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
+/// What the word index is told of a path, in the order of the events.
+#[derive(Clone, Copy, PartialEq)]
+enum WordOp {
+    Changed,
+    GoneFile,
+    GoneUnder,
+}
+
 /// What a worker thread found for one changed path.
 pub(super) enum DiskChange {
     /// The file exists: its text, and its symbols if it is code.
@@ -99,7 +107,7 @@ impl App {
         let mut reports = false;
         // what the word index is told, in the order of the events: a folder deleted and a file
         // made again in it must not end with the file gone
-        let mut words: Vec<(bool, PathBuf)> = Vec::new();
+        let mut words: Vec<(WordOp, PathBuf)> = Vec::new();
         for change in changes {
             let Some(project) = self.project.as_mut() else {
                 return;
@@ -110,9 +118,13 @@ impl App {
                 DiskChange::File(p, ..) | DiskChange::Unreadable(p, _)
                     if is_code(p) && project.accepts(p) =>
                 {
-                    words.push((true, p.clone()));
+                    words.push((WordOp::Changed, p.clone()));
                 }
-                DiskChange::Gone(p) => words.push((false, p.clone())),
+                // a file the project lists is removed by its path; any other path may be a folder
+                DiskChange::Gone(p) if project.files.binary_search(p).is_ok() => {
+                    words.push((WordOp::GoneFile, p.clone()));
+                }
+                DiskChange::Gone(p) => words.push((WordOp::GoneUnder, p.clone())),
                 _ => {}
             }
             match change {
@@ -202,16 +214,16 @@ impl App {
         // whatever the path is called (the watcher may name only a deleted folder, even
         // `legacy.kt`)
         let mut run: Vec<PathBuf> = Vec::new();
-        let mut run_changed = true;
-        for (changed, path) in words {
-            if changed != run_changed && !run.is_empty() {
-                self.send_words(run_changed, std::mem::take(&mut run));
+        let mut run_op = WordOp::Changed;
+        for (op, path) in words {
+            if op != run_op && !run.is_empty() {
+                self.send_words(run_op, std::mem::take(&mut run));
             }
-            run_changed = changed;
+            run_op = op;
             run.push(path);
         }
         if !run.is_empty() {
-            self.send_words(run_changed, run);
+            self.send_words(run_op, run);
         }
         if tree_dirty && let Some(p) = &self.project {
             self.tree = tree::build(p, self.tree_view);
@@ -222,11 +234,11 @@ impl App {
         }
     }
 
-    fn send_words(&self, changed: bool, paths: Vec<PathBuf>) {
-        if changed {
-            self.xref.words.changed(paths);
-        } else {
-            self.xref.words.gone_under(paths);
+    fn send_words(&self, op: WordOp, paths: Vec<PathBuf>) {
+        match op {
+            WordOp::Changed => self.xref.words.changed(paths),
+            WordOp::GoneFile => self.xref.words.gone_files(paths),
+            WordOp::GoneUnder => self.xref.words.gone_under(paths),
         }
     }
 

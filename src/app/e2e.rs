@@ -1172,6 +1172,26 @@ fn e2e_a_folder_deleted_and_a_file_made_again_in_it_keeps_the_new_file_in_the_wo
 }
 
 #[test]
+fn e2e_a_deleted_file_the_project_lists_leaves_the_word_index_without_a_walk() {
+    // r14 #5: a file known to be gone is removed by its path
+    let f = Fixture::new("gonefile");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().stamp(&user).is_some()
+    });
+    let walks = h.state().xref.words.full_walks();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::Gone(user.clone())], &ctx);
+    wait(&mut h, "the file leaves the word index", |a| {
+        a.xref.words.lock().words().stamp(&user).is_none()
+    });
+    assert_eq!(h.state().xref.words.full_walks(), walks, "no walk of the whole index");
+}
+
+#[test]
 fn e2e_the_find_panel_shows_the_write_read_and_write_and_read_groups_of_a_property() {
     // r10 #6: what the panel draws, not only what the search finds
     let f = Fixture::new("refsgroups");
@@ -1237,7 +1257,7 @@ fn thread_cpu_ms() -> u128 {
 }
 
 #[test]
-fn e2e_bulk_disk_changes_and_background_open_do_not_block() {
+fn e2e_bulk_disk_changes_stay_within_a_cpu_budget_per_frame() {
     let f = Fixture::new("bulk");
     let mut h = f.harness();
     // opening a project returns at once; the work happens on a worker thread
@@ -1308,19 +1328,15 @@ fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     let mut h = f.harness();
     let words = h.state().xref.words.clone();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // the holder lets go when told to; the long deadline only cleans up
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (stop2, timed_out2) = (stop.clone(), timed_out.clone());
+    let timed_out2 = timed_out.clone();
     let holder = std::thread::spawn(move || {
         let guard = words.lock();
         held_tx.send(()).unwrap();
-        let t = Instant::now();
-        while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
-            if t.elapsed() > Duration::from_secs(20) {
-                timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        if release_rx.recv_timeout(Duration::from_secs(120)).is_err() {
+            timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         drop(guard);
     });
@@ -1336,7 +1352,8 @@ fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     wait(&mut h, "references while the words are held", |a| {
         a.find_rx.is_none() && !a.found.is_empty()
     });
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    // everything above came back while the holder still owned the lock
+    release_tx.send(()).unwrap();
     holder.join().unwrap();
     assert!(
         !timed_out.load(std::sync::atomic::Ordering::SeqCst),
