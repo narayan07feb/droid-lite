@@ -1771,6 +1771,11 @@ impl<'a> Resolver<'a> {
         // the accessors found so far: the nearest class's getter and its setter may sit in
         // different classes (`Child.setName` over `Base.getName`)
         let mut accessors: Vec<(bool, DeclRef)> = Vec::new();
+        // a Java call with arguments weighs a Kotlin class's real methods and the accessors it
+        // generates together, by their parameter lists ([`Resolver::by_arg_types`]): the nearest
+        // real methods are kept beside them
+        let java_call = args.is_some() && self.c.java_site.get();
+        let mut real: Option<Vec<DeclRef>> = None;
         for c in self.hierarchy_up(t) {
             let Ty::Decl(c) = c else { continue };
             let members = self.members(&c);
@@ -1792,22 +1797,46 @@ impl<'a> Resolver<'a> {
             // Kotlin's `x.isOn` is the property, also when a Java method has that name; a Java
             // field of that name wins over a getter, and so does a method a `::` refers to
             let no_field = found.iter().all(|(_, d)| d.kind == Kind::Fun);
-            if found.is_empty() || args.is_none() && no_field && !reference {
+            let defer = java_call && !Self::is_java(&c) && !found.is_empty() && no_field;
+            if found.is_empty() || args.is_none() && no_field && !reference || defer {
                 let v = self.accessor_members(&c, &members, name, args, t);
                 if !v.is_empty() {
                     accessors.extend(v);
+                    if defer && real.is_none() {
+                        real = pick(found, args);
+                    }
                     continue;
                 }
+            }
+            if defer {
+                // methods here; accessors may still come from a class above
+                if real.is_none() {
+                    real = pick(found, args);
+                }
+                continue;
             }
             // a method of that name above the class with accessors does not replace them, but a
             // real field does: a member beats a synthetic property, wherever in the hierarchy
             if (accessors.is_empty() || args.is_none() && !no_field)
-                && let Some(v) = pick(found, args)
+                && let Some(v) = pick(found.clone(), args)
             {
-                return v;
+                if real.is_none() || args.is_none() {
+                    return v;
+                }
+            } else if java_call && real.is_none() && !accessors.is_empty() {
+                real = pick(found, args);
             }
         }
-        self.pair_accessors(accessors)
+        let mut out = self.pair_accessors(accessors);
+        if out.is_empty() {
+            return real.unwrap_or_default();
+        }
+        for r in real.unwrap_or_default() {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// kotlinc's choice among the Java accessors found for one property (its
@@ -1841,7 +1870,19 @@ impl<'a> Resolver<'a> {
         // the setters of that name that kotlinc takes for this getter: when there are several
         // (overloads), none is the property's setter
         let mut setters: Vec<DeclRef> = Vec::new();
+        // (an override and the method it overrides are one: the nearest is the member)
+        let mut seen: Vec<(String, String)> = Vec::new();
         for (_, r) in found.iter().filter(|(set, _)| *set) {
+            let key = self.decl(r).map(|(f, i)| {
+                let d = &f.syms.decls[i];
+                (d.name.clone(), d.params.first().map(|p| plain_type(&p.ty)).unwrap_or_default())
+            });
+            if let Some(k) = key {
+                if seen.contains(&k) {
+                    continue;
+                }
+                seen.push(k);
+            }
             let named = want.is_none() || name_of(r) == want;
             let fits = match (&getter, want.is_some()) {
                 (Some(g), true) => self.setter_eligible(g, r),
@@ -8873,6 +8914,49 @@ class Use {
         ]);
         let r = Resolver::new(&i, &t);
         assert_eq!(usages_of(&r, "/p/Util.kt", "2d", 2, &["/p/Use.kt"]), ["/p/Use.kt:3"]);
+    }
+
+    // ---------------------------------------------------------------- review r15
+
+    #[test]
+    fn a_java_call_weighs_an_inherited_method_against_a_generated_accessor_by_argument_type() {
+        let (i, t) = project(&[
+            ("/p/Base.kt", "package a\nopen class Base {\n    fun getSize(n: Int) = n\n}\nclass Both {\n    fun getSize(n: Int) = n\n    val String.size: Int get() = length\n}\n"),
+            (
+                "/p/Child.kt",
+                "package a\nclass Child : Base() {\n    val String.size: Int get() = length\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.Child;\nimport a.Both;\nclass W {\n    void f(Child c, Both b) {\n        c.getSize(7);\n        c.getSize(\"abc\");\n        b.getSize(7);\n        b.getSize(\"abc\");\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/W.java", "getSize", 1), "/p/Base.kt:3", "an Int: the method");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 2), "/p/Child.kt:3", "a String: the property");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 3), "/p/Base.kt:6", "the same class, an Int");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 4), "/p/Base.kt:7", "the same class, a String");
+        assert_eq!(usages_of(&r, "/p/Base.kt", "getSize", 3, &["/p/W.java"]), ["/p/W.java:6"]);
+        assert_eq!(usages_of(&r, "/p/Child.kt", "size", 3, &["/p/W.java"]), ["/p/W.java:7"]);
+        assert_eq!(usages_of(&r, "/p/Base.kt", "getSize", 6, &["/p/W.java"]), ["/p/W.java:8"]);
+        assert_eq!(usages_of(&r, "/p/Base.kt", "size", 7, &["/p/W.java"]), ["/p/W.java:9"]);
+    }
+
+    #[test]
+    fn a_java_setter_and_its_override_are_one_candidate() {
+        let (i, t) = project(&[
+            (
+                "/p/Base.java",
+                "package a;\npublic class Base {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n",
+            ),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    @Override public void setCount(int c) {}\n}\n",
+            ),
+            ("/p/U.kt", "package a\nfun f(c: Child) {\n    c.count = 7\n}\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "count", 1), "/p/Child.java:3", "the override is the setter");
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

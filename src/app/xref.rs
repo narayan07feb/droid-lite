@@ -325,7 +325,8 @@ fn uses_in_files(
             let stamps: Vec<Option<(Stamp, bool)>> = files[next..end]
                 .iter()
                 .map(|f| {
-                    let st = (!texts.open.contains_key(f)).then(|| stamp(f)).flatten();
+                    // (a name the index cannot look up needs no stamp: the files are read)
+                    let st = (plain && !texts.open.contains_key(f)).then(|| stamp(f)).flatten();
                     #[cfg(test)]
                     STAT_HOOK.with(|h| {
                         if let Some(hook) = h.borrow().as_ref() {
@@ -337,7 +338,7 @@ fn uses_in_files(
                 .collect();
             // what the index knows of each file (`None`: not in, or changed since): the index
             // thread may hold the words (a chunk, a save), then these files are read
-            let known: Vec<Option<bool>> = match s.words.try_lock() {
+            let known: Vec<Option<bool>> = match s.words.try_lock().filter(|_| plain) {
                 Some(mut i) => {
                     let w = i.words();
                     if ids.as_ref().map(|c| c.0) != Some(w.version()) {
@@ -369,7 +370,7 @@ fn uses_in_files(
                     continue;
                 };
                 // the words of the text, once: for the index and for the names asked
-                let spelled = words_of(&t);
+                let spelled = if plain { words_of(&t) } else { Default::default() };
                 // put in only what the index lacks or holds from before
                 if let Some((st, trusted)) = on_disk
                     && known.is_none()

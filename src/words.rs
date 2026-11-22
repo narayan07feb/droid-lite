@@ -422,6 +422,9 @@ struct Shared {
     /// Removals that walked the whole index (tests bound them).
     #[cfg(test)]
     full_walks: AtomicU64,
+    /// Saves put off because memory was critical (tests wait for them).
+    #[cfg(test)]
+    deferred: AtomicU64,
 }
 
 #[derive(Default)]
@@ -776,6 +779,8 @@ fn run(
                     // no copy is made while memory is critical: it stays to do, and is tried
                     // again after the next quiet moment
                     if critical() {
+                        #[cfg(test)]
+                        shared.deferred.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
                     if let Some(r) = &root {
@@ -890,6 +895,16 @@ fn run(
             }
             Some(Msg::GoneFiles(paths)) => {
                 if root.is_some() {
+                    // a file that waits to be read, or to be restored, is not read: gone is gone
+                    // (a report of it made again after this comes after)
+                    let gone: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+                    if paths.iter().any(|p| queue.queued.contains(p)) {
+                        queue.remove_where(|p| gone.contains(p));
+                    }
+                    if let Some((_, files)) = retry.as_mut() {
+                        files.retain(|p| !gone.contains(p));
+                        reported.retain(|p| !gone.contains(p));
+                    }
                     let batch: Vec<Batched> = paths.iter().map(|p| (p.as_path(), None)).collect();
                     shared.lock().words.put_batch(&batch);
                     dirty = true;
@@ -1020,6 +1035,8 @@ fn run(
             total = 0;
             // (under critical memory the copy waits, as a later one does)
             if critical() {
+                #[cfg(test)]
+                shared.deferred.fetch_add(1, Ordering::SeqCst);
                 dirty = true;
             } else {
                 if let Some(r) = &root {
@@ -2716,6 +2733,9 @@ mod tests {
         // `take` hands the reader at most the budget and one byte, in buffer-sized reads
         // the file said 100 bytes: one more is asked for, and no buffer past that is made
         assert!(taken.load(Ordering::SeqCst) <= 101 + 64, "{} bytes", taken.load(Ordering::SeqCst));
+        // a short file with a large ceiling: room for what it said and one byte, not for the ceiling
+        let short = read_within(&[7u8; 50][..], 200 << 20, 100).unwrap();
+        assert!(short.capacity() <= 101, "room for {} bytes", short.capacity());
         assert_eq!(read_within(&b"abc"[..], 3, 3).as_deref(), Some(&b"abc"[..]));
         assert!(read_within(&b"abcd"[..], 3, 3).is_none());
     }
@@ -3208,7 +3228,8 @@ mod tests {
 
     #[test]
     fn a_first_build_and_a_later_change_wait_for_memory_before_saving() {
-        // r14 #3: memory turns critical after the files are read; the copy comes when it clears
+        // r14 #3, r15 #5: memory is critical when the files have been read, first and after an
+        // edit; each copy comes when it clears, with what was read
         let (dir, files) = old_files("save-critical", 2);
         let cache = dir.join("cache");
         let critical = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3216,23 +3237,38 @@ mod tests {
         let w = WordIndex::new(Some(cache.clone()), Arc::new(move || c.load(Ordering::SeqCst)))
             .with_save_after(Duration::from_millis(100))
             .with_gap(Arc::new(move || c2.store(true, Ordering::SeqCst)));
-        w.open(&dir, files);
+        let newest = || {
+            let f = saved_of(&cache, &dir).into_iter().next()?;
+            Some(load(&f)?.2)
+        };
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        w.open(&dir, files.clone());
         wait(&w, |p| *p == Progress::Ready);
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_millis(600) {
-            assert!(
-                saved_of(&cache, &dir).is_empty(),
-                "a copy was written under critical memory"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until("the first save was not put off", &|| w.shared.deferred.load(Ordering::SeqCst) >= 1);
+        assert!(saved_of(&cache, &dir).is_empty(), "a copy was written under critical memory");
         critical.store(false, Ordering::SeqCst);
-        let t = Instant::now();
-        while saved_of(&cache, &dir).is_empty() {
-            assert!(t.elapsed() < Duration::from_secs(10), "no copy after memory cleared");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        until("no copy after memory cleared", &|| newest().is_some());
+        // an edit, read under critical memory again: its copy waits too
+        std::fs::write(&files[0], "val freshword = 1\n").unwrap();
+        old(&files[0]);
+        w.changed(vec![files[0].clone()]);
+        until("the delayed save was not put off", &|| w.shared.deferred.load(Ordering::SeqCst) >= 2);
+        let during = newest().map(|n| n.files_with("freshword").count());
+        critical.store(false, Ordering::SeqCst);
+        until("the edit never reached a copy", &|| {
+            newest().is_some_and(|n| n.files_with("freshword").count() == 1)
+        });
+        let after = newest().unwrap();
+        let old_word = after.files_with("alpha0").count();
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(during, Some(0), "the copy under pressure was the old one");
+        assert_eq!(old_word, 0, "and the new one has not the word the edit removed");
     }
 
     #[test]
@@ -3252,5 +3288,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, 10, "30 of 40 went");
         assert_eq!(walks, 0, "none by a walk of the whole index");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_the_oldest_copy_changes_who_is_evicted_and_writes_nothing() {
+        // r15 #6: copies of A, B and C; A is reopened (checked out again); D is saved
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("dl-words-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, cache) = (dir.join("proj"), dir.join("cache"));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let shared = Shared::default();
+        let project = shared.begin(Some(Progress::Ready));
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        let mut heads = Vec::new();
+        for k in 0..3 {
+            git(&["commit", "-q", "--allow-empty", "-m", &format!("c{k}")]);
+            heads.push(crate::git::head_sha(&root).unwrap());
+            save_copy(Some(&cache), &root, &shared, project);
+            std::fs::File::options()
+                .write(true)
+                .open(cache_file(&cache, &root, &heads[k]))
+                .unwrap()
+                .set_modified(long_ago + Duration::from_secs(60 * k as u64))
+                .unwrap();
+        }
+        // the oldest commit is open again: its copy is read and touched, not written
+        git(&["checkout", "-q", &heads[0]]);
+        let a = cache_file(&cache, &root, &heads[0]);
+        let (inode, bytes) = (std::fs::metadata(&a).unwrap().ino(), std::fs::read(&a).unwrap());
+        let loaded = load_copy(&cache, &root, &[]);
+        let after = std::fs::metadata(&a).unwrap();
+        // and a new commit saves its own
+        git(&["commit", "-q", "--allow-empty", "-m", "d"]);
+        let d = crate::git::head_sha(&root).unwrap();
+        save_copy(Some(&cache), &root, &shared, project);
+        let (a_left, b_left, c_left, d_left) = (
+            a.exists(),
+            cache_file(&cache, &root, &heads[1]).exists(),
+            cache_file(&cache, &root, &heads[2]).exists(),
+            cache_file(&cache, &root, &d).exists(),
+        );
+        let same = std::fs::read(&a).ok() == Some(bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loaded.is_some());
+        assert_eq!(after.ino(), inode, "the copy was not written again");
+        assert!(same, "and not changed");
+        assert_eq!((a_left, b_left, c_left, d_left), (true, false, true, true), "B went, not A");
+    }
+
+    #[test]
+    fn an_exact_deletion_cancels_the_pending_read_and_the_paused_restore_path() {
+        // r15 #3
+        let (dir, files) = old_files("gone-pending", 2);
+        let cache = dir.join("cache");
+        let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        first.open(&dir, files.clone());
+        wait(&first, |p| *p == Progress::Ready);
+        drop(first);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(Some(cache), Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, files.clone());
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        // both files are deleted while it waits; one is made again
+        std::fs::remove_file(&files[0]).unwrap();
+        std::fs::remove_file(&files[1]).unwrap();
+        w.gone_files(vec![files[0].clone(), files[1].clone()]);
+        std::fs::write(&files[1], "val back = 1\n").unwrap();
+        old(&files[1]);
+        w.changed(vec![files[1].clone()]);
+        w.barrier();
+        critical.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        while files_of(&w, "back").is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(20), "the file made again was never read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.barrier();
+        let read = w.lock().read;
+        let (back, gone) = (files_of(&w, "back").len(), files_of(&w, "alpha0").len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, 1, "only the file made again was read");
+        assert_eq!((back, gone), (1, 0));
+    }
+
+    #[test]
+    fn an_exact_deletion_ends_the_wait_for_the_last_pending_file() {
+        // r15 #3: the only file still to be read is deleted while the worker waits for memory
+        let (dir, files) = old_files("gone-last", 1);
+        let w = WordIndex::new(None, Arc::new(|| true));
+        w.open(&dir, files.clone());
+        wait(&w, |p| matches!(p, Progress::Paused { done: 0, total: 1 }));
+        std::fs::remove_file(&files[0]).unwrap();
+        w.gone_files(files.clone());
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, 0, "nothing was read");
     }
 }
