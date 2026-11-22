@@ -735,6 +735,14 @@ fn real_app_loads_and_reports_its_time() {
         doc.sources.len(),
         doc.spans.iter().filter(|span| !span.sources.is_empty()).count()
     );
+    let mut bare: std::collections::BTreeMap<String, usize> = Default::default();
+    for span in doc.spans.iter().filter(|span| span.sources.is_empty()) {
+        let text = &doc.xml[span.range.clone()];
+        *bare.entry(text.chars().take(24).collect()).or_default() += 1;
+    }
+    let mut bare: Vec<_> = bare.into_iter().collect();
+    bare.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    eprintln!("spans without a contributor, top: {:?}", &bare[..bare.len().min(12)]);
     assert!(
         doc.sources
             .iter()

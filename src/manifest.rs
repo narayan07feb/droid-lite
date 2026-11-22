@@ -1099,7 +1099,10 @@ fn build_spans(
         let parents: &[&Decision] = parent
             .and_then(|n| records.get(&n.id()))
             .map_or(&[], Vec::as_slice);
-        let shared = parents_of.get(key).is_some_and(|set| set.len() > 1);
+        // Intent-filter children repeat under many filters and share the filter's record, so
+        // they keep the range-or-all rule; other shared keys (`meta-data`) need the evidence.
+        let shared = parents_of.get(key).is_some_and(|set| set.len() > 1)
+            && !matches!(node.tag_name().name(), "action" | "category" | "data");
         let mut origins = decision.map_or_else(Vec::new, |d| {
             scoped(&d.element, parents, shared && !parents.is_empty())
         });
