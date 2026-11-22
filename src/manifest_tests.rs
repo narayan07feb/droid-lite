@@ -489,7 +489,7 @@ fn crlf_in_every_input_keeps_exact_links_and_rows_without_a_carriage_return() {
     // Sources first, so every output stays newer than the sources.
     crlf(fixture.0.join("app/src/main/AndroidManifest.xml"));
     crlf(fixture.0.join("feature/src/main/AndroidManifest.xml"));
-    for module in ["app", "feature"] {
+    for module in ["feature", "app"] {
         let build = Build::new(&fixture.0.join(module), "debug");
         crlf(build.report.clone());
         crlf(if module == "app" {
@@ -541,7 +541,7 @@ fn a_restored_checkout_follows_the_local_feature_artifacts() {
 #[test]
 fn a_flavored_variant_finds_its_dash_named_report() {
     let fixture = Fixture::new("flavor");
-    for module in ["app", "feature", "nosrc"] {
+    for module in ["nosrc", "feature", "app"] {
         let dir = fixture.0.join(module);
         let debug = Build::new(&dir, "debug");
         let free = Build::new(&dir, "freeDebug");
@@ -600,7 +600,8 @@ fn chain(root: &Path, count: usize, close_the_loop: bool) -> Project {
         fs::write(dir.join("src/main/AndroidManifest.xml"), "<manifest/>\n").unwrap();
     }
     fs::write(root.join("settings.gradle"), settings).unwrap();
-    for i in 0..count {
+    // Dependencies first: each merge is newer than the outputs it merged.
+    for i in (0..count).rev() {
         let dir = root.join(format!("m{i}"));
         let build = Build::new(&dir, "debug");
         let xml = if i == 0 { build.xml.clone() } else { build.library_xml_candidates()[0].clone() };
@@ -780,6 +781,6 @@ fn a_cancelled_load_stops() {
     let cancel = std::sync::atomic::AtomicBool::new(true);
     let project = Project::open(&fixture.0);
     let snapshot = Snapshot::load_unless(&project, &fixture.0.join("app"), "debug", &cancel);
-    assert_eq!(snapshot.result.err(), Some(Unavailable::Invalid));
     assert!(snapshot.watch().len() < 3, "no module was read");
+    assert_eq!(snapshot.result.err(), Some(Unavailable::Invalid));
 }

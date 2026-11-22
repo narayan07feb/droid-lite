@@ -1506,26 +1506,27 @@ mod tests {
         show_merged(&mut h);
         h.state_mut().variant = "release".into();
         h.step();
+        // Each run clears the console, so check one run at a time.
+        let ran = |h: &Harness<'static, App>, task: &str| {
+            let line = format!("> ./gradlew {task}");
+            assert!(h.state().console.contains(&line), "{task}: {:?}", h.state().console);
+        };
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.step();
-        assert!(
-            h.state().console.iter().any(|l| l == "> ./gradlew :app:processReleaseMainManifest"),
-            "{:?}",
-            h.state().console
-        );
-        // A library module runs the library task, and the plain editor keeps its Build.
+        ran(&h, ":app:processReleaseMainManifest");
+        // A library module runs the library task.
         h.state_mut()
             .open_file(&fixture.0.join("feature/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.step();
-        assert!(h.state().console.iter().any(|l| l == "> ./gradlew :feature:processReleaseManifest"), "{:?}", h.state().console);
+        ran(&h, ":feature:processReleaseManifest");
         // Outside the merged view, Build is the normal one.
         h.state_mut().select_merged_manifest(None);
         h.step();
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.step();
-        assert!(h.state().console.iter().any(|l| l == "> ./gradlew :feature:compileKotlin"), "{:?}", h.state().console);
+        ran(&h, ":feature:compileDebugKotlin");
     }
 }
