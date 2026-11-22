@@ -987,11 +987,25 @@ fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A saved index: its project root, its commit and the words; `None` when the file is missing,
 /// of another format or cut short.
 pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
+    load_within(file, MAX_COPY)
+}
+
+/// The most bytes of a saved index that are read: the cap for all copies, which no completed copy
+/// passes (a larger file is no copy of ours).
+const MAX_COPY: u64 = CAP;
+
+/// [`load`] reading at most `max` bytes: a file past it is not read at all.
+fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
+    let f = std::fs::File::open(file).ok()?;
+    if f.metadata().ok()?.len() > max {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(file)
-        .ok()?
-        .read_to_end(&mut bytes)
-        .ok()?;
+    // the length may grow after the check: still no more than `max` (and one more to see it)
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
     let (body, sum) = bytes.split_at(bytes.len().checked_sub(8)?);
     if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
         return None;
@@ -1003,30 +1017,43 @@ pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
     let root = PathBuf::from(r.str()?);
     let head = r.str()?.to_string();
     let mut w = Words::default();
-    for _ in 0..r.u32()? {
+    // a count is a promise of that many records of 4 bytes at least: none past the bytes left
+    let names = r.u32()? as usize;
+    if names > r.left() / 4 {
+        return None;
+    }
+    for _ in 0..names {
         let n = r.str()?;
         w.intern(n);
     }
     let (mut paths, mut entries) = (Vec::new(), Vec::new());
-    for _ in 0..r.u32()? {
+    let files = r.u32()? as usize;
+    if files > r.left() / 6 {
+        return None;
+    }
+    for _ in 0..files {
         let path = PathBuf::from(r.str()?);
-        let stamp = match r.u8()? {
-            1 => {
+        let stamp = match r.flag()? {
+            true => {
                 let size = r.u64()?;
-                let time = match r.u8()? {
-                    1 => {
+                let time = match r.flag()? {
+                    true => {
                         let secs = r.u64()?;
                         let nanos = r.u32()?;
-                        Some(UNIX_EPOCH + Duration::new(secs, nanos))
+                        // a time that is no time of this system is no saved index
+                        if nanos >= 1_000_000_000 {
+                            return None;
+                        }
+                        Some(UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?)
                     }
-                    _ => None,
+                    false => None,
                 };
                 let more = [r.u64()? as i64, r.u64()? as i64, r.u64()? as i64];
                 Some((size, time, more))
             }
-            _ => None,
+            false => None,
         };
-        let trusted = r.u8()? == 1;
+        let trusted = r.flag()?;
         let n = r.u32()? as usize;
         // each id takes a byte at least: a count past the bytes left is no index
         let mut ids = Vec::with_capacity(n.min(r.b.len() - r.at));
@@ -1040,6 +1067,10 @@ pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
         }
         paths.push(path);
         entries.push((stamp, trusted, ids.into_boxed_slice()));
+    }
+    // nothing after the last file
+    if r.left() != 0 {
+        return None;
     }
     let batch: Vec<IdBatched> = paths
         .iter()
@@ -1110,13 +1141,29 @@ impl<'a> Reader<'a> {
         let n = self.u32()? as usize;
         std::str::from_utf8(self.take(n)?).ok()
     }
+    /// A byte that is 0 or 1.
+    fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn left(&self) -> usize {
+        self.b.len() - self.at
+    }
     fn var(&mut self) -> Option<u32> {
         let mut v = 0u32;
         for shift in (0..35).step_by(7) {
             let b = self.u8()?;
-            v |= ((b & 0x7f) as u32).checked_shl(shift)?;
+            // the fifth byte holds the last 4 bits of a `u32`: more would be cut off
+            if shift == 28 && b & 0x70 != 0 {
+                return None;
+            }
+            v |= ((b & 0x7f) as u32) << shift;
             if b & 0x80 == 0 {
-                return Some(v);
+                // a last byte of 0 after more bytes is a longer spelling of a shorter number
+                return (b != 0 || shift == 0).then_some(v);
             }
         }
         None
@@ -1426,11 +1473,18 @@ mod tests {
         let shared = Shared::default();
         let project = shared.begin(Some(Progress::Ready));
         let mut heads = Vec::new();
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
         for k in 0..5 {
             git(&["commit", "-q", "--allow-empty", "-m", &format!("c{k}")]);
             heads.push(crate::git::head_sha(&root).unwrap());
             save_copy(Some(&cache), &root, &shared, project);
-            std::thread::sleep(Duration::from_millis(20));
+            // each copy's own time, a minute apart: never what the clock resolution makes of it
+            std::fs::File::options()
+                .write(true)
+                .open(cache_file(&cache, &root, &heads[k]))
+                .unwrap()
+                .set_modified(long_ago + Duration::from_secs(60 * k as u64))
+                .unwrap();
         }
         let left = saved_of(&cache, &root);
         assert_eq!(left.len(), 3, "the README says 3 copies: {left:?}");
@@ -1630,11 +1684,13 @@ mod tests {
         w.open(&dir, files.clone());
         wait(&w, |p| *p == Progress::Ready);
         let (tx, rx) = channel();
+        let (release, released) = channel::<()>();
         let held = w.clone();
+        // the words stay held until the calls are back (a regression waits for the timeout)
         let holder = std::thread::spawn(move || {
             let g = held.lock();
             tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(1500));
+            let _ = released.recv_timeout(Duration::from_secs(10));
             drop(g);
         });
         rx.recv().unwrap();
@@ -1642,9 +1698,10 @@ mod tests {
         w.open(&dir, files);
         w.close();
         let took = t.elapsed();
+        release.send(()).unwrap();
         holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(took < Duration::from_millis(1000), "waited {took:?}");
+        assert!(took < Duration::from_secs(5), "waited {took:?}");
     }
 
     #[test]
@@ -1704,5 +1761,83 @@ mod tests {
         let read = w.lock().read;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read, 2, "each file once");
+    }
+
+    /// A saved index by hand: one word, one file with `var` as its id list; `tail` follows the
+    /// last file, `time` is the file's stamp time (secs, nanos) and `trusted` its trust byte.
+    fn crafted(var: &[u8], tail: &[u8], time: Option<(u64, u32)>, trusted: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        put_u32(&mut out, FORMAT);
+        put_str(&mut out, "/p");
+        put_str(&mut out, "abc");
+        put_u32(&mut out, 1);
+        put_str(&mut out, "alpha");
+        put_u32(&mut out, 1);
+        put_str(&mut out, "/p/A.kt");
+        match time {
+            Some((secs, nanos)) => {
+                out.push(1);
+                put_u64(&mut out, 7);
+                out.push(1);
+                put_u64(&mut out, secs);
+                put_u32(&mut out, nanos);
+                for _ in 0..3 {
+                    put_u64(&mut out, 0);
+                }
+            }
+            None => out.push(0),
+        }
+        out.push(trusted);
+        put_u32(&mut out, 1);
+        out.extend_from_slice(var);
+        out.extend_from_slice(tail);
+        let sum = checksum(&out);
+        put_u64(&mut out, sum);
+        out
+    }
+
+    fn load_bytes(name: &str, bytes: &[u8], max: u64) -> Option<(PathBuf, String, Words)> {
+        let dir = std::env::temp_dir().join(format!("dl-words-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.words");
+        std::fs::write(&file, bytes).unwrap();
+        let got = load_within(&file, max);
+        let _ = std::fs::remove_dir_all(&dir);
+        got
+    }
+
+    #[test]
+    fn a_saved_index_that_is_malformed_in_any_field_is_not_read_and_never_panics() {
+        // r5 #10: each record is checked, not only the checksum
+        let ok = |b: &[u8]| load_bytes("ok", b, u64::MAX).is_some();
+        assert!(ok(&crafted(&[0], &[], None, 1)), "the control loads");
+        assert!(ok(&crafted(&[0], &[], Some((1_700_000_000, 5)), 0)));
+        assert!(!ok(&crafted(&[0], &[0], None, 1)), "bytes after the last file");
+        assert!(
+            !ok(&crafted(&[0x80, 0x80, 0x80, 0x80, 0x10], &[], None, 1)),
+            "a fifth varint byte with bits past 32"
+        );
+        assert!(
+            !ok(&crafted(&[0x80, 0x00], &[], None, 1)),
+            "a longer spelling of 0"
+        );
+        assert!(!ok(&crafted(&[0], &[], Some((u64::MAX, 0)), 1)), "a time past the clock");
+        assert!(
+            !ok(&crafted(&[0], &[], Some((1, 1_500_000_000)), 1)),
+            "more than a second of nanoseconds"
+        );
+        assert!(!ok(&crafted(&[0], &[], None, 2)), "a trust byte that is no flag");
+        assert!(!ok(&crafted(&[5], &[], None, 1)), "an id past the words");
+    }
+
+    #[test]
+    fn a_saved_index_past_the_byte_budget_is_not_read() {
+        // r5 #10: the file is not read into memory past the budget
+        let bytes = crafted(&[0], &[], None, 1);
+        let len = bytes.len() as u64;
+        assert!(load_bytes("budget-ok", &bytes, len).is_some());
+        assert!(load_bytes("budget-over", &bytes, len - 1).is_none());
     }
 }
