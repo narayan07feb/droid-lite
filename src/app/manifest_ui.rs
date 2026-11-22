@@ -1454,7 +1454,7 @@ mod tests {
             .join(format!("droid lite swapped {}", std::process::id()))
             .join("AndroidManifest.xml");
         std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-        let original = "<manifest>\n    <application />\n</manifest>\n";
+        let original = "<manifest>\n    <application>\n    </application>\n</manifest>\n";
         std::fs::write(&outside, original).unwrap();
         // The tab opened as an ordinary source. Now the file becomes a link to the outside.
         let active = h.state().active;
