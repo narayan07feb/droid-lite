@@ -729,10 +729,11 @@ fn real_app_loads_and_reports_its_time() {
         .as_ref()
         .unwrap_or_else(|reason| panic!("the real app did not load: {reason:?}"));
     eprintln!(
-        "ok: {} lines, {} spans, {} sources",
+        "ok: {} lines, {} spans, {} sources, {} spans with a contributor",
         doc.line_count(),
         doc.spans.len(),
-        doc.sources.len()
+        doc.sources.len(),
+        doc.spans.iter().filter(|span| !span.sources.is_empty()).count()
     );
     assert!(
         doc.sources
