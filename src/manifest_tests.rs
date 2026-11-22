@@ -1507,6 +1507,18 @@ fn repeated_elements_whose_source_count_differs_stay_unlinked() {
 #[test]
 fn a_changed_build_script_makes_the_merge_stale() {
     let fixture = Fixture::new("script");
+    fs::write(
+        fixture.0.join("feature/build.gradle"),
+        "plugins { id 'com.android.library' }\nandroid { sourceSets { main { manifest.srcFile 'src/main/AndroidManifest.xml' } } }\n",
+    )
+    .unwrap();
+    // The script that configures the manifest was written before the merge (set its time back).
+    fs::File::options()
+        .write(true)
+        .open(fixture.0.join("feature/build.gradle"))
+        .unwrap()
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(600))
+        .unwrap();
     assert!(fixture.load("debug").result.is_ok());
     fs::File::options()
         .write(true)
@@ -1525,4 +1537,19 @@ fn a_missing_dependency_report_makes_the_membership_incomplete() {
     let snapshot = fixture.load("debug");
     assert!(snapshot.result.is_ok());
     assert!(!snapshot.complete());
+}
+
+#[test]
+fn a_plain_build_script_touched_after_the_merge_keeps_the_view() {
+    let fixture = Fixture::new("plain script");
+    fs::File::options()
+        .write(true)
+        .open(fixture.0.join("feature/build.gradle"))
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        fixture.load("debug").result.is_ok(),
+        "a checkout touches scripts"
+    );
 }

@@ -592,8 +592,16 @@ impl Resolver<'_> {
         }
         // The build script decides where the manifest comes from (`manifest.srcFile`): a change
         // after the merge makes the merge stale, for this module and every dependency followed.
+        // Every script is watched while the view is open; only one that configures the manifest
+        // or source sets counts against a merge written before it (a checkout touches scripts).
         for name in ["build.gradle", "build.gradle.kts"] {
-            newest = newest.max(self.stamp(&module.join(name)));
+            let script = module.join(name);
+            let time = self.stamp(&script);
+            if fs::read_to_string(&script)
+                .is_ok_and(|t| t.contains("srcFile") || t.contains("sourceSets"))
+            {
+                newest = newest.max(time);
+            }
         }
         let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
             self.missing_newest = self.missing_newest.max(newest);
