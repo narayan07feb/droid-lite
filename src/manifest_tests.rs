@@ -107,6 +107,23 @@ impl Fixture {
             .unwrap();
     }
 
+    /// `count` decisions from distinct files, as a large app's report has.
+    pub(crate) fn make_many_sources(&self, count: usize) {
+        use std::fmt::Write as _;
+        let build = Build::new(&self.0.join("app"), "debug");
+        let mut xml = format!("<manifest xmlns:android=\"{ANDROID}\">\n");
+        let mut report = String::from("-- Merging decision tree log ---\nmanifest\n");
+        for i in 0..count {
+            let source = self.0.join(format!("lib{i}/src/main/AndroidManifest.xml"));
+            self.write(source.clone(), "<manifest />\n");
+            writeln!(xml, "    <uses-permission android:name=\"example.permission.{i}\" />").unwrap();
+            writeln!(report, "uses-permission#example.permission.{i}\nADDED from [lib{i}:1.0] {}:1:5", source.display()).unwrap();
+        }
+        xml.push_str("</manifest>\n");
+        fs::write(&build.xml, xml).unwrap();
+        fs::write(&build.report, report).unwrap();
+    }
+
     fn write(&self, path: PathBuf, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
@@ -251,10 +268,13 @@ fn loads_a_1400_line_merged_manifest_quickly() {
     let elapsed = start.elapsed();
     eprintln!("1,400-line manifest loaded in {elapsed:?}");
     assert_eq!(doc.xml.lines().count(), 1400);
-    assert!(
-        doc.link_at(doc.xml.rfind("example.permission.").unwrap())
-            .is_some()
+    let last = doc.link_at(doc.xml.rfind("example.permission.").unwrap()).unwrap();
+    assert_eq!(last.sources.len(), 1);
+    assert_eq!(
+        last.sources[0].path.as_ref(),
+        fixture.0.join("app/src/main/AndroidManifest.xml")
     );
+    assert_eq!(last.sources[0].position, Some((1399, 22)));
     // Generous on purpose: a loaded CI machine must not fail this. The time is logged above.
     assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
 }
@@ -444,21 +464,180 @@ fn manifest_sources_skip_rejected_and_implied_decisions() {
         "{:?}",
         doc.sources
     );
-    // IMPLIED points at the app's own manifest, which is still listed through its real decisions.
+    // IMPLIED adds no contributor to the node it describes.
+    assert!(contributors(&doc, "android.permission.WRITE_EXTERNAL_STORAGE").is_empty());
 }
 
 #[test]
-fn crlf_merged_xml_keeps_no_carriage_return_in_a_row() {
+fn crlf_in_every_input_keeps_exact_links_and_rows_without_a_carriage_return() {
     let fixture = Fixture::new("crlf");
-    let build = Build::new(&fixture.0.join("app"), "debug");
-    let xml = fs::read_to_string(&build.xml).unwrap().replace('\n', "\r\n");
-    fs::write(&build.xml, xml).unwrap();
+    let crlf = |path: PathBuf| {
+        let text = fs::read_to_string(&path).unwrap().replace('\n', "\r\n");
+        fs::write(path, text).unwrap();
+    };
+    // Sources first, so every output stays newer than the sources.
+    crlf(fixture.0.join("app/src/main/AndroidManifest.xml"));
+    crlf(fixture.0.join("feature/src/main/AndroidManifest.xml"));
+    for module in ["app", "feature"] {
+        let build = Build::new(&fixture.0.join(module), "debug");
+        crlf(build.report.clone());
+        crlf(if module == "app" {
+            build.xml
+        } else {
+            build.library_xml_candidates()[0].clone()
+        });
+    }
     let doc = fixture.load("debug").result.unwrap();
     for row in 0..doc.line_count() {
-        let range = doc.line_range(row);
-        assert!(!doc.xml[range].ends_with('\r'), "row {row}");
+        assert!(!doc.xml[doc.line_range(row)].ends_with('\r'), "row {row}");
     }
     assert!(doc.xml.contains("\r\n"));
+    let activity = contributors(&doc, "<activity");
+    assert_eq!(activity[0].position, Some((5, 9)));
+    assert_eq!(activity[1].position, Some((3, 9)));
+    assert!(activity[1].path.ends_with("feature/src/main/AndroidManifest.xml"));
+    let enabled = &contributors(&doc, "android:enabled")[0];
+    assert_eq!(enabled.position, Some((3, 42)));
+    // A node the merger only IMPLIED has no contributor, and a REJECTED one is not listed.
+    assert!(contributors(&doc, "android.permission.WRITE_EXTERNAL_STORAGE").is_empty());
+    assert_eq!(only(&doc, "android:label").position, Some((3, 18)));
+}
+
+#[test]
+fn a_restored_checkout_follows_the_local_feature_artifacts() {
+    let fixture = Fixture::new("restored");
+    let root = fixture.0.display().to_string();
+    let old = "/Users/someone/OldCheckout";
+    fixture.edit_report("feature", "debug", |t| t.replace(&root, old));
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(&format!("{root}/feature/"), &format!("{old}/feature/"))
+    });
+    assert!(!Path::new(old).exists());
+    let doc = fixture
+        .load("debug")
+        .result
+        .expect("the dependency's outputs are read from this checkout");
+    let enabled = &contributors(&doc, "android:enabled")[0];
+    assert_eq!(enabled.position, Some((3, 42)));
+    assert_eq!(
+        enabled.path.as_ref(),
+        fixture.0.join("feature/src/main/AndroidManifest.xml")
+    );
+    fs::remove_file(fixture.0.join("feature/src/main/AndroidManifest.xml")).unwrap();
+    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn a_flavored_variant_finds_its_dash_named_report() {
+    let fixture = Fixture::new("flavor");
+    for module in ["app", "feature", "nosrc"] {
+        let dir = fixture.0.join(module);
+        let debug = Build::new(&dir, "debug");
+        let free = Build::new(&dir, "freeDebug");
+        let xml_of = |build: &Build| {
+            if module == "app" {
+                build.xml.clone()
+            } else {
+                build.library_xml_candidates()[0].clone()
+            }
+        };
+        fixture.write(xml_of(&free), &fs::read_to_string(xml_of(&debug)).unwrap());
+        let report = fs::read_to_string(&debug.report).unwrap().replace(
+            "merged_manifest/debug/processDebugManifest",
+            "merged_manifest/freeDebug/processFreeDebugManifest",
+        );
+        let dashed = dir.join("build/outputs/logs/manifest-merger-free-debug-report.txt");
+        fixture.write(dashed, &report);
+    }
+    let doc = fixture
+        .load("freeDebug")
+        .result
+        .expect("AGP writes free-debug, the task directory says freeDebug");
+    assert_eq!(contributors(&doc, "<activity")[1].position, Some((3, 9)));
+}
+
+#[test]
+fn uses_sdk_library_is_keyed_by_its_name_only() {
+    let fixture = Fixture::new("sdklib");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/AndroidManifest.xml");
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        "        <uses-sdk-library android:name=\"com.example.sdk\" android:versionMajor=\"1\" />\n    </application>\n",
+    );
+    fs::write(&build.xml, xml).unwrap();
+    fixture.edit_report("app", "debug", |t| {
+        format!(
+            "{t}uses-sdk-library#com.example.sdk\nADDED from {0}:6:9-80\n\tandroid:name\n\t\tADDED from {0}:6:28-52\n",
+            src.display()
+        )
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let element = only(&doc, "<uses-sdk-library");
+    assert_eq!(element.position, Some((6, 9)));
+    assert_eq!(only(&doc, "android:name=\"com.example.sdk").position, Some((6, 28)));
+}
+
+/// `count` modules, each merged from the next one's report.
+fn chain(root: &Path, count: usize, close_the_loop: bool) -> Project {
+    let mut settings = String::new();
+    for i in 0..count {
+        settings += &format!("include ':m{i}'\n");
+        let dir = root.join(format!("m{i}"));
+        fs::create_dir_all(dir.join("src/main")).unwrap();
+        fs::write(dir.join("build.gradle"), "").unwrap();
+        fs::write(dir.join("src/main/AndroidManifest.xml"), "<manifest/>\n").unwrap();
+    }
+    fs::write(root.join("settings.gradle"), settings).unwrap();
+    for i in 0..count {
+        let dir = root.join(format!("m{i}"));
+        let build = Build::new(&dir, "debug");
+        let xml = if i == 0 { build.xml.clone() } else { build.library_xml_candidates()[0].clone() };
+        fs::create_dir_all(xml.parent().unwrap()).unwrap();
+        fs::write(&xml, "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n</manifest>\n").unwrap();
+        let next = if i + 1 < count {
+            Some(i + 1)
+        } else {
+            close_the_loop.then_some(0)
+        };
+        let mut report = format!(
+            "-- Merging decision tree log ---\nmanifest\nADDED from {}/src/main/AndroidManifest.xml:1:1-2:12\n",
+            dir.display()
+        );
+        if let Some(next) = next {
+            // The loop closes through an alias of the first module's merged manifest.
+            let target = Build::new(&root.join(format!("m{next}")), "debug");
+            let alias = if next == 0 {
+                root.join("m1/../m0/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml")
+            } else {
+                target.library_xml_candidates()[0].clone()
+            };
+            report += &format!("MERGED from [:m{next}] {}:1:1-2:12\n", alias.display());
+        }
+        fs::create_dir_all(build.report.parent().unwrap()).unwrap();
+        fs::write(build.report, report).unwrap();
+    }
+    Project::open(root)
+}
+
+#[test]
+fn a_very_deep_report_chain_ends_in_an_error_not_a_stack_overflow() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite deep {}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let project = chain(&root, 400, false);
+    let result = Snapshot::load(&project, &root.join("m0"), "debug").result;
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(result.err(), Some(Unavailable::Invalid));
+}
+
+#[test]
+fn a_report_loop_through_an_alias_path_ends() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite loop {}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let project = chain(&root, 4, true);
+    let result = Snapshot::load(&project, &root.join("m0"), "debug").result;
+    let _ = fs::remove_dir_all(&root);
+    assert!(result.is_ok(), "{:?}", result.err());
 }
 
 /// One-off measurement on a real AGP build. Run with
@@ -489,4 +668,8 @@ fn real_app_loads_and_reports_its_time() {
         ),
         Err(reason) => eprintln!("unavailable: {reason:?}"),
     }
+}
+
+pub(crate) fn report_of(fixture: &Fixture, module: &str, variant: &str) -> PathBuf {
+    Build::new(&fixture.0.join(module), variant).report
 }

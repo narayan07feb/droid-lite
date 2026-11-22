@@ -93,7 +93,7 @@ pub enum Unavailable {
 
 pub struct Snapshot {
     pub result: Result<Manifest, Unavailable>,
-    inputs: HashMap<PathBuf, Option<SystemTime>>,
+    inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
 }
 
 impl Snapshot {
@@ -106,6 +106,7 @@ impl Snapshot {
             documents: HashMap::new(),
             latest_inputs: HashMap::new(),
             sources: BTreeMap::new(),
+            depth: 0,
         };
         if resolver.stamp(&build.xml).is_none() {
             for xml in build.library_xml_candidates() {
@@ -129,17 +130,53 @@ impl Snapshot {
             });
         Self {
             result,
-            inputs: resolver.inputs,
+            inputs: Arc::new(resolver.inputs),
         }
     }
 
+    /// Whether any input changed since the load. It reads the metadata of every input, so the UI
+    /// runs it through [`Snapshot::watch`] on a worker thread.
     pub fn changed(&self) -> bool {
-        self.inputs.iter().any(|(path, old)| modified(path) != *old)
+        inputs_changed(&self.inputs)
+    }
+
+    /// The inputs, to hand to a worker for [`inputs_changed`].
+    pub fn watch(&self) -> Arc<HashMap<PathBuf, Option<SystemTime>>> {
+        self.inputs.clone()
+    }
+
+    /// Whether one input still has the modified time it had at load time (one `stat`).
+    pub fn is_current(&self, path: &Path) -> bool {
+        self.inputs.get(path).is_none_or(|old| modified(path) == *old)
     }
 
     pub fn uses(&self, path: &Path) -> bool {
         self.inputs.contains_key(path)
     }
+}
+
+pub fn inputs_changed(inputs: &HashMap<PathBuf, Option<SystemTime>>) -> bool {
+    inputs.iter().any(|(path, old)| modified(path) != *old)
+}
+
+/// A manifest the editor must not change: a library or archive entry, a generated file under a
+/// `build` folder, or any file that resolves (through symlinks too) outside the project.
+pub fn protected(root: Option<&Path>, path: &Path) -> bool {
+    if path.file_name().is_none_or(|name| name != NAME) {
+        return false;
+    }
+    if crate::libs::is_archive_path(path) || gradle_cache(path) {
+        return true;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if gradle_cache(&canonical) {
+        return true;
+    }
+    let Some(root) = root else { return false };
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    canonical.strip_prefix(&root).map_or(true, |relative| {
+        relative.components().any(|c| c.as_os_str() == "build")
+    })
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -206,8 +243,26 @@ impl Build {
     }
 }
 
+/// AGP names the report after the variant's base name, with dashes between flavors and build type
+/// (`free-debug`). The task directory keeps the camel-case name (`freeDebug`).
 fn report_path(build: &Path, variant: &str) -> PathBuf {
-    build.join(format!("outputs/logs/manifest-merger-{variant}-report.txt"))
+    let logs = build.join("outputs/logs");
+    let exact = logs.join(format!("manifest-merger-{variant}-report.txt"));
+    if exact.exists() {
+        return exact;
+    }
+    let wanted = variant.to_ascii_lowercase();
+    fs::read_dir(&logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .and_then(|n| n.strip_prefix("manifest-merger-")?.strip_suffix("-report.txt"))
+                .is_some_and(|base| base.replace('-', "").to_ascii_lowercase() == wanted)
+        })
+        .map_or(exact, |entry| entry.path())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -342,7 +397,11 @@ struct Resolver<'a> {
     documents: HashMap<PathBuf, Manifest>,
     latest_inputs: HashMap<PathBuf, Option<SystemTime>>,
     sources: BTreeMap<(Kind, Arc<Path>), Source>,
+    depth: usize,
 }
+
+/// Dependency reports nest one level per module. A longer chain is not a real project.
+const MAX_DEPTH: usize = 128;
 
 impl Resolver<'_> {
     fn stamp(&mut self, path: &Path) -> Option<SystemTime> {
@@ -360,13 +419,34 @@ impl Resolver<'_> {
         module: &Path,
         variant: &str,
     ) -> Result<Option<SystemTime>, Unavailable> {
-        if let Some(time) = self.latest_inputs.get(&build.xml) {
+        if self.depth >= MAX_DEPTH {
+            return Err(Unavailable::Invalid);
+        }
+        self.depth += 1;
+        let result = self.load_one(build, module, variant);
+        self.depth -= 1;
+        result
+    }
+
+    fn load_one(
+        &mut self,
+        build: &Build,
+        module: &Path,
+        variant: &str,
+    ) -> Result<Option<SystemTime>, Unavailable> {
+        // Aliases of one artifact (`a/../b`, symlinks) share a key.
+        let key = fs::canonicalize(&build.xml).unwrap_or_else(|_| build.xml.clone());
+        if let Some(time) = self.latest_inputs.get(&key) {
             return Ok(*time);
         }
         // Record the visit before loading dependencies in case reports refer to each other.
-        self.latest_inputs.insert(build.xml.clone(), None);
+        self.latest_inputs.insert(key.clone(), None);
         let mut newest = None;
         let xml_time = self.stamp(&build.xml);
+        // A report that appears later under another spelling of the variant changes this folder.
+        if let Some(logs) = build.report.parent() {
+            self.stamp(logs);
+        }
         let report_time = self.stamp(&build.report);
         let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
             return Err(Unavailable::Missing);
@@ -447,7 +527,7 @@ impl Resolver<'_> {
                 longest_line,
             },
         );
-        self.latest_inputs.insert(build.xml.clone(), newest);
+        self.latest_inputs.insert(key, newest);
         Ok(newest)
     }
 
@@ -467,8 +547,9 @@ impl Resolver<'_> {
             .is_some_and(|m| path.strip_prefix(&m.dir).is_ok_and(|rel| rel.starts_with("src")))
     }
 
-    /// Build caches restore reports written by another checkout. Map such a source path to the
-    /// same module-relative file here, or mark it as outside this project.
+    /// Build caches restore reports written by another checkout. Map such a path (a source, or a
+    /// module's merged manifest) to the same module-relative file here. A module this project does
+    /// not have leaves the path outside it.
     fn relocate(&self, decision: &mut Decision) {
         let path: &Path = &decision.path;
         let root = &self.project.root;
@@ -477,10 +558,10 @@ impl Resolver<'_> {
             || gradle_cache(path)
             || crate::libs::is_archive_path(path)
             || path.extension().is_some_and(|ext| ext == "aar")
-            || Build::intermediate(path).is_some()
         {
             return;
         }
+        let Some(text) = path.to_str() else { return };
         let mut modules: Vec<_> = self
             .project
             .modules
@@ -490,12 +571,11 @@ impl Resolver<'_> {
             .collect();
         modules.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
         let found = modules.into_iter().find_map(|rel| {
-            let marker: PathBuf = Path::new("/").join(rel).join("src");
-            let text = path.to_str()?;
-            let marker = marker.to_str()?;
-            let at = text.rfind(&format!("{marker}/"))?;
-            let candidate = root.join(&text[at + 1..]);
-            candidate.exists().then_some(candidate)
+            ["src", "build"].into_iter().find_map(|folder| {
+                let marker = Path::new("/").join(rel).join(folder);
+                let at = text.rfind(&format!("{}/", marker.to_str()?))?;
+                Some(root.join(&text[at + 1..]))
+            })
         });
         match found {
             Some(candidate) => decision.path = candidate.into(),
@@ -647,14 +727,16 @@ fn node_record<'a>(
         | "uses-sdk-library"
         | "static-library"
         | "uses-static-library" => {
-            let attributes = match tag {
-                "screen" => ["screenSize", "screenDensity"],
-                "sdk-library" | "uses-sdk-library" => ["name", "versionMajor"],
-                _ => ["name", "version"],
+            let attributes: &[&str] = match tag {
+                "screen" => &["screenSize", "screenDensity"],
+                "sdk-library" => &["name", "versionMajor"],
+                "uses-sdk-library" => &["name"],
+                _ => &["name", "version"],
             };
             Some(
                 attributes
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter_map(android)
                     .collect::<Vec<_>>()
                     .join("+"),

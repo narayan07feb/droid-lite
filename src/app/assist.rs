@@ -334,6 +334,9 @@ impl App {
 
     /// Replaces `start..end` with the template, indented like its line, and adds its imports.
     pub(super) fn expand_template(&mut self, start: usize, end: usize, t: &Template) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };

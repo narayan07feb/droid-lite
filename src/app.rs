@@ -755,8 +755,7 @@ impl App {
                 disk_changed: false,
                 deleted: false,
                 readonly: crate::libs::is_archive_path(path)
-                    || (path.file_name().is_some_and(|name| name == "AndroidManifest.xml")
-                        && crate::manifest::gradle_cache(path)),
+                    || crate::manifest::protected(self.project.as_ref().map(|p| p.root.as_path()), path),
                 git: Default::default(),
                 rev: 0,
                 annotations: None,
@@ -1342,11 +1341,6 @@ impl App {
     // ---------- keyboard ----------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.merged_manifest_selected()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B))
-        {
-            self.goto_manifest_source();
-        }
         for (action, chord) in keymap::bindings(self.keymap) {
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
                 self.run(action, ctx);
@@ -1468,6 +1462,9 @@ impl App {
 
     /// Puts one uncommitted change back to its HEAD lines (the click on a change bar).
     fn revert_hunk(&mut self, h: &crate::git::Hunk) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -3128,6 +3125,9 @@ impl App {
         let Some(item) = c.items.get(c.selected).cloned() else {
             return;
         };
+        if self.active_editor_readonly() {
+            return;
+        }
         let t = &mut self.tabs[self.active];
         let end = word_bounds(&t.text, t.cursor).1.max(t.cursor);
         if let Some(tpl) = item.template {
