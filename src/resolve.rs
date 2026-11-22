@@ -1761,6 +1761,11 @@ impl<'a> Resolver<'a> {
                     d.name == name
                         && !d.kind.is_type()
                         && !(Self::is_java(&c) && d.has_modifier("static"))
+                        // a private Java field is none of Kotlin's: it hides no accessor
+                        && !(Self::is_java(&c)
+                            && d.kind != Kind::Fun
+                            && d.has_modifier("private")
+                            && !self.c.java_site.get())
                 })
                 .cloned()
                 .collect();
@@ -1768,7 +1773,7 @@ impl<'a> Resolver<'a> {
             // field of that name wins over a getter, and so does a method a `::` refers to
             let no_field = found.iter().all(|(_, d)| d.kind == Kind::Fun);
             if found.is_empty() || args.is_none() && no_field && !reference {
-                let v = self.accessor_members(&c, &members, name, args);
+                let v = self.accessor_members(&c, &members, name, args, t);
                 if !v.is_empty() {
                     // the nearest getter and the nearest setter count
                     let had: Vec<bool> = accessors.iter().map(|(s, _)| *s).collect();
@@ -1802,6 +1807,7 @@ impl<'a> Resolver<'a> {
         members: &[(DeclRef, Decl)],
         name: &str,
         args: Option<&Args>,
+        recv: &Ty,
     ) -> Vec<(bool, DeclRef)> {
         let mut out: Vec<(bool, DeclRef)> = Vec::new();
         if self.c.no_accessors.get() {
@@ -1847,7 +1853,7 @@ impl<'a> Resolver<'a> {
                             // a `protected set`: for a subclass, or the same package, only
                             if role == Role::Set
                                 && f.setter_narrowed(m.offset) == Some("protected")
-                                && !self.protected_reaches(c)
+                                && !self.protected_reaches(c, recv)
                             {
                                 continue;
                             }
@@ -1862,9 +1868,10 @@ impl<'a> Resolver<'a> {
         out
     }
 
-    /// Whether the Java use being resolved may call a protected member of class `c`: it is in a
-    /// subclass of `c`, or in its package.
-    fn protected_reaches(&self, c: &DeclRef) -> bool {
+    /// Whether the Java use being resolved, on a value of type `recv`, may call a protected
+    /// member of class `c`: it is in the package of `c`, or in a subclass of `c` and `recv` is
+    /// that subclass (`this`, or a value of the subclass's type), as Java requires.
+    fn protected_reaches(&self, c: &DeclRef, recv: &Ty) -> bool {
         let Some((path, at)) = self.c.use_site.borrow().clone() else {
             return false;
         };
@@ -1874,9 +1881,10 @@ impl<'a> Resolver<'a> {
         if site.syms.package == cf.syms.package {
             return true;
         }
+        let recv_up = self.hierarchy_up(recv);
         site.classes_at(at).into_iter().any(|k| {
-            let u = (site.path.clone(), site.syms.decls[k].offset);
-            self.hierarchy_up(&Ty::Decl(u)).contains(&Ty::Decl(c.clone()))
+            let u = Ty::Decl((site.path.clone(), site.syms.decls[k].offset));
+            self.hierarchy_up(&u).contains(&Ty::Decl(c.clone())) && recv_up.contains(&u)
         })
     }
 
@@ -3856,7 +3864,17 @@ impl<'a> Resolver<'a> {
                         && let Some((sf, si)) = self.decl(&sub)
                     {
                         let mut m = self.member_of(&Ty::Decl(sub), name, args);
-                        if !m.is_empty() {
+                        // Java has no smart casts: a Kotlin property reached by its accessor
+                        // name is not a subtype's, whatever the value may be
+                        let by_accessor = f.java
+                            && m.iter().any(|r| {
+                                self.decl(r).is_some_and(|(g, gi)| {
+                                    !g.java
+                                        && g.syms.decls[gi].kind == Kind::Property
+                                        && g.syms.decls[gi].name != name
+                                })
+                            });
+                        if !m.is_empty() && !by_accessor {
                             m.sort();
                             subs.push((sf.syms.decls[si].name.clone(), m));
                         }
@@ -8381,8 +8399,8 @@ class Use {
     }
 
     #[test]
-    fn a_protected_kotlin_setter_is_for_a_java_subclass_or_package_only() {
-        // r8 #3
+    fn a_protected_kotlin_setter_is_for_a_java_subclass_receiver_or_package_only() {
+        // r8 #3, r9 #2: outside the package Java allows `this` or a value of the subclass's type
         let (i, t) = project(&[
             (
                 "/p/Box.kt",
@@ -8390,17 +8408,43 @@ class Use {
             ),
             (
                 "/p/Sub.java",
-                "package b;\nimport a.Box;\nclass Sub extends Box {\n    void f() {\n        this.setSize(1);\n    }\n}\n",
+                "package b;\nimport a.Box;\nclass Sub extends Box {\n    void f(Sub sub, Box other) {\n        this.setSize(1);\n        sub.setSize(1);\n        other.setSize(1);\n    }\n}\n",
             ),
             (
                 "/p/W.java",
                 "package c;\nimport a.Box;\nclass W {\n    void f(Box box) {\n        box.setSize(1);\n        box.getSize();\n    }\n}\n",
             ),
+            (
+                "/p/Same.java",
+                "package a;\nclass Same {\n    void f(Box box) {\n        box.setSize(1);\n    }\n}\n",
+            ),
         ]);
         let r = Resolver::new(&i, &t);
-        assert_eq!(at(&r, "/p/Sub.java", "setSize", 1), "/p/Box.kt:3", "a subclass");
+        assert_eq!(at(&r, "/p/Sub.java", "setSize", 1), "/p/Box.kt:3", "this");
+        assert_eq!(at(&r, "/p/Sub.java", "setSize", 2), "/p/Box.kt:3", "a Sub");
+        assert_eq!(at(&r, "/p/Sub.java", "setSize", 3), "-", "a Box, from the subclass");
         assert_eq!(at(&r, "/p/W.java", "setSize", 1), "-", "another class, another package");
         assert_eq!(at(&r, "/p/W.java", "getSize", 1), "/p/Box.kt:3", "the getter is public");
+        assert_eq!(at(&r, "/p/Same.java", "setSize", 1), "/p/Box.kt:3", "the same package");
+    }
+
+    #[test]
+    fn a_private_java_field_hides_no_accessor_from_kotlin_but_a_public_one_does() {
+        // r9 #1
+        let (i, t) = project(&[
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    private int count;\n    public int getCount() { return count; }\n    public void setCount(int c) { count = c; }\n    public int shown;\n    public int getShown() { return shown; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(p: Prefs) {\n    val n = p.count\n    p.count = 1\n    val s = p.shown\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "count", 1), "/p/Prefs.java:4", "the getter");
+        assert_eq!(at(&r, "/p/U.kt", "count", 2), "/p/Prefs.java:5", "the setter");
+        assert_eq!(at(&r, "/p/U.kt", "shown", 1), "/p/Prefs.java:6", "a public field wins");
     }
 
     #[test]

@@ -16,8 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub fn disk_stamp(p: &Path) -> Option<(Stamp, bool)> {
     let now = now();
     let st = crate::project::stamp(&std::fs::metadata(p).ok()?);
-    // (tests cannot age a change time: a file they write has a new one)
-    let trusted = trusted_stamp(&st, now, !cfg!(test));
+    let trusted = trusted_stamp(&st, now, true);
     Some((st, trusted))
 }
 
@@ -42,6 +41,15 @@ fn ctime_of(_: &Stamp) -> Option<SystemTime> {
     Some(UNIX_EPOCH)
 }
 
+/// The stamp, trust and text of `p`: stamped before the body is read (`between` runs in the
+/// gap), and stamped again after it, so a file that changed while it was read is never trusted.
+fn read_trusted(p: &Path, between: &dyn Fn()) -> Option<(Stamp, bool, String)> {
+    let (st, trusted) = disk_stamp(p)?;
+    between();
+    let text = std::fs::read_to_string(p).ok()?;
+    Some((st, trusted && unchanged_since(p, &st), text))
+}
+
 /// Whether `p` still has the stamp `st` (read before its body): a file that changed while it was
 /// read is not trusted to be what its words say.
 pub fn unchanged_since(p: &Path, st: &Stamp) -> bool {
@@ -54,9 +62,14 @@ const RACY: Duration = Duration::from_secs(2);
 /// The wall clock ([`TEST_NOW`] in tests that set it).
 fn now() -> SystemTime {
     #[cfg(test)]
-    if let Some(t) = TEST_NOW.get() {
-        return t;
+    {
+        if let Some(t) = TEST_NOW.get() {
+            return t;
+        }
+        // an hour on: the files a test writes (their change time is new) are old enough
+        SystemTime::now() + Duration::from_secs(3600)
     }
+    #[cfg(not(test))]
     SystemTime::now()
 }
 
@@ -361,8 +374,6 @@ struct Shared {
     progress: Mutex<Option<Progress>>,
     /// Counts opened projects: words read for an older one are dropped.
     project: AtomicU64,
-    /// Queue entries looked at to move a file that was waiting already (tests bound it).
-    queue_scans: AtomicU64,
 }
 
 #[derive(Default)]
@@ -583,6 +594,69 @@ fn held(t: Instant) {
     let _ = t;
 }
 
+/// The files still to read: taken from the back, in the order they were queued. A path that
+/// is waiting already stays where it is (it is read as it is on disk when its turn comes), so
+/// a report of it is one hash lookup.
+#[derive(Default)]
+struct Queue {
+    todo: std::collections::VecDeque<PathBuf>,
+    queued: std::collections::HashSet<PathBuf>,
+    /// Entries looked at by walks of the whole queue (tests bound it).
+    scanned: u64,
+}
+
+impl Queue {
+    /// `files` in the order they are to be read.
+    fn new(files: Vec<PathBuf>) -> Queue {
+        Queue {
+            queued: files.iter().cloned().collect(),
+            todo: files.into_iter().rev().collect(),
+            scanned: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.todo.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.todo.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.todo.clear();
+        self.queued.clear();
+    }
+
+    /// Reports of changed files: the ones not waiting go after those that are.
+    fn report(&mut self, mut paths: Vec<PathBuf>) {
+        paths.sort();
+        paths.dedup();
+        for p in paths.into_iter().rev() {
+            if self.queued.insert(p.clone()) {
+                self.todo.push_front(p);
+            }
+        }
+    }
+
+    /// Takes up to `n` files, the next to read first.
+    fn take(&mut self, n: usize) -> Vec<PathBuf> {
+        let n = n.min(self.todo.len());
+        let chunk: Vec<PathBuf> = self.todo.split_off(self.todo.len() - n).into();
+        for p in &chunk {
+            self.queued.remove(p);
+        }
+        chunk.into_iter().rev().collect()
+    }
+
+    /// Drops the files `gone` says are gone (a walk of the whole queue).
+    fn remove_where(&mut self, gone: impl Fn(&PathBuf) -> bool) {
+        self.scanned += self.todo.len() as u64;
+        self.todo.retain(|p| !gone(p));
+        self.queued.retain(|p| !gone(p));
+    }
+}
+
 /// The word index thread: one project at a time; a newer message wins over the work at hand.
 fn run(
     rx: Receiver<Msg>,
@@ -593,10 +667,7 @@ fn run(
 ) {
     let mut next: Option<Msg> = None;
     let mut root: Option<PathBuf> = None;
-    // the files to read, taken from the back; `queued` holds the same paths, so a report of a
-    // file not waiting costs no scan of the queue
-    let mut todo: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
-    let mut queued: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue = Queue::default();
     let mut total = 0;
     let mut project = 0;
     let mut dirty = false;
@@ -606,7 +677,7 @@ fn run(
     loop {
         let msg = match next.take() {
             Some(m) => Some(m),
-            None if !todo.is_empty() => rx.try_recv().ok(),
+            None if !queue.is_empty() => rx.try_recv().ok(),
             None if dirty => match rx.recv_timeout(save_after) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => {
@@ -634,12 +705,17 @@ fn run(
                     continue; // a newer project is on its way
                 }
                 // no copy is decoded while memory is critical: the files are read when it is not
-                let kept = if critical() {
+                let crit = critical();
+                // this answer is the first chunk's: a critical one is asked again, and the
+                // reading waits until that says it is not (an older poll never counts)
+                checked = if crit { Instant::now() - MEMORY_CHECK } else { Instant::now() };
+                let kept = if crit {
                     None
                 } else {
                     dir.as_deref().and_then(|d| load_copy(d, &r, &files))
                 };
-                let (words, left) = kept.unwrap_or_else(|| (Words::default(), files));
+                let (words, left, trimmed) =
+                    kept.unwrap_or_else(|| (Words::default(), files, false));
                 let mut i = shared.lock();
                 if !shared.is(project) {
                     continue;
@@ -657,40 +733,17 @@ fn run(
                         Progress::Ready
                     },
                 );
-                queued = left.iter().cloned().collect();
-                todo = left.into_iter().rev().collect(); // taken from the end: in file order
+                queue = Queue::new(left);
                 root = Some(r);
-                dirty = false;
+                // a saved copy that lost files is written again, or the next open decodes them again
+                dirty = trimmed;
                 continue;
             }
-            Some(Msg::Changed(mut paths)) => {
-                // the reports that arrived meanwhile are one: the queue is walked once for all
-                loop {
-                    match rx.try_recv() {
-                        Ok(Msg::Changed(more)) => paths.extend(more),
-                        Ok(other) => {
-                            next = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+            Some(Msg::Changed(paths)) => {
                 if root.is_some() {
-                    // each once: one already waiting moves to the newest place
-                    paths.sort();
-                    paths.dedup();
-                    if paths.iter().any(|p| queued.contains(p)) {
-                        shared.queue_scans.fetch_add(todo.len() as u64, Ordering::SeqCst);
-                        let again: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-                        todo.retain(|p| !again.contains(p));
-                    }
-                    // after the files already waiting
-                    for p in paths.into_iter().rev() {
-                        queued.insert(p.clone());
-                        todo.push_front(p);
-                    }
+                    queue.report(paths);
                     if building {
-                        total = total.max(todo.len());
+                        total = total.max(queue.len());
                     }
                 }
                 continue;
@@ -699,8 +752,7 @@ fn run(
                 if root.is_some() {
                     let dirs: std::collections::HashSet<PathBuf> = dirs.into_iter().collect();
                     let under = |p: &PathBuf| p.ancestors().any(|a| dirs.contains(a));
-                    todo.retain(|p| !under(p));
-                    queued.retain(|p| !under(p));
+                    queue.remove_where(under);
                     let mut i = shared.lock();
                     let gone: Vec<PathBuf> = i
                         .words
@@ -716,7 +768,7 @@ fn run(
                     }
                     drop(i);
                     // the folder was the last of what waited: the reading is done
-                    if building && todo.is_empty() {
+                    if building && queue.is_empty() {
                         building = false;
                         total = 0;
                         dirty = true;
@@ -728,8 +780,7 @@ fn run(
             Some(Msg::Close) => {
                 let old = std::mem::take(&mut shared.lock().words);
                 drop(old);
-                todo.clear();
-                queued.clear();
+                queue.clear();
                 root = None;
                 dirty = false;
                 building = false;
@@ -737,14 +788,14 @@ fn run(
             }
             None => {}
         }
-        if todo.is_empty() {
+        if queue.is_empty() {
             continue;
         }
         // memory: wait while it is critical, answering messages meanwhile
         if checked.elapsed() >= MEMORY_CHECK {
             checked = Instant::now();
             if critical() {
-                let done = total - todo.len().min(total);
+                let done = total - queue.len().min(total);
                 if building {
                     shared.set_progress_if(project, Progress::Paused { done, total });
                 }
@@ -758,20 +809,11 @@ fn run(
             }
         }
         // a chunk: read and split into words without the lock, put in under it in one batch
-        let take = todo.len().min(CHUNK);
-        let chunk: Vec<PathBuf> = todo.split_off(todo.len() - take).into();
-        for p in &chunk {
-            queued.remove(p);
-        }
-        let read: Vec<ReadFile> = chunk
+        let read: Vec<ReadFile> = queue
+            .take(CHUNK)
             .into_iter()
-            .rev()
             .map(|p| {
-                let got = disk_stamp(&p).and_then(|(st, trusted)| {
-                    let text = std::fs::read_to_string(&p).ok()?;
-                    // changed while it was read: its words are kept, but never trusted
-                    Some((st, trusted && unchanged_since(&p, &st), text))
-                });
+                let got = read_trusted(&p, &|| {});
                 (p, got)
             })
             .collect();
@@ -795,8 +837,7 @@ fn run(
             .collect();
         let mut i = shared.lock();
         if !shared.is(project) {
-            todo.clear();
-            queued.clear();
+            queue.clear();
             continue;
         }
         let t = Instant::now();
@@ -807,12 +848,12 @@ fn run(
         i.words.put_batch(&batch);
         held(t);
         drop(i);
-        if building && !todo.is_empty() {
-            let done = total - todo.len();
+        if building && !queue.is_empty() {
+            let done = total - queue.len();
             shared.set_progress_if(project, Progress::Reading { done, total });
         }
         dirty = true;
-        if todo.is_empty() && building {
+        if queue.is_empty() && building {
             building = false;
             total = 0;
             if let Some(r) = &root {
@@ -834,7 +875,7 @@ pub type Batched<'a> = (&'a Path, Option<(Option<Stamp>, bool, &'a [&'a str])>);
 /// The saved copy for `root` (its commit's, else the newest), with the files of `files` whose
 /// stamp on disk is the saved one; the rest are returned to be read. Files that are no longer
 /// in the project are dropped.
-fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<PathBuf>)> {
+fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<PathBuf>, bool)> {
     let head = crate::git::head_sha(root).unwrap_or_default();
     let exact = cache_file(dir, root, &head);
     let others = saved_of(dir, root).into_iter().filter(|f| *f != exact);
@@ -853,6 +894,7 @@ fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<P
         .filter(|p| !want.contains(p.as_path()))
         .cloned()
         .collect();
+    let trimmed = !gone.is_empty();
     let gone: Vec<Batched> = gone.iter().map(|p| (p.as_path(), None)).collect();
     words.put_batch(&gone);
     let mut left = Vec::new();
@@ -866,7 +908,7 @@ fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<P
             left.push(p.clone());
         }
     }
-    Some((words, left))
+    Some((words, left, trimmed))
 }
 
 /// Saves the index of `root` as its commit's copy (older copies past [`KEEP`] go). Under the
@@ -2283,7 +2325,7 @@ mod tests {
     }
 
     #[test]
-    fn many_single_path_reports_cost_no_scan_of_the_queue() {
+    fn many_single_path_reports_each_file_is_read_once() {
         // r7 m3: 10,000 distinct files reported one at a time while the worker is paused
         let (dir, files) = old_files("burst", 1);
         let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2291,17 +2333,14 @@ mod tests {
         let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
         w.open(&dir, files);
         wait(&w, |p| matches!(p, Progress::Paused { .. }));
-        let before = w.shared.queue_scans.load(Ordering::SeqCst);
         for k in 0..10_000 {
             w.changed(vec![dir.join(format!("N{k}.kt"))]);
         }
         wait(&w, |p| matches!(p, Progress::Paused { total, .. } if *total >= 10_001));
-        let scans = w.shared.queue_scans.load(Ordering::SeqCst) - before;
         critical.store(false, Ordering::SeqCst);
         wait(&w, |p| *p == Progress::Ready);
         let read = w.lock().read;
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(scans, 0, "no report found its file waiting");
         assert_eq!(read, 10_001, "each file once");
     }
 
@@ -2380,27 +2419,115 @@ mod tests {
     }
 
     #[test]
-    fn reports_for_files_already_waiting_cost_one_walk_of_the_queue_not_one_each() {
-        // r8 #5: 10,000 files wait; each is reported again, one message each
-        let dir = std::env::temp_dir().join(format!("dl-words-again-{}", std::process::id()));
-        let paths: Vec<PathBuf> = (0..10_000).map(|k| dir.join(format!("N{k}.kt"))).collect();
-        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    fn reports_for_files_already_waiting_leave_them_in_place_and_scan_nothing() {
+        // r9 #4: 10,000 files wait and each is reported again, one report at a time
+        let paths: Vec<PathBuf> = (0..10_000).map(|k| PathBuf::from(format!("/p/N{k}.kt"))).collect();
+        let mut q = Queue::new(paths.clone());
+        for p in &paths {
+            q.report(vec![p.clone()]);
+        }
+        q.report(vec![PathBuf::from("/p/Last.kt")]);
+        assert_eq!(q.scanned, 0, "no walk of the queue");
+        assert_eq!(q.len(), 10_001, "each file once");
+        // the new one goes after the waiting ones, which keep their order
+        assert_eq!(q.take(2), [paths[0].clone(), paths[1].clone()]);
+        assert_eq!(q.take(20_000).last(), Some(&PathBuf::from("/p/Last.kt")));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_second_open_under_critical_memory_reads_nothing_until_a_fresh_check_clears_it() {
+        // r9 #3: A's poll is recent when B opens; B must not use it
+        let (a, files_a) = old_files("crit-a", 2);
+        let (b, files_b) = old_files("crit-b", 2);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let c = critical.clone();
         let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
-        w.open(&dir, paths.clone());
-        wait(&w, |p| matches!(p, Progress::Paused { total: 10_000, .. }));
-        for p in &paths {
-            w.changed(vec![p.clone()]);
-        }
-        // a last, new one: the worker has taken every report once the total says so
-        w.changed(vec![dir.join("Last.kt")]);
-        wait(&w, |p| matches!(p, Progress::Paused { total: 10_001, .. }));
-        let looked = w.shared.queue_scans.load(Ordering::SeqCst);
+        w.open(&a, files_a);
+        wait(&w, |p| *p == Progress::Ready);
+        let before = w.lock().read;
+        critical.store(true, Ordering::SeqCst);
+        w.open(&b, files_b);
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        let read = w.lock().read - before;
         critical.store(false, Ordering::SeqCst);
         wait(&w, |p| *p == Progress::Ready);
-        let read = w.lock().read;
-        assert_eq!(read, 10_001, "each file once");
-        // 10,000 walks of 10,000 would be 100 million; coalesced it is a few walks
-        assert!(looked < 1_000_000, "{looked} entries looked at");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(read, 0, "nothing of B was read while memory was critical");
+    }
+
+    #[test]
+    fn a_clean_reopen_after_a_deletion_while_closed_writes_the_trimmed_copy_again() {
+        // r9 #5
+        let (dir, files) = old_files("trimmed", 2);
+        let legacy = dir.join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let inside = legacy.join("Old.kt");
+        std::fs::write(&inside, "val omega = 1\n").unwrap();
+        old(&inside);
+        let cache = dir.join("cache");
+        let mut all = files.clone();
+        all.push(inside.clone());
+        let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        first.open(&dir, all);
+        wait(&first, |p| *p == Progress::Ready);
+        drop(first);
+        // closed: the folder goes; the other files are as they were
+        std::fs::remove_dir_all(&legacy).unwrap();
+        let again = WordIndex::new(Some(cache.clone()), Arc::new(|| false))
+            .with_save_after(Duration::from_millis(100));
+        again.open(&dir, files);
+        wait(&again, |p| *p == Progress::Ready);
+        let read = again.lock().read;
+        let t = Instant::now();
+        let back = loop {
+            let copy = saved_of(&cache, &dir).into_iter().next().and_then(|f| load(&f));
+            if let Some((_, _, back)) = copy
+                && !back.by_path.contains_key(&inside)
+            {
+                break back;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "the copy still has the deleted file");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, 0, "nothing was read again");
+        assert_eq!(back.len(), 2);
+    }
+
+    #[test]
+    fn a_file_that_changes_between_the_worker_stat_and_its_read_is_not_trusted() {
+        // r9 #7: the worker's own read path
+        let dir = std::env::temp_dir().join(format!("dl-words-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("A.kt");
+        std::fs::write(&p, "val a = 1\n").unwrap();
+        old(&p);
+        let (_, quiet, _) = read_trusted(&p, &|| {}).unwrap();
+        let (_, raced, text) =
+            read_trusted(&p, &|| std::fs::write(&p, "val a = 123456\n").unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(quiet, "an old, quiet file is trusted");
+        assert!(!raced, "one rewritten in the gap is not");
+        assert!(text.contains("123456"), "its words are those it was read with");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_disk_stamp_of_a_file_with_an_old_mtime_and_a_new_ctime_is_not_trusted() {
+        // r9 #7: the production entry point, at the real time
+        let dir = std::env::temp_dir().join(format!("dl-words-ctime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("A.kt");
+        std::fs::write(&p, "val a = 1\n").unwrap();
+        old(&p);
+        TEST_NOW.set(Some(SystemTime::now()));
+        let (_, trusted) = disk_stamp(&p).unwrap();
+        TEST_NOW.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!trusted, "setting the mtime back does not set the ctime back");
     }
 }

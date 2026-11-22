@@ -1802,6 +1802,51 @@ mod tests {
         assert!(!trusted, "its words are of the older file");
     }
 
+    #[test]
+    fn a_search_with_and_without_the_word_index_and_after_a_checkout_finds_the_same_files() {
+        // r9 #8: 600 files on disk, 6 of them use A; a checkout changes 5 more
+        let files: Vec<(String, String)> = std::iter::once(("A.kt".to_string(), "package a\nclass A\n".to_string()))
+            .chain((0..600).map(|k| {
+                let ty = if k % 100 == 0 { "A" } else { "Int" };
+                (format!("V{k:03}.kt"), format!("package a\nfun yy{k}(x: {ty}) = 2\n"))
+            }))
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (dir, shared, words) = disk_project("cwc", &refs);
+        let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
+        let search = |s: &State| {
+            crate::resolve::DISK_READS.with(|n| n.set(0));
+            let mut hits = uses_of_class_a(s, &Texts::new(HashMap::new()), &dir, &paths);
+            hits.sort();
+            (hits, crate::resolve::DISK_READS.with(|n| n.get()))
+        };
+        let cold = State::new(shared.clone(), None, Default::default());
+        let warm = State::new(shared.clone(), None, words.clone());
+        let (cold_hits, cold_reads) = search(&cold);
+        let (warm_hits, warm_reads) = search(&warm);
+        assert_eq!(warm_hits, cold_hits, "the same files");
+        assert_eq!(cold_hits.len(), 6);
+        assert!(cold_reads >= 600, "without the index every file is read ({cold_reads})");
+        assert!(warm_reads <= 10, "with it only the files that spell A ({warm_reads})");
+        // a checkout rewrites 5 files so that they use A
+        let before = words.lock().read;
+        let changed: Vec<PathBuf> = (1..=5).map(|k| dir.join(format!("V{k:03}.kt"))).collect();
+        for p in &changed {
+            std::fs::write(p, "package a\nfun zz(x: A) = 3\n").unwrap();
+        }
+        words.changed(changed);
+        let t = Instant::now();
+        while words.lock().read < before + 5 {
+            assert!(t.elapsed() < Duration::from_secs(20), "the checkout is never read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (after_warm, _) = search(&warm);
+        let (after_cold, _) = search(&cold);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_warm, after_cold, "the same files after the checkout");
+        assert_eq!(after_warm.len(), 11);
+    }
+
     /// The declarations of `text` as a tab passes them.
     fn targets_of(path: &str, text: &str) -> Vec<((Option<String>, String), usize)> {
         crate::kotlin::scan_file(Path::new(path), text)
