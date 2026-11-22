@@ -102,6 +102,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     pub fn load(project: &Project, module: &Path, variant: &str) -> Self {
         Self::load_unless(project, module, variant, &AtomicBool::new(false))
     }
