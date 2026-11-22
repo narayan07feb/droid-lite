@@ -881,7 +881,7 @@ fn an_unrelated_outside_source_never_becomes_the_root_manifest() {
     fs::write(
         &build.report,
         format!(
-            "-- Merging decision tree log ---\nmanifest\nADDED from {0}:1:1-4:12\napplication\nADDED from {0}:2:1-3:15\nMERGED from /other/checkout/zzz/src/main/AndroidManifest.xml:2:1-3:15\n",
+            "-- Merging decision tree log ---\nmanifest\nADDED from {0}:1:1-4:12\nMERGED from /other/checkout/zzz/src/main/AndroidManifest.xml:1:1-4:12\napplication\nADDED from {0}:2:1-3:15\nMERGED from /other/checkout/zzz/src/main/AndroidManifest.xml:2:1-3:15\n",
             local.display()
         ),
     )
