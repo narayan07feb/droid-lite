@@ -2719,13 +2719,9 @@ mod tests {
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
         show_merged(&mut h);
         // A load that stopped early at Stale has not read every dependency.
-        h.state_mut()
-            .manifest_view
-            .loaded
-            .as_mut()
-            .unwrap()
-            .snapshot
-            .result = Err(Unavailable::Stale);
+        let snapshot = &mut h.state_mut().manifest_view.loaded.as_mut().unwrap().snapshot;
+        snapshot.result = Err(Unavailable::Stale);
+        snapshot.complete = false;
         h.state_mut().save_manifest_inputs();
         assert!(
             h.state().status.contains("entry.xml"),

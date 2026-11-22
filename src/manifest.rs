@@ -101,7 +101,7 @@ pub struct Snapshot {
     artifacts: Arc<Vec<PathBuf>>,
     outside: Arc<HashMap<PathBuf, Option<SystemTime>>>,
     /// Every input was read (a Stale result that returned early did not read them all).
-    complete: bool,
+    pub(crate) complete: bool,
 }
 
 /// The freshness data of a snapshot, cheap to move to a worker thread.
