@@ -143,6 +143,7 @@ impl Snapshot {
             sources: BTreeMap::new(),
             depth: 0,
             too_deep: false,
+            missing_newest: None,
             artifacts: Vec::new(),
             cancel,
         };
@@ -206,7 +207,16 @@ pub fn protected(root: Option<&Path>, path: &Path) -> bool {
     if crate::libs::is_archive_path(path) || gradle_cache(path) {
         return true;
     }
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Resolve the final link, or for a file that is not there the parent and the name. A link
+    // that leads nowhere can still be created through, so it counts as protected.
+    let canonical = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => return true,
+        Err(_) => match (path.parent().and_then(|p| fs::canonicalize(p).ok()), path.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => return true,
+        },
+    };
     if gradle_cache(&canonical) {
         return true;
     }
@@ -441,6 +451,8 @@ struct Resolver<'a> {
     sources: BTreeMap<(Kind, Arc<Path>), Source>,
     depth: usize,
     too_deep: bool,
+    /// Newest source time of a dependency whose outputs were missing, for its parent.
+    missing_newest: Option<SystemTime>,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
 }
@@ -497,13 +509,8 @@ impl Resolver<'_> {
             self.stamp(logs);
         }
         let report_time = self.stamp(&build.report);
-        let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
-            return Err(Unavailable::Missing);
-        };
-        let oldest = xml_time.min(report_time);
-        let own = xml_time.max(report_time);
-        self.artifacts.push(build.xml.clone());
-        self.artifacts.push(build.report.clone());
+        // The module's own sources are checked even when its outputs are missing: a parent that
+        // merged an older version of them is stale.
         let src_dir = module.join("src");
         self.stamp(&src_dir);
         for set in fs::read_dir(src_dir).into_iter().flatten().flatten() {
@@ -511,29 +518,21 @@ impl Resolver<'_> {
                 newest = newest.max(self.stamp(&set.path().join(NAME)));
             }
         }
+        let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
+            self.missing_newest = self.missing_newest.max(newest);
+            return Err(Unavailable::Missing);
+        };
+        let oldest = xml_time.min(report_time);
+        let own = xml_time.max(report_time);
+        self.artifacts.push(build.xml.clone());
+        self.artifacts.push(build.report.clone());
 
         let text = fs::read_to_string(&build.report).map_err(|_| Unavailable::Missing)?;
         let mut report = parse_report(&text, module);
         if report.is_empty() {
             return Err(Unavailable::Invalid);
         }
-        // A report restored from another checkout has no record of this checkout's own sources.
-        let root = &self.project.root;
-        let restored = !report.values().any(|node| {
-            node.element
-                .iter()
-                .chain(node.attributes.values().flatten())
-                .any(|d| d.path.starts_with(root.join("src")))
-        });
-        for node in report.values_mut() {
-            for decision in node
-                .element
-                .iter_mut()
-                .chain(node.attributes.values_mut().flatten())
-            {
-                self.relocate(decision, restored);
-            }
-        }
+        self.relocate_report(&mut report, module);
         for node in report.values() {
             for decision in node
                 .element
@@ -550,7 +549,7 @@ impl Resolver<'_> {
                     match self.load(&dependency, module, variant) {
                         Ok(time) => newest = newest.max(time),
                         Err(Unavailable::Stale) => return Err(Unavailable::Stale),
-                        Err(_) => {}
+                        Err(_) => newest = newest.max(self.missing_newest.take()),
                     }
                 } else {
                     let file = decision
@@ -610,6 +609,7 @@ impl Resolver<'_> {
         Build::intermediate(path).is_none()
             && !gradle_cache(path)
             && !crate::libs::is_archive_path(path)
+            && path.extension().is_none_or(|ext| ext != "aar")
             && relative.components().any(|c| c.as_os_str() == "build")
     }
 
@@ -620,46 +620,88 @@ impl Resolver<'_> {
             .is_some_and(|m| path.strip_prefix(&m.dir).is_ok_and(|rel| rel.starts_with("src")))
     }
 
-    /// Build caches restore reports written by another checkout. Map such a path (a source, or a
-    /// module's merged manifest) to the same module-relative file here. A module this project does
-    /// not have leaves the path outside it.
-    fn relocate(&self, decision: &mut Decision, restored: bool) {
-        let path: &Path = &decision.path;
+    /// Where a path of another checkout lies in this one: the checkout prefix and the path below
+    /// this project's root. Only a project module named by the record's `[:module]` label, or the
+    /// report's own module for an unlabeled record, can be mapped. A library label, an unknown
+    /// module or a path that matches no module folder stays where it is.
+    fn relocation(&self, d: &Decision, own: &Path, restored: bool) -> Option<(String, PathBuf)> {
         let root = &self.project.root;
+        let path: &Path = &d.path;
         if !path.is_absolute()
             || path.starts_with(root)
             || gradle_cache(path)
             || crate::libs::is_archive_path(path)
             || path.extension().is_some_and(|ext| ext == "aar")
         {
-            return;
+            return None;
         }
-        let Some(text) = path.to_str() else { return };
-        // A `[:module]` label names the module: use only that one, or none if this project has
-        // no such module.
-        let label = decision.label.as_deref().filter(|name| name.starts_with(':'));
-        let mut modules: Vec<_> = self
-            .project
-            .modules
-            .iter()
-            .filter(|m| label.is_none_or(|name| m.name == name))
-            .filter_map(|m| m.dir.strip_prefix(root).ok())
-            .filter(|rel| !rel.as_os_str().is_empty() || restored)
-            .collect();
-        // The longest module directory first. The root module (empty) is last and, because any
-        // path has a `/src/`, only counts when the file exists here.
-        modules.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
-        let found = modules.into_iter().find_map(|rel| {
-            ["src", "build"].into_iter().find_map(|folder| {
-                let marker = Path::new("/").join(rel).join(folder);
-                let at = text.rfind(&format!("{}/", marker.to_str()?))?;
-                let candidate = root.join(&text[at + 1..]);
-                (!rel.as_os_str().is_empty() || candidate.exists()).then_some(candidate)
-            })
+        let rel = match d.label.as_deref() {
+            Some(name) if name.starts_with(':') => {
+                let module = self.project.modules.iter().find(|m| m.name == name)?;
+                module.dir.strip_prefix(root).ok()?.to_path_buf()
+            }
+            Some(_) => return None,
+            None => own.strip_prefix(root).ok()?.to_path_buf(),
+        };
+        let text = path.to_str()?;
+        ["src", "build"].into_iter().find_map(|folder| {
+            let marker = Path::new("/").join(&rel).join(folder);
+            let at = text.rfind(&format!("{}/", marker.to_str()?))?;
+            let candidate = root.join(&text[at + 1..]);
+            // The root module's folders are `/src/` and `/build/` in any path: only a report
+            // restored wholesale from another checkout, and a file that exists here, can use them.
+            let known = !rel.as_os_str().is_empty() || (restored && candidate.exists());
+            known.then(|| (text[..at].to_string(), candidate))
+        })
+    }
+
+    /// Build caches restore reports written by another checkout. A foreign record is mapped into
+    /// this checkout only when its module is a local one AND it shares the checkout prefix of the
+    /// report's other records; everything else stays an outside file.
+    fn relocate_report(&self, report: &mut Report, own: &Path) {
+        let root = &self.project.root;
+        // A report restored from another checkout has no record of this checkout's own sources.
+        let restored = !report.values().any(|node| {
+            node.element
+                .iter()
+                .chain(node.attributes.values().flatten())
+                .any(|d| d.path.starts_with(root.join("src")))
         });
-        match found {
-            Some(candidate) => decision.path = candidate.into(),
-            None => decision.outside = true,
+        // The checkout prefix: the one of an unlabeled record of the report's own module, else
+        // of the first mappable record.
+        let mut prefix: Option<String> = None;
+        let mut labeled: Option<String> = None;
+        for node in report.values() {
+            for d in node.element.iter().chain(node.attributes.values().flatten()) {
+                if let Some((p, _)) = self.relocation(d, own, restored) {
+                    if d.label.is_none() {
+                        prefix.get_or_insert(p);
+                    } else {
+                        labeled.get_or_insert(p);
+                    }
+                }
+            }
+        }
+        let prefix = prefix.or(labeled);
+        for node in report.values_mut() {
+            for d in node
+                .element
+                .iter_mut()
+                .chain(node.attributes.values_mut().flatten())
+            {
+                let foreign = d.path.is_absolute()
+                    && !d.path.starts_with(root)
+                    && !gradle_cache(&d.path)
+                    && !crate::libs::is_archive_path(&d.path)
+                    && d.path.extension().is_none_or(|ext| ext != "aar");
+                if !foreign {
+                    continue;
+                }
+                match self.relocation(d, own, restored) {
+                    Some((p, mapped)) if prefix.as_deref() == Some(p.as_str()) => d.path = mapped.into(),
+                    _ => d.outside = true,
+                }
+            }
         }
     }
 

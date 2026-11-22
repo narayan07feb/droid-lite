@@ -327,6 +327,9 @@ impl App {
         };
         let mut open = !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let versions = history(&path);
+        // A protected file (a library, an outside manifest) cannot be restored into.
+        let protected_file =
+            self.write_protected(&path) || self.tabs.iter().any(|t| t.path == path && t.readonly);
         let mut pick: Option<(PathBuf, bool)> = None;
         let name = path
             .file_name()
@@ -345,7 +348,8 @@ impl App {
                         if ui.button("Show diff").clicked() {
                             pick = Some((v.file.clone(), false));
                         }
-                        if ui.button("Restore").on_hover_text("Puts this version in the editor; save to keep it").clicked() {
+                        let protected = protected_file;
+                        if ui.add_enabled(!protected, egui::Button::new("Restore")).on_hover_text(if protected { "This file is read-only" } else { "Puts this version in the editor; save to keep it" }).clicked() {
                             pick = Some((v.file.clone(), true));
                         }
                     });
@@ -360,7 +364,10 @@ impl App {
                 .map(|t| t.text.clone())
                 .or_else(|| std::fs::read_to_string(&path).ok())
                 .unwrap_or_default();
-            if restore {
+            if restore && protected_file {
+                self.status = format!("{name} is read-only");
+                open = false;
+            } else if restore {
                 if let Ok(old) = std::fs::read_to_string(&file) {
                     self.open_file(&path, None);
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {

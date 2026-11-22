@@ -248,6 +248,12 @@ struct Item {
     template: Option<&'static crate::android_kit::Template>,
 }
 
+/// A file's text read by a worker, with whether the editor must open it read-only.
+struct Preread {
+    text: String,
+    readonly: bool,
+}
+
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
     let ls = text[..o].rfind('\n').map_or(0, |i| i + 1);
     let le = text[o..].find('\n').map_or(text.len(), |i| o + i);
@@ -722,7 +728,7 @@ impl App {
 
     /// Like `open_file`. `text` is the file's content, already read by a worker; it is used only
     /// when a new tab opens and dropped when the tab exists.
-    fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<String>) {
+    fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
@@ -735,7 +741,7 @@ impl App {
         self.show_file_text(path, offset, None);
     }
 
-    fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<String>) {
+    fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<Preread>) {
         self.select_merged_manifest(None);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
@@ -747,8 +753,9 @@ impl App {
                 self.status = format!("{} has no sources to show (binary only)", path.display());
                 return;
             }
-            let text = if let Some(text) = read {
-                Some(text)
+            let readonly_hint = read.as_ref().map(|r| r.readonly);
+            let text = if let Some(read) = read {
+                Some(read.text)
             } else if crate::libs::is_archive_path(path) {
                 crate::libs::read_entry(path)
             } else {
@@ -773,8 +780,10 @@ impl App {
                 selection: 0..0,
                 disk_changed: false,
                 deleted: false,
-                readonly: crate::libs::is_archive_path(path)
-                    || self.write_protected(path),
+                // A worker that read the file also decided this; otherwise it is decided here.
+                readonly: readonly_hint.unwrap_or_else(|| {
+                    crate::libs::is_archive_path(path) || self.write_protected(path)
+                }),
                 git: Default::default(),
                 rev: 0,
                 annotations: None,

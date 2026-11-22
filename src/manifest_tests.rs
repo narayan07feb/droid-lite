@@ -657,9 +657,9 @@ fn a_report_loop_through_an_alias_path_ends() {
 #[test]
 #[ignore]
 fn real_app_loads_and_reports_its_time() {
-    let Some(root) = std::env::var_os("REAL_APP_ROOT").map(PathBuf::from) else {
-        return;
-    };
+    let root = std::env::var_os("REAL_APP_ROOT")
+        .map(PathBuf::from)
+        .expect("set REAL_APP_ROOT to a built project to run this test");
     let project = Project::open(&root);
     let start = std::time::Instant::now();
     let snapshot = Snapshot::load(&project, &root.join("app"), "debug");
@@ -893,4 +893,142 @@ fn an_unrelated_outside_source_never_becomes_the_root_manifest() {
     assert_eq!(sources.len(), 2, "{sources:?}");
     assert!(sources[1].outside);
     assert_eq!(sources[1].path.to_str(), Some("/other/checkout/zzz/src/main/AndroidManifest.xml"));
+}
+
+#[test]
+fn relocation_preserves_external_library_with_matching_module_suffix() {
+    let fixture = Fixture::new("external lib");
+    let cache = fixture
+        .0
+        .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+    let external = "/vendor/build-tree/app/src/main/AndroidManifest.xml";
+    fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), external));
+    let doc = fixture.load("debug").result.unwrap();
+    let source = &contributors(&doc, "<receiver")[0];
+    assert_eq!(source.path.to_str(), Some(external));
+    assert!(source.outside, "{source:?}");
+    assert_eq!(source.kind, Kind::Library);
+}
+
+#[test]
+fn missing_dependency_report_does_not_hide_newer_source() {
+    let fixture = Fixture::new("missing dep");
+    let feature = Build::new(&fixture.0.join("feature"), "debug");
+    fs::remove_file(&feature.report).unwrap();
+    // Control: with the sources unchanged the app view stays.
+    assert!(fixture.load("debug").result.is_ok());
+    let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
+    fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn an_aar_under_a_build_folder_keeps_its_links() {
+    use std::io::Write as _;
+    let fixture = Fixture::new("build aar");
+    let archive = fixture.0.join("app/build/fixture-aar/fixture.aar");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    zip.start_file(NAME, zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(include_bytes!("../tests/fixtures/merged manifest/aar/AndroidManifest.xml")).unwrap();
+    zip.finish().unwrap();
+    let cache = fixture
+        .0
+        .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+    fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &archive.display().to_string()));
+    let doc = fixture.load("debug").result.unwrap();
+    let source = &contributors(&doc, "<receiver")[0];
+    assert_eq!(source.kind, Kind::Library);
+    assert_eq!(source.position, Some((3, 9)));
+    assert!(crate::libs::is_archive_path(&source.path), "{source:?}");
+}
+
+/// `count` dependency modules, each merged from its own report, and an app report of about
+/// `bytes` bytes. Returns the project and the last module's directory.
+fn wide(root: &Path, count: usize, permissions: usize) -> Project {
+    use std::fmt::Write as _;
+    let mut settings = String::from("include ':app'\n");
+    for i in 1..=count {
+        settings += &format!("include ':m{i}'\n");
+    }
+    fs::create_dir_all(root.join("app/src/main")).unwrap();
+    fs::write(root.join("settings.gradle"), settings).unwrap();
+    fs::write(root.join("app/build.gradle"), "").unwrap();
+    let app_src = root.join("app/src/main/AndroidManifest.xml");
+    fs::write(&app_src, "<manifest />\n").unwrap();
+    let mut xml = format!("<manifest xmlns:android=\"{ANDROID}\">\n");
+    let mut report = format!("-- Merging decision tree log ---\nmanifest\nADDED from {}:1:1-2:12\n", app_src.display());
+    for i in 1..=count {
+        let dir = root.join(format!("m{i}"));
+        fs::create_dir_all(dir.join("src/main")).unwrap();
+        fs::write(dir.join("build.gradle"), "").unwrap();
+        let src = dir.join("src/main/AndroidManifest.xml");
+        fs::write(&src, "<manifest />\n").unwrap();
+        let build = Build::new(&dir, "debug");
+        let out = build.library_xml_candidates()[0].clone();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::create_dir_all(build.report.parent().unwrap()).unwrap();
+        fs::write(&out, format!("<manifest xmlns:android=\"{ANDROID}\">\n    <uses-permission android:name=\"dep.{i}\" />\n</manifest>\n")).unwrap();
+        fs::write(
+            &build.report,
+            format!(
+                "-- Merging decision tree log ---\nmanifest\nADDED from {0}:1:1-3:12\nuses-permission#dep.{i}\nADDED from {0}:2:5-45\n\tandroid:name\n\t\tADDED from {0}:2:22-42\n",
+                src.display()
+            ),
+        )
+        .unwrap();
+        report += &format!(
+            "MERGED from [:m{i}] {}:1:1-3:12\n",
+            out.display()
+        );
+    }
+    for i in 1..=count {
+        let out = Build::new(&root.join(format!("m{i}")), "debug").library_xml_candidates()[0].clone();
+        xml += &format!("    <uses-permission android:name=\"dep.{i}\" />\n");
+        write!(report, "uses-permission#dep.{i}\nADDED from [:m{i}] {}:2:5-45\n\tandroid:name\n\t\tADDED from [:m{i}] {}:2:22-42\n", out.display(), out.display()).unwrap();
+    }
+    for i in 0..permissions {
+        writeln!(xml, "    <uses-permission android:name=\"app.{i}\" />").unwrap();
+        writeln!(report, "uses-permission#app.{i}\nADDED from {0}:1:5-60\n\tandroid:name\n\t\tADDED from {0}:1:22-57", app_src.display()).unwrap();
+    }
+    xml.push_str("</manifest>\n");
+    let build = Build::new(&root.join("app"), "debug");
+    fs::create_dir_all(build.xml.parent().unwrap()).unwrap();
+    fs::create_dir_all(build.report.parent().unwrap()).unwrap();
+    fs::write(&build.xml, xml).unwrap();
+    fs::write(&build.report, report).unwrap();
+    Project::open(root)
+}
+
+#[test]
+fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite wide {}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let project = wide(&root, 400, 6000);
+    let report_len = fs::metadata(Build::new(&root.join("app"), "debug").report).unwrap().len();
+    let start = std::time::Instant::now();
+    let snapshot = Snapshot::load(&project, &root.join("app"), "debug");
+    let elapsed = start.elapsed();
+    let doc = snapshot.result.as_ref().unwrap_or_else(|r| panic!("{r:?}"));
+    eprintln!("400 modules, {report_len} byte report: {elapsed:?}");
+    assert!(report_len > 1_000_000, "{report_len}");
+    // The first and the last dependency link to their own sources; so does the last app entry.
+    for (token, path, at) in [
+        ("dep.1\"", "m1/src/main/AndroidManifest.xml", (2, 22)),
+        ("dep.400\"", "m400/src/main/AndroidManifest.xml", (2, 22)),
+    ] {
+        let sources = &doc.link_at(doc.xml.find(token).unwrap()).unwrap().sources;
+        assert_eq!(sources.len(), 1, "{token}");
+        assert_eq!(sources[0].path.as_ref(), root.join(path), "{token}");
+        assert_eq!(sources[0].position, Some(at), "{token}");
+    }
+    let last = doc.link_at(doc.xml.rfind("app.5999").unwrap()).unwrap();
+    assert_eq!(last.sources[0].path.as_ref(), root.join("app/src/main/AndroidManifest.xml"));
+    let _ = fs::remove_dir_all(&root);
+    assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
 }
