@@ -2146,7 +2146,7 @@ mod tests {
         assert_eq!(h.state().tabs[active].text, before);
         // Switching to the merged view clears the popup, and a kept one cannot apply there.
         h.state_mut().fix_popup = Some(popup(rev));
-        show_merged(&mut h);
+        h.state_mut().select_merged_manifest(Some(app.clone()));
         assert!(h.state().fix_popup.is_none());
         let kept = popup(rev);
         h.state_mut().apply_fix_for(&kept, 0);

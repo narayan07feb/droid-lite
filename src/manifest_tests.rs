@@ -1074,7 +1074,7 @@ fn rejected_records_do_not_vote_for_the_checkout_prefix() {
     let a = "/old/A/feature/src/main/AndroidManifest.xml";
     let b = "/other/B/feature/src/main/AndroidManifest.xml";
     fixture.edit_report("feature", "debug", |t| {
-        let rejected: String = (1..=6).map(|i| format!("REJECTED from {b}:{i}:1-9\n")).collect();
+        let rejected: String = (1..=60).map(|i| format!("REJECTED from {b}:{i}:1-9\n")).collect();
         t.replace(&src, a).replacen("activity#", &format!("service#example.rejected\n{rejected}activity#"), 1)
     });
     let doc = fixture.load("debug").result.unwrap();
