@@ -766,7 +766,7 @@ fn real_app_loads_and_reports_its_time() {
         let Ok(text) = fs::read_to_string(&source.path) else {
             continue;
         };
-        let at = crate::lsp::offset(&text, (line - 1) as usize, (col - 1) as usize);
+        let at = crate::lsp::offset(&text, line - 1, col - 1);
         assert!(
             text[at..].starts_with(tag),
             "{tag} -> {}:{line}:{col} holds {:?}",
@@ -1445,7 +1445,7 @@ fn repeated_data_elements_each_link_to_their_own_source_line() {
     let fixture = Fixture::new("two data");
     let build = Build::new(&fixture.0.join("app"), "debug");
     let src = fixture.0.join("app/src/main/DataManifest.xml");
-    let text = "<manifest>\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n";
+    let text = "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n";
     fs::write(&src, text).unwrap();
     let activity = "    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n";
     let xml = fs::read_to_string(&build.xml).unwrap().replace(
@@ -1486,7 +1486,7 @@ fn repeated_elements_whose_source_count_differs_stay_unlinked() {
     let build = Build::new(&fixture.0.join("app"), "debug");
     let src = fixture.0.join("app/src/main/DataManifest.xml");
     // The source has only one `data`, the merged XML two.
-    fs::write(&src, "<manifest>\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n").unwrap();
+    fs::write(&src, "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n").unwrap();
     let activity = "    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\"/>\n        <data android:scheme=\"https\"/>\n      </intent-filter>\n    </activity>\n";
     let xml = fs::read_to_string(&build.xml).unwrap().replace(
         "    </application>\n",
