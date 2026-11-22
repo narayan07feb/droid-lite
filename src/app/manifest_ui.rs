@@ -1981,7 +1981,9 @@ mod tests {
         h.state_mut().history_for = Some(vendor.clone());
         h.step();
         h.step();
-        h.get_by_label("Restore").click();
+        for restore in h.get_all_by_label("Restore") {
+            restore.click();
+        }
         h.step();
         h.step();
         let tab = &h.state().tabs[h.state().active];

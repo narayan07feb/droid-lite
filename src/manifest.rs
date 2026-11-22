@@ -667,22 +667,25 @@ impl Resolver<'_> {
                 .chain(node.attributes.values().flatten())
                 .any(|d| d.path.starts_with(root.join("src")))
         });
-        // The checkout prefix: the one of an unlabeled record of the report's own module, else
-        // of the first mappable record.
-        let mut prefix: Option<String> = None;
-        let mut labeled: Option<String> = None;
+        // The checkout prefix: the most common one among the unlabeled records of the report's
+        // own module (ties go to the smaller text), else among the labeled ones.
+        let mut own_count: BTreeMap<String, usize> = BTreeMap::new();
+        let mut labeled_count: BTreeMap<String, usize> = BTreeMap::new();
         for node in report.values() {
             for d in node.element.iter().chain(node.attributes.values().flatten()) {
                 if let Some((p, _)) = self.relocation(d, own, restored) {
-                    if d.label.is_none() {
-                        prefix.get_or_insert(p);
-                    } else {
-                        labeled.get_or_insert(p);
-                    }
+                    let counts = if d.label.is_none() { &mut own_count } else { &mut labeled_count };
+                    *counts.entry(p).or_default() += 1;
                 }
             }
         }
-        let prefix = prefix.or(labeled);
+        let common = |counts: BTreeMap<String, usize>| {
+            counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(prefix, _)| prefix)
+        };
+        let prefix = common(own_count).or_else(|| common(labeled_count));
         for node in report.values_mut() {
             for d in node
                 .element
