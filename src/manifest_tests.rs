@@ -1032,3 +1032,21 @@ fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
     let _ = fs::remove_dir_all(&root);
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
 }
+
+#[test]
+fn a_record_with_another_checkout_prefix_is_not_mapped_in() {
+    let fixture = Fixture::new("two prefixes");
+    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let a = "/old/A/feature/src/main/AndroidManifest.xml";
+    let b = "/other/B/feature/src/main/AndroidManifest.xml";
+    fixture.edit_report("feature", "debug", |t| {
+        t.replace(&format!("{src}:3:9-67"), &format!("{b}:3:9-67")).replace(&src, a)
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let activity = &contributors(&doc, "<activity")[1];
+    assert!(activity.outside, "{activity:?}");
+    assert_eq!(activity.path.to_str(), Some(b));
+    let enabled = &contributors(&doc, "android:enabled")[0];
+    assert!(!enabled.outside, "{enabled:?}");
+    assert_eq!(enabled.path.as_ref(), fixture.0.join("feature/src/main/AndroidManifest.xml"));
+}
