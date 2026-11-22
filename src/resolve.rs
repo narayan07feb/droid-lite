@@ -1729,6 +1729,9 @@ impl<'a> Resolver<'a> {
     /// nearest that has one.
     fn member_of(&self, t: &Ty, name: &str, args: Option<&Args>) -> Vec<DeclRef> {
         let reference = self.c.reference.borrow().as_deref() == Some(name);
+        // the accessors found so far: the nearest class's getter and its setter may sit in
+        // different classes (`Child.setName` over `Base.getName`)
+        let mut accessors: Vec<(bool, DeclRef)> = Vec::new();
         for c in self.hierarchy_up(t) {
             let Ty::Decl(c) = c else { continue };
             let members = self.members(&c);
@@ -1748,27 +1751,39 @@ impl<'a> Resolver<'a> {
             if found.is_empty() || args.is_none() && no_field && !reference {
                 let v = self.accessor_members(&c, &members, name, args);
                 if !v.is_empty() {
-                    return v;
+                    // the nearest getter and the nearest setter count
+                    let had: Vec<bool> = accessors.iter().map(|(s, _)| *s).collect();
+                    for (set, r) in v {
+                        if !had.contains(&set) {
+                            accessors.push((set, r));
+                        }
+                    }
+                    continue;
                 }
             }
-            if let Some(v) = pick(found, args) {
+            // a member of that name above the class with accessors does not replace them
+            if accessors.is_empty()
+                && let Some(v) = pick(found, args)
+            {
                 return v;
             }
         }
-        Vec::new()
+        accessors.sort_by_key(|(set, _)| *set);
+        accessors.into_iter().map(|(_, r)| r).collect()
     }
 
     /// The members of class `c` that `name` reaches through the other language's spelling:
     /// on a Java class, the getter and setter of the Kotlin property `name` (not called: `x.foo`);
     /// on a Kotlin class, the property whose Java getter (no argument) or setter (one) is `name`.
-    /// Getters come first. Which of them a use means is decided by [`Resolver::by_accessor_use`].
+    /// Each with whether it is a setter, getters first. Which of them a use means is decided by
+    /// [`Resolver::by_accessor_use`].
     fn accessor_members(
         &self,
         c: &DeclRef,
         members: &[(DeclRef, Decl)],
         name: &str,
         args: Option<&Args>,
-    ) -> Vec<DeclRef> {
+    ) -> Vec<(bool, DeclRef)> {
         let mut out: Vec<(bool, DeclRef)> = Vec::new();
         if self.c.no_accessors.get() {
             return Vec::new();
@@ -1818,7 +1833,7 @@ impl<'a> Resolver<'a> {
             _ => {}
         }
         out.sort_by_key(|(set, _)| *set);
-        out.into_iter().map(|(_, r)| r).collect()
+        out
     }
 
     /// On a receiver of unknown type (`every { prefs.foo }` in a mocking lambda): the Java getter
@@ -1827,10 +1842,15 @@ impl<'a> Resolver<'a> {
     fn accessors_named_in(&self, f: &FileInfo, name: &str) -> Vec<DeclRef> {
         let cap = crate::accessors::capitalize(name);
         let mut spellings = vec![format!("get{cap}"), format!("set{cap}")];
+        // `getURL` is the property `url`: the name in capitals too
+        let upper = name.to_ascii_uppercase();
+        if upper != cap {
+            spellings.extend([format!("get{upper}"), format!("set{upper}")]);
+        }
         if is_form(name) {
             spellings.extend([name.to_string(), format!("set{}", &name[2..])]);
         }
-        let mut found: Vec<(bool, DeclRef, String)> = Vec::new();
+        let mut found: Vec<(bool, DeclRef, DeclRef)> = Vec::new();
         for n in &spellings {
             for (p, _, d) in self.index.named(n) {
                 let r = (p.clone(), d.offset);
@@ -1840,11 +1860,13 @@ impl<'a> Resolver<'a> {
                 let Some(class) = d.container.as_deref() else {
                     continue;
                 };
+                // the class itself, not its simple name: `a.Prefs` and `b.Prefs` are two
                 if f.spells(class)
                     && let Some((prop, role)) = self.java_property(&g, gi)
                     && prop == name
+                    && let Some(c) = self.class_of(&g, &g.syms.decls[gi])
                 {
-                    found.push((role == Role::Set, r, class.to_string()));
+                    found.push((role == Role::Set, r, c));
                 }
             }
         }
@@ -1889,9 +1911,12 @@ impl<'a> Resolver<'a> {
                 .any(|t| {
                     let Ty::Decl(c) = t else { return false };
                     Self::is_java(&c)
-                        && self.members(&c).iter().any(|(_, m)| {
+                        && self.members(&c).iter().any(|(mr, m)| {
                             java_shape(m).is_some_and(|(r, p)| r != Role::Set && p == want)
-                                && self.setter_takes(f, d.offset, &m.ty, ty)
+                                // the getter's type is read in the file that declares it
+                                && self.decl(mr).is_some_and(|(gf, _)| {
+                                    self.setter_takes((f, d.offset), (&gf, m.offset), &m.ty, ty)
+                                })
                         })
                 });
             if has_getter {
@@ -1905,9 +1930,27 @@ impl<'a> Resolver<'a> {
     /// types as written in `f` near byte `at`), like kotlinc: the same type, a primitive and its
     /// box, or a supertype of the getter's type (`Object`, a project superclass); a type whose
     /// supertypes are not all known here is taken to fit.
-    fn setter_takes(&self, f: &FileInfo, at: usize, getter: &str, setter: &str) -> bool {
+    fn setter_takes(
+        &self,
+        (f, at): (&FileInfo, usize),
+        (gf, gat): (&FileInfo, usize),
+        getter: &str,
+        setter: &str,
+    ) -> bool {
         let (g, s) = (plain_type(getter), plain_type(setter));
-        if g == s || s == "Object" {
+        if g == s {
+            // the same simple name: not the same type when they are two classes, or the
+            // same generic class with other type arguments (`List<String>`, `List<Integer>`)
+            if let (Some(Ty::Decl(a)), Some(Ty::Decl(b))) = (
+                self.type_text(gf, getter, gat, &[]),
+                self.type_text(f, setter, at, &[]),
+            ) && a != b
+            {
+                return false;
+            }
+            return same_type_args(getter, setter);
+        }
+        if s == "Object" {
             return true;
         }
         let boxed = |t: &str| -> Option<&'static str> {
@@ -1936,7 +1979,7 @@ impl<'a> Resolver<'a> {
             return matches!(s.as_str(), "CharSequence" | "Comparable" | "Serializable");
         }
         let (Some(Ty::Decl(gt)), Some(st)) = (
-            self.type_text(f, getter, at, &[]),
+            self.type_text(gf, getter, gat, &[]),
             self.type_text(f, setter, at, &[]),
         ) else {
             return true; // not known here
@@ -1970,7 +2013,8 @@ impl<'a> Resolver<'a> {
             Role::Get
         };
         let mut v = vec![(lead.get.unwrap_or(get), role)];
-        if d.mutable {
+        // `var x = 0; private set` has no setter Java can call
+        if d.mutable && !f.setter_hidden(d.offset) {
             v.push((lead.set.unwrap_or(set), Role::Set));
         }
         v
@@ -1986,10 +2030,18 @@ impl<'a> Resolver<'a> {
         let aliased = |r: &DeclRef| {
             self.decl(r).and_then(|(g, gi)| {
                 let d = &g.syms.decls[gi];
+                // a Java accessor only through its own name or the property's spelling: an import
+                // alias (`import a.Flags.setFlag as update`) names the method itself
                 let java_accessor = g.java
                     && d.kind == Kind::Fun
-                    && java_role(&d.name).is_some()
-                    && (d.name != name || f.property_spelling(i, &d.name));
+                    && java_role(&d.name).is_some_and(|(role, prop)| {
+                        if d.name == name {
+                            f.property_spelling(i, &d.name)
+                        } else {
+                            prop == name
+                                || role == Role::Set && is_form(name) && d.name[3..] == name[2..]
+                        }
+                    });
                 // a Kotlin property only through one of its Java accessor names (an import alias
                 // `import a.foo as bar` is no accessor)
                 let kotlin_property = !g.java
@@ -2003,7 +2055,10 @@ impl<'a> Resolver<'a> {
         if !v.iter().any(|r| aliased(r).is_some()) {
             return v;
         }
-        let access = f.access_at(i);
+        let access = match f.access_at(i) {
+            Access::Both if v.iter().any(|r| self.assign_operator_read(f, i, r)) => Access::Read,
+            a => a,
+        };
         v.into_iter()
             .filter(|r| match aliased(r) {
                 None => true,
@@ -2012,6 +2067,25 @@ impl<'a> Resolver<'a> {
                 Some((false, _)) => true,
             })
             .collect()
+    }
+
+    /// Whether the use at name token `i` is `x.foo += 1` (or `-=`, `*=`, `/=`, `%=`) on a value of
+    /// `getter`'s type that has that `operator fun plusAssign` (…): Kotlin calls it on the value
+    /// `foo` returns, so `foo` is only read and no setter is called.
+    fn assign_operator_read(&self, f: &FileInfo, i: usize, getter: &DeclRef) -> bool {
+        let op = match f.t(i + 1) {
+            "+" => "plusAssign",
+            "-" => "minusAssign",
+            "*" => "timesAssign",
+            "/" => "divAssign",
+            "%" => "remAssign",
+            _ => return false,
+        };
+        if f.t(i + 2) != "=" || f.t(i + 3) == "=" || f.end(i + 1) != f.start(i + 2) {
+            return false;
+        }
+        self.type_of_decl(getter)
+            .is_some_and(|t| !self.member_of(&t, op, None).is_empty())
     }
 
     /// How the use of the name token `i` of `f` touches `d` (the declaration searched for), when
@@ -2026,9 +2100,19 @@ impl<'a> Resolver<'a> {
             if i > 0 && matches!(f.t(i - 1), "(" | ",") && f.t(i + 1) == "=" && f.t(i + 2) != "=" {
                 return None;
             }
-            return Some(match java_role(f.name(i)) {
-                // a Kotlin property through its Java accessor call
-                Some((role, _)) if f.java && called => {
+            // a Kotlin property through its Java accessor call: the role of the accessor it
+            // names (`@set:JvmName("assign")` is a setter), else its spelling's
+            let role = (f.java && called)
+                .then(|| {
+                    self.kotlin_accessors(&g, gi)
+                        .into_iter()
+                        .find(|(n, _)| n == f.name(i))
+                        .map(|(_, role)| role)
+                        .or_else(|| java_role(f.name(i)).map(|(role, _)| role))
+                })
+                .flatten();
+            return Some(match role {
+                Some(role) => {
                     if role == Role::Set {
                         Access::Write
                     } else {
@@ -2037,7 +2121,9 @@ impl<'a> Resolver<'a> {
                 }
                 // `Type::foo` of a `val` cannot write
                 _ => match f.access_at(i) {
-                    Access::Both if !decl.mutable => Access::Read,
+                    Access::Both if !decl.mutable || self.assign_operator_read(f, i, d) => {
+                        Access::Read
+                    }
                     a => a,
                 },
             });
@@ -2052,7 +2138,12 @@ impl<'a> Resolver<'a> {
         } else {
             match f.access_at(i) {
                 // `Prefs::url` of a getter with no setter cannot write
-                Access::Both if !self.has_java_setter(&g, gi, &prop) => Access::Read,
+                Access::Both
+                    if !self.has_java_setter(&g, gi, &prop)
+                        || self.assign_operator_read(f, i, d) =>
+                {
+                    Access::Read
+                }
                 a => a,
             }
         })
@@ -2803,6 +2894,20 @@ impl<'a> Resolver<'a> {
                 }
                 if d.kind == Kind::Fun {
                     return self.type_of_decl(r);
+                }
+                // Java's `box.getChild()` of a Kotlin property: its type for a getter, nothing
+                // for a setter (not the `invoke` of the property's value)
+                if f.java
+                    && let Some((_, role)) = self
+                        .kotlin_accessors(&g, i)
+                        .into_iter()
+                        .find(|(n, _)| *n == name)
+                {
+                    return if role == Role::Set {
+                        None
+                    } else {
+                        self.type_of_decl(r)
+                    };
                 }
                 // `useCase()`: a property whose class has an `operator fun invoke`
                 let t = self.type_of_decl(r)?;
@@ -4021,6 +4126,31 @@ impl FileInfo {
         l
     }
 
+    /// Whether the property declared at byte `at` has a `private set` or `protected set` after it
+    /// (before the next declaration), which Java cannot call.
+    fn setter_hidden(&self, at: usize) -> bool {
+        let Some(i) = self.tok_at(at) else {
+            return false;
+        };
+        let mut k = i + 1;
+        while k < self.toks.len() {
+            match self.t(k) {
+                "(" | "{" | "[" => match self.pair(k) {
+                    Some(close) => k = close,
+                    None => break,
+                },
+                // an unmatched closer ends the class or the constructor
+                ")" | "]" | "}" => break,
+                "val" | "var" | "fun" | "class" | "interface" | "object" | "init"
+                | "constructor" => break,
+                "private" | "protected" if self.t(k + 1) == "set" => return true,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
     /// Whether the name token `i` reaches the Java method `method` through Kotlin's property
     /// spelling: another name (`x.foo` for `getFoo`), or its own name (an `isFoo` getter) used
     /// neither as a call (`(`, `<`, a trailing `{`) nor as a reference (`::isFoo`).
@@ -4232,6 +4362,25 @@ fn visible(f: &FileInfo, p: &Path, d: &Decl) -> bool {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
+}
+
+/// Whether two spellings of one generic class have the same type arguments (`List<String>` and
+/// `List<Integer>` have not). A raw one, a wildcard or a type variable fits any: not known here.
+fn same_type_args(a: &str, b: &str) -> bool {
+    let args = |t: &str| -> Option<String> {
+        let (_, rest) = t.split_once('<')?;
+        let inner = rest.rsplit_once('>')?.0;
+        Some(inner.split_whitespace().collect())
+    };
+    let open = |t: &str| {
+        t.contains('?')
+            || t.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w.len() == 1 && w.starts_with(char::is_uppercase))
+    };
+    match (args(a), args(b)) {
+        (Some(x), Some(y)) => x == y || open(&x) || open(&y),
+        _ => true,
+    }
 }
 
 /// A Java method's accessor role and Kotlin property name by its name and signature alone (a
@@ -7802,6 +7951,194 @@ class Use {
             r.names_of(&[decl("/p/Box.kt", "secret")]),
             [vec!["secret".to_string()]]
         );
+    }
+
+    // ---------------------------------------------------------------- review r5
+
+    #[test]
+    fn a_static_setter_imported_under_another_name_keeps_its_declaration() {
+        // r5 #1: `update(true)` is the method `setFlag`, as before the accessors: no property use
+        let (i, t) = project(&[
+            (
+                "/p/Flags.java",
+                "package a;\npublic class Flags {\n    public static void setFlag(boolean flag) {}\n    public static boolean getFlag() { return true; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Flags.setFlag as update\nimport a.Flags.getFlag as read\nfun f() {\n    update(true)\n    val x = read()\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "update", 2), "/p/Flags.java:3");
+        assert_eq!(at(&r, "/p/U.kt", "read", 2), "/p/Flags.java:4");
+    }
+
+    #[test]
+    fn a_getter_and_a_setter_in_two_classes_of_one_hierarchy_make_one_property() {
+        // r5 #2: `Child.setName` over `Base.getName`: the read finds the getter above
+        let (i, t) = project(&[
+            (
+                "/p/Base.java",
+                "package a;\npublic class Base {\n    public String getName() { return null; }\n}\n",
+            ),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    public void setName(String n) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Child\nfun f(c: Child) {\n    val n = c.name\n    c.name = \"x\"\n    c.name += \"y\"\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "name", 1), "/p/Base.java:3", "the read");
+        assert_eq!(at(&r, "/p/U.kt", "name", 2), "/p/Child.java:3", "the write");
+        assert_eq!(
+            at(&r, "/p/U.kt", "name", 3),
+            "/p/Base.java:3 /p/Child.java:3",
+            "the `+=`"
+        );
+    }
+
+    #[test]
+    fn a_getter_in_the_child_still_reads_when_its_setter_is_inherited() {
+        // r5 #2, the other placement: the read is the child's getter; no wrong hit for the write
+        let (i, t) = project(&[
+            (
+                "/p/Base.java",
+                "package a;\npublic class Base {\n    public void setName(String n) {}\n}\n",
+            ),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    public String getName() { return null; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Child\nfun f(c: Child) {\n    val n = c.name\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "name", 1), "/p/Child.java:3");
+    }
+
+    #[test]
+    fn a_setter_of_another_generic_or_qualified_type_is_no_property_setter() {
+        // r5 #3
+        let (i, t) = project(&[
+            (
+                "/p/Items.java",
+                "package c;\nimport java.util.List;\npublic class Items {\n    public List<String> getItems() { return null; }\n    public void setItems(List<Integer> x) {}\n    public List<String> getOk() { return null; }\n    public void setOk(List<String> x) {}\n}\n",
+            ),
+            ("/p/a/Value.java", "package a;\npublic class Value {}\n"),
+            ("/p/b/Value.java", "package b;\npublic class Value {}\n"),
+            (
+                "/p/Holder.java",
+                "package c;\npublic class Holder {\n    public a.Value getV() { return null; }\n    public void setV(b.Value v) {}\n    public a.Value getW() { return null; }\n    public void setW(a.Value v) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package d\nimport c.Items\nimport c.Holder\nfun f(i: Items, h: Holder) {\n    i.items = null\n    i.ok = null\n    h.v = null\n    h.w = null\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "items", 1), "-", "List<String> / List<Integer>");
+        assert_eq!(at(&r, "/p/U.kt", "ok", 1), "/p/Items.java:7");
+        assert_eq!(at(&r, "/p/U.kt", "v", 1), "-", "a.Value / b.Value");
+        assert_eq!(at(&r, "/p/U.kt", "w", 1), "/p/Holder.java:6");
+    }
+
+    #[test]
+    fn a_java_call_of_a_kotlin_property_getter_has_the_type_of_the_property() {
+        // r5 #4: `box.getChild().ping()` navigates to `Child.ping`
+        let (i, t) = project(&[
+            (
+                "/p/Box.kt",
+                "package a\nclass Child {\n    fun ping() {}\n}\nclass Box(val child: Child)\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.Box;\nclass W {\n    void f(Box box) {\n        box.getChild().ping();\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/W.java", "getChild", 1), "/p/Box.kt:5");
+        assert_eq!(at(&r, "/p/W.java", "ping", 1), "/p/Box.kt:3");
+    }
+
+    #[test]
+    fn java_sees_no_private_setter_and_labels_a_renamed_setter_a_write() {
+        // r5 #5
+        let (i, t) = project(&[
+            (
+                "/p/Box.kt",
+                "package a\nclass Box {\n    var count = 0\n        private set\n    @set:JvmName(\"assign\")\n    var level = 0\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.Box;\nclass W {\n    void f(Box box) {\n        box.setCount(1);\n        box.assign(1);\n        box.getCount();\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/W.java", "setCount", 1), "-", "private set");
+        assert_eq!(at(&r, "/p/W.java", "getCount", 1), "/p/Box.kt:3");
+        assert_eq!(at(&r, "/p/W.java", "assign", 1), "/p/Box.kt:6");
+        assert_eq!(
+            tagged(&r, "/p/Box.kt", "level", 6, &["/p/W.java"]),
+            ["/p/W.java:6 W"]
+        );
+    }
+
+    #[test]
+    fn plus_assign_on_a_property_reads_it_and_never_calls_the_setter() {
+        // r5 #6: `p.bag += 1` calls `Bag.plusAssign`; `p.n += 1` reads and writes `n`
+        let (i, t) = project(&[
+            (
+                "/p/Bag.kt",
+                "package a\nclass Bag {\n    operator fun plusAssign(i: Int) {}\n}\n",
+            ),
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    public Bag getBag() { return null; }\n    public void setBag(Bag b) {}\n    public int getN() { return 0; }\n    public void setN(int n) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Prefs\nfun f(p: Prefs) {\n    p.bag += 1\n    p.n += 1\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "bag", 1), "/p/Prefs.java:3");
+        assert!(tagged(&r, "/p/Prefs.java", "setBag", 4, &["/p/U.kt"]).is_empty());
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "getBag", 3, &["/p/U.kt"]),
+            ["/p/U.kt:4 R"]
+        );
+        assert_eq!(at(&r, "/p/U.kt", "n", 1), "/p/Prefs.java:5 /p/Prefs.java:6");
+        assert_eq!(
+            tagged(&r, "/p/Prefs.java", "setN", 6, &["/p/U.kt"]),
+            ["/p/U.kt:5 B"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_receiver_finds_an_acronym_getter_and_never_merges_two_classes() {
+        // r5 #9
+        let (i, t) = project(&[
+            (
+                "/p/a/Prefs.java",
+                "package a;\npublic class Prefs {\n    public String getURL() { return null; }\n    public int getFoo() { return 0; }\n}\n",
+            ),
+            (
+                "/p/b/Prefs.java",
+                "package b;\npublic class Prefs {\n    public int getFoo() { return 0; }\n}\n",
+            ),
+            (
+                "/p/T.kt",
+                "package c\n// Prefs\nclass T {\n    val p = make()\n    fun f() {\n        every { p.url } answers { 1 }\n        every { p.foo } answers { 1 }\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/T.kt", "url", 1), "/p/a/Prefs.java:3");
+        assert_eq!(at(&r, "/p/T.kt", "foo", 1), "-", "a.Prefs and b.Prefs are two");
     }
 
     // ---------------------------------------------------------------- parity table (review r2)
