@@ -236,13 +236,21 @@ impl FileInfo {
                 ) || i > 0 && self.t(i - 1) == "." && soft_keyword(self.t(i)))
     }
 
-    /// The byte ranges of the name tokens spelled `name`, as the resolver reads them (a soft
-    /// keyword like `value` is a name): strings and comments are none.
-    fn name_ranges(&self, name: &str) -> Vec<Range<usize>> {
-        (0..self.toks.len())
-            .filter(|&i| self.ident(i) && self.name(i) == name)
-            .map(|i| self.toks[i].range.clone())
-            .collect()
+    /// The byte ranges of the name tokens spelled as one of `names`, as the resolver reads them
+    /// (a soft keyword like `value` is a name; strings and comments are none), by spelling:
+    /// one walk of the tokens for all of them.
+    fn name_ranges(&self, names: &HashSet<&str>) -> HashMap<String, Vec<Range<usize>>> {
+        #[cfg(test)]
+        NAME_WALKS.with(|n| n.set(n.get() + 1));
+        let mut out: HashMap<String, Vec<Range<usize>>> = HashMap::new();
+        for i in 0..self.toks.len() {
+            if self.ident(i) && names.contains(self.name(i)) {
+                out.entry(self.name(i).to_string())
+                    .or_default()
+                    .push(self.toks[i].range.clone());
+            }
+        }
+        out
     }
     fn name(&self, i: usize) -> &str {
         self.t(i).trim_matches('`')
@@ -1182,6 +1190,12 @@ pub struct Texts {
 
 #[cfg(test)]
 thread_local! {
+    /// Walks of a file's tokens for the names to look for ([`FileInfo::name_ranges`]).
+    pub static NAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Files [`Texts::read_fresh`] read from disk on this thread (tests count reads with it).
     pub static DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1892,16 +1906,7 @@ impl<'a> Resolver<'a> {
     /// and setter of the property `name`, like the one member of a name whose class the file names
     /// ([`Resolver::qualified`]): all of one class, and that class's name is in the file.
     fn accessors_named_in(&self, f: &FileInfo, name: &str) -> Vec<DeclRef> {
-        let cap = crate::accessors::capitalize(name);
-        let mut spellings = vec![format!("get{cap}"), format!("set{cap}")];
-        // `getURL` is the property `url`: the name in capitals too
-        let upper = name.to_ascii_uppercase();
-        if upper != cap {
-            spellings.extend([format!("get{upper}"), format!("set{upper}")]);
-        }
-        if is_form(name) {
-            spellings.extend([name.to_string(), format!("set{}", &name[2..])]);
-        }
+        let spellings = crate::accessors::java_names_of(name);
         let mut found: Vec<(bool, DeclRef, DeclRef)> = Vec::new();
         for n in &spellings {
             for (p, _, d) in self.index.named(n) {
@@ -4093,11 +4098,18 @@ impl<'a> Resolver<'a> {
         }
         let f = self.file_from(p, text);
         let mut seen = HashSet::new();
+        let wanted: HashSet<&str> = names
+            .iter()
+            .flatten()
+            .filter(|n| text.contains(n.as_str()))
+            .map(String::as_str)
+            .collect();
+        let mut ranges = f.name_ranges(&wanted);
         for name in names.iter().flatten() {
             if !seen.insert(name) {
                 continue;
             }
-            for r in f.name_ranges(name) {
+            for r in ranges.remove(name.as_str()).unwrap_or_default() {
                 // a declaration (an override too) is not a use
                 if f.syms.decls.iter().any(|d| d.offset == r.start)
                     || f.tok_at(r.start).is_some_and(|i| {
@@ -8468,6 +8480,58 @@ class Use {
         assert_eq!(at(&r, "/p/T.kt", "name", 1), "/p/C7.java:3");
         let read = r.c.read.borrow().iter().filter(|p| p.to_string_lossy().contains("/C")).count();
         assert_eq!(read, 1, "only C7's file");
+    }
+
+    // ---------------------------------------------------------------- review r10
+
+    #[test]
+    fn a_mixed_case_acronym_getter_resolves_for_a_typed_and_an_unknown_receiver() {
+        // r10 #1: `urlString` is `getURLString`
+        let (i, t) = project(&[
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    public String getURLString() { return null; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(p: Prefs) {\n    val s = p.urlString\n}\n",
+            ),
+            (
+                "/p/T.kt",
+                "package c\n// Prefs\nclass T {\n    val zv = make()\n    fun f() {\n        every { zv.urlString } answers { 1 }\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "urlString", 1), "/p/Prefs.java:3", "a typed receiver");
+        assert_eq!(at(&r, "/p/T.kt", "urlString", 1), "/p/Prefs.java:3", "an unknown one");
+    }
+
+    #[test]
+    fn a_candidate_file_is_walked_once_for_all_the_spellings_of_all_its_targets() {
+        // r10 #3: 500 spellings, one token walk; a soft keyword is still found
+        // the file spells all of them (in a comment), as a big target's candidate would
+        let spelled: String = (0..499).map(|k| format!("absent{k} ")).collect();
+        let user = format!("package a\n// {spelled}\nfun f(b: Box) {{\n    val n = b.value\n}}\n");
+        let (i, t) = project(&[
+            ("/p/Box.kt", "package a\nclass Box {\n    val value = 1\n}\n"),
+            ("/p/U.kt", user.as_str()),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/Box.kt")).unwrap();
+        let d = f.syms.decls.iter().find(|d| d.name == "value").unwrap();
+        let target = (PathBuf::from("/p/Box.kt"), d.offset);
+        let mut spellings: Vec<String> = (0..499).map(|k| format!("absent{k}")).collect();
+        spellings.push("value".into());
+        let text = r.texts.read(Path::new("/p/U.kt")).unwrap();
+        NAME_WALKS.with(|n| n.set(0));
+        let found = r.usages_with_access(
+            std::slice::from_ref(&target),
+            &[spellings],
+            Path::new("/p/U.kt"),
+            &text,
+        );
+        assert_eq!(NAME_WALKS.with(|n| n.get()), 1, "one walk of the tokens");
+        assert_eq!(found.len(), 1, "the soft-keyword use is found: {found:?}");
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

@@ -29,18 +29,6 @@ impl App {
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
-            // the word index reads them again on its own thread
-            // only files the project walk would list by name: not a `build` or hidden folder's
-            let project = self.project.as_ref();
-            self.xref.words.changed(
-                changed
-                    .iter()
-                    // (by name, as the walk does: `.gitignore` is not read here, it is too slow
-                    // for the window's thread when hundreds of files change)
-                    .filter(|p| is_code(p) && project.is_some_and(|pr| pr.accepts(p)))
-                    .cloned()
-                    .collect(),
-            );
             if !changed.is_empty() {
                 let (tx, rx) = channel();
                 let c = ctx.clone();
@@ -109,11 +97,24 @@ impl App {
         }
         let mut tree_dirty = false;
         let mut reports = false;
-        let mut gone: Vec<PathBuf> = Vec::new();
+        // what the word index is told, in the order of the events: a folder deleted and a file
+        // made again in it must not end with the file gone
+        let mut words: Vec<(bool, PathBuf)> = Vec::new();
         for change in changes {
             let Some(project) = self.project.as_mut() else {
                 return;
             };
+            match &change {
+                // (by name, as the walk does: `.gitignore` is not read here, it is too slow for
+                // the window's thread when hundreds of files change)
+                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _)
+                    if is_code(p) && project.accepts(p) =>
+                {
+                    words.push((true, p.clone()));
+                }
+                DiskChange::Gone(p) => words.push((false, p.clone())),
+                _ => {}
+            }
             match change {
                 DiskChange::File(path, text, syms) => {
                     let s = path.to_string_lossy();
@@ -191,22 +192,41 @@ impl App {
                     tree_dirty |= project.files.len() != before;
                     let p = path.clone();
                     self.index.change(move |i| i.remove_under(&p));
-                    gone.push(path.clone());
                     for t in self.tabs.iter_mut().filter(|t| t.path.starts_with(&path)) {
                         t.deleted = true;
                     }
                 }
             }
         }
-        // their files leave the word index too, whatever the path is called (the watcher may name
-        // only a deleted folder, even `legacy.kt`)
-        self.xref.words.gone_under(gone);
+        // the word index reads changed files again on its own thread; what is gone leaves it,
+        // whatever the path is called (the watcher may name only a deleted folder, even
+        // `legacy.kt`)
+        let mut run: Vec<PathBuf> = Vec::new();
+        let mut run_changed = true;
+        for (changed, path) in words {
+            if changed != run_changed && !run.is_empty() {
+                self.send_words(run_changed, std::mem::take(&mut run));
+            }
+            run_changed = changed;
+            run.push(path);
+        }
+        if !run.is_empty() {
+            self.send_words(run_changed, run);
+        }
         if tree_dirty && let Some(p) = &self.project {
             self.tree = tree::build(p, self.tree_view);
         }
         if reports && let Some(p) = self.project.take() {
             self.reload_stability(&p, ctx);
             self.project = Some(p);
+        }
+    }
+
+    fn send_words(&self, changed: bool, paths: Vec<PathBuf>) {
+        if changed {
+            self.xref.words.changed(paths);
+        } else {
+            self.xref.words.gone_under(paths);
         }
     }
 

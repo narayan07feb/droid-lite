@@ -363,6 +363,8 @@ pub struct WordIndex {
     dir: Option<PathBuf>,
     /// How long without a change before one is saved ([`SAVE_AFTER`]; tests shorten it).
     save_after: Duration,
+    /// Runs between a file's stat and its read in the index thread (tests change the file there).
+    gap: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// What the window, the searches and the index thread share. The words have their own lock;
@@ -451,7 +453,15 @@ impl WordIndex {
             critical,
             dir,
             save_after: SAVE_AFTER,
+            gap: Arc::new(|| {}),
         }
+    }
+
+    /// Runs `gap` in the index thread between a file's stat and its read (tests).
+    #[cfg(test)]
+    pub fn with_gap(mut self, gap: Arc<dyn Fn() + Send + Sync>) -> WordIndex {
+        self.gap = gap;
+        self
     }
 
     /// Saves after `after` without a change (tests).
@@ -465,17 +475,18 @@ impl WordIndex {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if tx.is_none() {
             let (t, rx) = channel();
-            let (shared, critical, dir, save_after) = (
+            let (shared, critical, dir, save_after, gap) = (
                 self.shared.clone(),
                 self.critical.clone(),
                 self.dir.clone(),
                 self.save_after,
+                self.gap.clone(),
             );
             let spawned = std::thread::Builder::new()
                 .name("droid-lite-words".into())
                 .spawn(move || {
                     below_the_editor();
-                    run(rx, shared, critical, dir, save_after)
+                    run(rx, shared, critical, dir, save_after, gap)
                 });
             if spawned.is_err() {
                 eprintln!("droid-lite: could not start the word index; searches read every file");
@@ -664,10 +675,15 @@ fn run(
     critical: Arc<dyn Fn() -> bool + Send + Sync>,
     dir: Option<PathBuf>,
     save_after: Duration,
+    gap: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut next: Option<Msg> = None;
     let mut root: Option<PathBuf> = None;
     let mut queue = Queue::default();
+    // the project whose saved copy was not read because memory was critical at its open, and
+    // what was reported meanwhile: the copy is read once memory is not critical
+    let mut retry: Option<(PathBuf, Vec<PathBuf>)> = None;
+    let mut reported: Vec<PathBuf> = Vec::new();
     let mut total = 0;
     let mut project = 0;
     let mut dirty = false;
@@ -709,6 +725,8 @@ fn run(
                 // this answer is the first chunk's: a critical one is asked again, and the
                 // reading waits until that says it is not (an older poll never counts)
                 checked = if crit { Instant::now() - MEMORY_CHECK } else { Instant::now() };
+                retry = (crit && dir.is_some()).then(|| (r.clone(), files.clone()));
+                reported.clear();
                 let kept = if crit {
                     None
                 } else {
@@ -741,6 +759,9 @@ fn run(
             }
             Some(Msg::Changed(paths)) => {
                 if root.is_some() {
+                    if retry.is_some() {
+                        reported.extend(paths.iter().cloned());
+                    }
                     queue.report(paths);
                     if building {
                         total = total.max(queue.len());
@@ -781,6 +802,7 @@ fn run(
                 let old = std::mem::take(&mut shared.lock().words);
                 drop(old);
                 queue.clear();
+                retry = None;
                 root = None;
                 dirty = false;
                 building = false;
@@ -808,12 +830,38 @@ fn run(
                 continue;
             }
         }
+        // memory is not critical now: the saved copy skipped at the open is read after all
+        if let Some((r, files)) = retry.take()
+            && let Some((words, left, trimmed)) = dir.as_deref().and_then(|d| load_copy(d, &r, &files))
+        {
+            let mut i = shared.lock();
+            if !shared.is(project) {
+                continue;
+            }
+            let old = std::mem::replace(&mut i.words, words);
+            drop(i);
+            drop(old);
+            queue = Queue::new(left);
+            queue.report(std::mem::take(&mut reported));
+            total = queue.len();
+            building = total > 0;
+            shared.set_progress_if(
+                project,
+                if building {
+                    Progress::Reading { done: 0, total }
+                } else {
+                    Progress::Ready
+                },
+            );
+            dirty = trimmed;
+            continue;
+        }
         // a chunk: read and split into words without the lock, put in under it in one batch
         let read: Vec<ReadFile> = queue
             .take(CHUNK)
             .into_iter()
             .map(|p| {
-                let got = read_trusted(&p, &|| {});
+                let got = read_trusted(&p, &*gap);
                 (p, got)
             })
             .collect();
@@ -1174,13 +1222,29 @@ fn read_within(r: impl Read, max: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= max).then_some(bytes)
 }
 
+/// What a saved index may take in memory once decoded (its words, paths and id lists, with the
+/// bytes read): a copy that would take more is no copy, and the files are read instead.
+const DECODED_BUDGET: u64 = 256 << 20;
+
 /// [`load`] reading at most `max` bytes: a file past it is not read at all.
 fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
+    load_budgeted(file, max, DECODED_BUDGET)
+}
+
+/// [`load_within`] decoding to at most `budget` bytes of memory, counted before each record is
+/// allocated.
+fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String, Words)> {
     let f = std::fs::File::open(file).ok()?;
     if f.metadata().ok()?.len() > max {
         return None;
     }
     let bytes = read_within(f, max)?;
+    // what is held so far: the bytes read, then each word, path and id list as it is made
+    let mut used = bytes.len() as u64;
+    let mut spend = |n: usize| {
+        used = used.saturating_add(n as u64);
+        (used <= budget).then_some(())
+    };
     let (body, sum) = bytes.split_at(bytes.len().checked_sub(8)?);
     if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
         return None;
@@ -1199,6 +1263,7 @@ fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
     }
     for k in 0..names {
         let n = r.str()?;
+        spend(n.len() * 2 + 48)?;
         w.intern(n);
         // a word twice would shift every id after it
         if w.names.len() != k + 1 {
@@ -1213,6 +1278,7 @@ fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
     let mut seen = std::collections::HashSet::new();
     for _ in 0..files {
         let path = PathBuf::from(r.str()?);
+        spend(path.as_os_str().len() * 2 + 160)?;
         if !seen.insert(path.clone()) {
             return None; // a file twice
         }
@@ -1243,6 +1309,7 @@ fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
         if n > r.left() || n > w.names.len() {
             return None;
         }
+        spend(n * 4)?;
         let mut ids = Vec::with_capacity(n);
         let mut last = 0u32;
         for k in 0..n {
@@ -2524,10 +2591,78 @@ mod tests {
         let p = dir.join("A.kt");
         std::fs::write(&p, "val a = 1\n").unwrap();
         old(&p);
-        TEST_NOW.set(Some(SystemTime::now()));
+        // the clock is a second past the file's own change time, whatever the machine is doing
+        let ctime = ctime_of(&crate::project::stamp(&std::fs::metadata(&p).unwrap())).unwrap();
+        TEST_NOW.set(Some(ctime + Duration::from_secs(1)));
         let (_, trusted) = disk_stamp(&p).unwrap();
         TEST_NOW.set(None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!trusted, "setting the mtime back does not set the ctime back");
+    }
+
+    #[test]
+    fn a_copy_that_would_decode_past_the_memory_budget_is_not_restored() {
+        // r10 #2: bytes are not the only memory a copy takes
+        let bytes = crafted_files(&["a", "b", "c"], &[("/p/A.kt", 3, &[0, 1, 1]), ("/p/B.kt", 1, &[2])]);
+        let dir = std::env::temp_dir().join(format!("dl-words-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.words");
+        std::fs::write(&file, &bytes).unwrap();
+        let least = (0..20_000u64)
+            .find(|&b| load_budgeted(&file, u64::MAX, b).is_some())
+            .expect("some budget takes it");
+        let ok = load_budgeted(&file, u64::MAX, least).is_some();
+        let one_less = load_budgeted(&file, u64::MAX, least - 1).is_some();
+        let normal = load(&file).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(least > bytes.len() as u64, "the bytes read count: {least}");
+        assert!(ok && !one_less, "the budget is exact at {least}");
+        assert!(normal, "the usual budget takes a small copy");
+    }
+
+    #[test]
+    fn a_saved_copy_skipped_under_critical_memory_is_restored_when_it_clears() {
+        // r10 #6: the reopen reads no file when the stamps match, only later
+        let (dir, files) = old_files("retry-restore", 2);
+        let cache = dir.join("cache");
+        let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        first.open(&dir, files.clone());
+        wait(&first, |p| *p == Progress::Ready);
+        drop(first);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(Some(cache), Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, files);
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        critical.store(false, Ordering::SeqCst);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, 0, "the copy was read, not the files");
+    }
+
+    #[test]
+    fn the_index_thread_does_not_trust_a_file_changed_between_its_stat_and_its_read() {
+        // r10 #5: through the live worker
+        let (dir, files) = old_files("live-gap", 2);
+        let first = files[0].clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let w = WordIndex::new(None, Arc::new(|| false)).with_gap(Arc::new(move || {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::fs::write(&first, "val rewritten = 123456789\n").unwrap();
+            }
+        }));
+        w.open(&dir, files.clone());
+        wait(&w, |p| *p == Progress::Ready);
+        let (raced, quiet) = {
+            let mut i = w.lock();
+            let words = i.words();
+            (words.stamp(&files[0]).map(|s| s.1), words.stamp(&files[1]).map(|s| s.1))
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(raced, Some(false), "the one rewritten in the gap");
+        assert_eq!(quiet, Some(true), "the other");
     }
 }

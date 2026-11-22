@@ -1140,6 +1140,66 @@ fn e2e_a_deleted_folder_called_dot_kt_leaves_the_word_index() {
 }
 
 #[test]
+fn e2e_a_folder_deleted_and_a_file_made_again_in_it_keeps_the_new_file_in_the_word_index() {
+    // r10 #4: one batch, in the order of the events
+    let f = Fixture::new("gonethennew");
+    let dir = f.path("app/src/main/java/com/demo/legacy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Old.kt"), "package com.demo.legacy\nval oldwordx = 1\n").unwrap();
+    let new = dir.join("New.kt");
+    std::fs::write(&new, "package com.demo.legacy\nval newwordx = 1\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("newwordx").count() == 1
+    });
+    let text = std::fs::read_to_string(&new).unwrap();
+    let syms = crate::kotlin::scan_file(&new, &text);
+    let ctx = h.ctx.clone();
+    // the older report of the deleted folder, then the newer one of the file in it
+    h.state_mut().apply_disk_changes(
+        vec![
+            super::disk::DiskChange::Gone(dir),
+            super::disk::DiskChange::File(new.clone(), text, Some(syms)),
+        ],
+        &ctx,
+    );
+    wait(&mut h, "the new file is read again", |a| {
+        let mut w = a.xref.words.lock();
+        let w = w.words();
+        w.files_with("newwordx").count() == 1 && w.files_with("oldwordx").count() == 0
+    });
+}
+
+#[test]
+fn e2e_the_find_panel_shows_the_write_read_and_write_and_read_groups_of_a_property() {
+    // r10 #6: what the panel draws, not only what the search finds
+    let f = Fixture::new("refsgroups");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Prefs.java")),
+        "package com.demo.ui;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val p: Prefs) {\n    fun run() {\n        p.count = 1\n        p.count += 1\n        val n = p.count\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count += 1", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    steps(&mut h, 3);
+    h.get_by_label_contains("Write (1)");
+    h.get_by_label_contains("Read and write (1)");
+    h.get_by_label_contains("Read (1)");
+}
+
+#[test]
 fn e2e_android_studio_keymap_from_help_menu() {
     let f = Fixture::new("keymap");
     let mut h = f.harness();

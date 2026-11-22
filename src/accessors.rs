@@ -111,6 +111,32 @@ pub fn default_accessors(prop: &str) -> (String, String) {
     }
 }
 
+/// Every Java method name that is the getter or setter of the Kotlin property `prop`: the names
+/// whose property name ([`java_role`]) is `prop`, so `url` is `getUrl` and `getURL`, `urlString`
+/// is `getUrlString` and `getURLString`; for an `is` property, `isOn` and `setOn`.
+pub fn java_names_of(prop: &str) -> Vec<String> {
+    let chars: Vec<char> = prop.chars().collect();
+    let mut tails: Vec<String> = Vec::new();
+    for k in 1..=chars.len() {
+        let t: String = chars[..k]
+            .iter()
+            .map(char::to_ascii_uppercase)
+            .chain(chars[k..].iter().copied())
+            .collect();
+        if decapitalize(&t) == prop && !tails.contains(&t) {
+            tails.push(t);
+        }
+    }
+    let mut v: Vec<String> = tails
+        .iter()
+        .flat_map(|t| [format!("get{t}"), format!("set{t}")])
+        .collect();
+    if is_form(prop) {
+        v.extend([prop.to_string(), format!("set{}", &prop[2..])]);
+    }
+    v
+}
+
 /// The other language's spellings of a declaration named `name`: the property a Java `getFoo` /
 /// `setFoo` / `isFoo` is (`foo`, and `isFoo` for a setter), or the accessor names a Kotlin
 /// property `foo` has (`getFoo`, `setFoo`). A `@JvmName` rename is not covered.
@@ -118,16 +144,7 @@ pub fn property_spellings(name: &str) -> Vec<String> {
     match java_role(name) {
         Some((Role::Set, prop)) => vec![prop, format!("is{}", &name[3..])],
         Some((_, prop)) => vec![prop],
-        None => {
-            let (get, set) = default_accessors(name);
-            let mut v = vec![get, set];
-            // `getURL` is the property `url`
-            let upper = name.to_ascii_uppercase();
-            if upper != capitalize(name) {
-                v.extend([format!("get{upper}"), format!("set{upper}")]);
-            }
-            v
-        }
+        None => java_names_of(name),
     }
 }
 
@@ -159,6 +176,30 @@ mod tests {
         assert_eq!(java_role("isOn"), Some((Role::Is, "isOn".into())));
         assert_eq!(java_role("setOn"), Some((Role::Set, "on".into())));
         assert_eq!(java_role("setURL"), Some((Role::Set, "url".into())));
+    }
+
+    #[test]
+    fn the_java_names_of_a_property_are_every_spelling_its_property_name_comes_from() {
+        let names = |p: &str| {
+            let mut v = java_names_of(p);
+            v.sort();
+            v
+        };
+        assert_eq!(names("url"), ["getURL", "getUrl", "setURL", "setUrl"]);
+        assert_eq!(
+            names("urlString"),
+            ["getURLString", "getUrlString", "setURLString", "setUrlString"]
+        );
+        assert_eq!(names("foo"), ["getFOO", "getFoo", "setFOO", "setFoo"]);
+        assert_eq!(
+            names("isOn"),
+            ["getISOn", "getIsOn", "isOn", "setISOn", "setIsOn", "setOn"]
+        );
+        for p in ["url", "urlString", "x", "_x", "a1"] {
+            for n in java_names_of(p) {
+                assert_eq!(java_role(&n).map(|(_, prop)| prop).as_deref(), Some(p), "{n}");
+            }
+        }
     }
 
     #[test]
