@@ -2652,7 +2652,10 @@ mod tests {
         let newer = std::fs::read_to_string(&feature)
             .unwrap()
             .replace("Feature", "Newer");
+        let before = std::fs::metadata(&feature).unwrap().modified().unwrap();
         std::fs::write(&feature, &newer).unwrap();
+        // The merge outputs still match the source's time: only the text differs.
+        std::fs::File::options().write(true).open(&feature).unwrap().set_modified(before).unwrap();
         let feature_tab = h.state().active;
         h.state_mut()
             .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
@@ -2847,5 +2850,30 @@ mod tests {
             cancel.load(Ordering::Relaxed),
             "the obsolete worker was told to stop"
         );
+    }
+
+    #[test]
+    fn a_second_jump_keeps_a_dirty_open_tab_and_flags_the_conflict() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor refresh dirty");
+        let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        let mut h = harness(&fixture);
+        h.state_mut().open_file(&feature, None);
+        h.step();
+        let tab = h.state().active;
+        h.state_mut().tabs[tab].text.push_str("<!-- mine -->\n");
+        let mine = h.state().tabs[tab].text.clone();
+        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        // The same file changes on disk (same time, other text).
+        let before = std::fs::metadata(&feature).unwrap().modified().unwrap();
+        std::fs::write(&feature, "<manifest>\n<!-- theirs -->\n</manifest>\n").unwrap();
+        std::fs::File::options().write(true).open(&feature).unwrap().set_modified(before).unwrap();
+        open_source_of(&mut h, "android:enabled");
+        let t = &h.state().tabs[tab];
+        assert_eq!(t.text, mine, "the unsaved edits are kept");
+        assert!(t.disk_changed, "the conflict is flagged");
+        assert!(h.state().status.contains("changed on disk"), "{}", h.state().status);
     }
 }
