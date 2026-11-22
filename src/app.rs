@@ -861,6 +861,15 @@ impl App {
             self.status = "Library sources are read-only".into();
             return false;
         }
+        // The file changed on disk while this tab has unsaved edits: every save path (⌘S,
+        // autosave, the merged view's Save) stops until Reload from disk or Keep mine is chosen.
+        if tab.disk_changed {
+            self.status = format!(
+                "{} changed on disk: choose Reload from disk or Keep mine before saving",
+                tab.path.display()
+            );
+            return false;
+        }
         if tab.text != tab.saved || !tab.path.exists() {
             comfort::record_history(&tab.path);
         }
@@ -4719,12 +4728,36 @@ fn setting_file(name: &str) -> Option<PathBuf> {
     config_dir().map(|d| d.join(name))
 }
 
-/// The setting that holds a project's read-only contributor paths.
-fn readonly_setting(root: &Path) -> String {
+/// Writes a project's read-only registry on a worker. Writes are numbered: a slower older one
+/// never replaces a newer one.
+fn persist_readonly(root: PathBuf, paths: Vec<String>) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static WRITTEN: Mutex<u64> = Mutex::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seq > *written {
+            *written = seq;
+            save_setting(&readonly_setting(&root), &paths.join("\n"));
+        }
+    });
+}
+
+/// The name of a per-project setting: `prefix` plus a hash of the project root.
+fn project_setting(prefix: &str, root: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut hasher);
-    format!("readonly-paths-{:x}", hasher.finish())
+    format!("{prefix}-{:x}", hasher.finish())
+}
+
+/// The setting that holds a project's read-only contributor paths.
+fn readonly_setting(root: &Path) -> String {
+    project_setting("readonly-paths", root)
 }
 
 fn load_setting(name: &str) -> Option<String> {

@@ -749,37 +749,107 @@ fn real_app_loads_and_reports_its_time() {
         "spans without a contributor, top: {:?}",
         &bare[..bare.len().min(12)]
     );
-    // Every element tag whose first contributor is a local source must stand at that position.
-    let mut checked = 0;
-    for span in &doc.spans {
-        let tag = &doc.xml[span.range.clone()];
+    // Every element and attribute whose first contributor is a local source must stand at that
+    // position: same tag, same android:name, same parent tag; same attribute name.
+    type Elements = HashMap<(usize, usize), (String, Option<String>, Option<String>)>;
+    let canonical = |a: &roxmltree::Attribute| match a.namespace() {
+        Some(ANDROID) => format!("android:{}", a.name()),
+        Some(TOOLS) => format!("tools:{}", a.name()),
+        _ => a.name().to_string(),
+    };
+    let mut indexed: HashMap<PathBuf, Option<(Elements, HashMap<(usize, usize), String>)>> =
+        HashMap::new();
+    let merged = roxmltree::Document::parse(&doc.xml).unwrap();
+    let (mut elements, mut attributes) = (0, 0);
+    for node in merged.descendants().filter(roxmltree::Node::is_element) {
+        let Some(span) = doc.link_at(node.range().start) else {
+            continue;
+        };
         let Some(source) = span.sources.first() else {
             continue;
         };
-        let (true, Some((line, col)), false) = (
-            tag.starts_with('<') && !tag.starts_with("</") && !tag.starts_with("<?"),
+        let (Some((line, col)), false) = (
             source.position,
             source.outside || !matches!(source.kind, Kind::Own | Kind::Module),
         ) else {
             continue;
         };
-        let Ok(text) = fs::read_to_string(&source.path) else {
-            continue;
-        };
-        let at = crate::lsp::offset(&text, line - 1, col - 1);
-        assert!(
-            text[at..].starts_with(tag),
-            "{tag} -> {}:{line}:{col} holds {:?}",
-            source.path.display(),
-            text[at..].chars().take(30).collect::<String>()
+        let entry = indexed.entry(source.path.to_path_buf()).or_insert_with(|| {
+            let text = fs::read_to_string(&source.path).ok()?;
+            let sdoc = roxmltree::Document::parse(&text).ok()?;
+            let pos = |at: usize| {
+                let p = sdoc.text_pos_at(at);
+                (p.row as usize, p.col as usize)
+            };
+            let mut els = Elements::new();
+            let mut attrs = HashMap::new();
+            for n in sdoc.descendants().filter(roxmltree::Node::is_element) {
+                els.insert(
+                    pos(n.range().start),
+                    (
+                        n.tag_name().name().to_string(),
+                        n.attribute((ANDROID, "name")).map(str::to_owned),
+                        n.parent_element().map(|p| p.tag_name().name().to_string()),
+                    ),
+                );
+                for a in n.attributes() {
+                    attrs.insert(pos(a.range().start), canonical(&a));
+                }
+            }
+            Some((els, attrs))
+        });
+        let Some((els, attrs)) = entry else { continue };
+        let at = (line as usize, col as usize);
+        let want = (
+            node.tag_name().name().to_string(),
+            node.attribute((ANDROID, "name")).map(str::to_owned),
+            node.parent_element()
+                .map(|p| p.tag_name().name().to_string()),
         );
-        checked += 1;
+        assert_eq!(
+            els.get(&at),
+            Some(&want),
+            "<{}> ({:?}) -> {}:{line}:{col}",
+            want.0,
+            want.1,
+            source.path.display()
+        );
+        elements += 1;
+        for a in node.attributes() {
+            let Some(span) = doc.link_at(a.range().start) else {
+                continue;
+            };
+            let Some(source) = span.sources.first() else {
+                continue;
+            };
+            let (Some((l, c)), false) = (
+                source.position,
+                source.outside || !matches!(source.kind, Kind::Own | Kind::Module),
+            ) else {
+                continue;
+            };
+            if let Some(Some((_, attrs))) = indexed.get(source.path.as_ref()) {
+                assert_eq!(
+                    attrs.get(&(l as usize, c as usize)),
+                    Some(&canonical(&a)),
+                    "{} -> {}:{l}:{c}",
+                    canonical(&a),
+                    source.path.display()
+                );
+                attributes += 1;
+            }
+        }
+        let _ = attrs;
     }
     assert!(
-        checked > 100,
-        "only {checked} element links could be checked"
+        elements > 100,
+        "only {elements} element links could be checked"
     );
-    eprintln!("{checked} element links point at their own tag");
+    assert!(
+        attributes > 100,
+        "only {attributes} attribute links could be checked"
+    );
+    eprintln!("{elements} element and {attributes} attribute links point at their own source");
     assert!(
         doc.sources
             .iter()
@@ -1505,28 +1575,116 @@ fn repeated_elements_whose_source_count_differs_stay_unlinked() {
 }
 
 #[test]
-fn a_changed_build_script_makes_the_merge_stale() {
+fn a_script_that_changed_since_an_earlier_load_makes_the_merge_stale() {
     let fixture = Fixture::new("script");
+    let script = fixture.0.join("feature/build.gradle");
+    let project = Project::open(&fixture.0);
+    let load = |baseline: &ScriptHashes| {
+        Snapshot::load_with(
+            &project,
+            &fixture.0.join("app"),
+            "debug",
+            &AtomicBool::new(false),
+            baseline,
+        )
+    };
+    // An earlier load saw the script as it was.
+    let first = load(&ScriptHashes::new());
+    assert!(first.result.is_ok());
+    let baseline = first.script_hashes().clone();
+    assert!(baseline.contains_key(&script));
+    let touch = |script: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(script)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+    };
+    // Touched, same content (a checkout): the view stays.
+    touch(&script);
+    assert!(load(&baseline).result.is_ok());
+    // Edited, in any spelling (here a nested block, then its removal): stale.
     fs::write(
-        fixture.0.join("feature/build.gradle"),
-        "plugins { id 'com.android.library' }\nandroid { sourceSets { main { manifest.srcFile 'src/main/AndroidManifest.xml' } } }\n",
+        &script,
+        "plugins { id 'com.android.library' }\nandroid { sourceSets.named(\"main\") { manifest { srcFile(\"x.xml\") } } }\n",
     )
     .unwrap();
-    // The script that configures the manifest was written before the merge (set its time back).
-    fs::File::options()
-        .write(true)
-        .open(fixture.0.join("feature/build.gradle"))
-        .unwrap()
-        .set_modified(SystemTime::now() - std::time::Duration::from_secs(600))
-        .unwrap();
-    assert!(fixture.load("debug").result.is_ok());
-    fs::File::options()
-        .write(true)
-        .open(fixture.0.join("feature/build.gradle"))
-        .unwrap()
-        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
-        .unwrap();
-    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+    touch(&script);
+    assert_eq!(load(&baseline).result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn a_nested_manifest_override_keeps_a_path_outside() {
+    let fixture = Fixture::new("nested override");
+    let src = fixture
+        .0
+        .join("feature/src/main/AndroidManifest.xml")
+        .display()
+        .to_string();
+    let shared = "/vendor/shared/feature/src/main/AndroidManifest.xml";
+    fs::write(
+        fixture.0.join("feature/build.gradle"),
+        "plugins { id 'com.android.library' }\nandroid { sourceSets.named(\"main\") { manifest { srcFile(\"../shared/feature/src/main/AndroidManifest.xml\") } } }\n",
+    )
+    .unwrap();
+    fixture.edit_report("feature", "debug", |t| t.replace(&src, shared));
+    let doc = fixture.load("debug").result.unwrap();
+    let activity = &contributors(&doc, "<activity")[1];
+    assert!(activity.outside, "{activity:?}");
+    assert_eq!(activity.path.to_str(), Some(shared));
+}
+
+#[test]
+fn an_agp_generated_file_with_any_name_is_protected() {
+    let fixture = Fixture::new("generated name");
+    let temp = fixture.0.join(
+        "feature/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml",
+    );
+    assert!(protected(Some(&fixture.0), &temp));
+    assert!(!protected(
+        Some(&fixture.0),
+        &fixture.0.join("feature/src/main/Other.xml")
+    ));
+}
+
+#[test]
+fn a_repeated_action_is_found_in_its_own_filter() {
+    let fixture = Fixture::new("two actions");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/DataManifest.xml");
+    let ns = "xmlns:android=\"http://schemas.android.com/apk/res/android\"";
+    let filters = "      <intent-filter>\n        <action android:name=\"android.intent.action.VIEW\"/>\n        <data android:host=\"one.example\"/>\n      </intent-filter>\n      <intent-filter>\n        <action android:name=\"android.intent.action.VIEW\"/>\n        <data android:host=\"two.example\"/>\n      </intent-filter>\n";
+    fs::write(&src, format!("<manifest {ns}>\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n{filters}    </activity>\n  </application>\n</manifest>\n")).unwrap();
+    let activity = format!(
+        "    <activity android:name=\"example.fixture.app.D\">\n{filters}    </activity>\n"
+    );
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        &format!("{activity}    </application>\n"),
+    );
+    fs::write(&build.xml, xml).unwrap();
+    let s = src.display();
+    // AGP wrote one `action` record: it lies in the first filter only.
+    fixture.edit_report("app", "debug", |t| {
+        format!("{t}activity#example.fixture.app.D\nADDED from {s}:3:5-12:16\nintent-filter#action:name:android.intent.action.VIEW+data:host:one.example\nADDED from {s}:4:7-7:22\nintent-filter#action:name:android.intent.action.VIEW+data:host:two.example\nADDED from {s}:8:7-11:22\naction#android.intent.action.VIEW\nADDED from {s}:5:9-60\n\tandroid:name\n\t\tADDED from {s}:5:17-58\n")
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let first = doc.xml.find("<action").unwrap();
+    let second = doc.xml.rfind("<action").unwrap();
+    assert_eq!(
+        doc.link_at(first).unwrap().sources[0].position,
+        Some((5, 9))
+    );
+    assert_eq!(
+        doc.link_at(second).unwrap().sources[0].position,
+        Some((9, 9))
+    );
+    let name = |from: usize| doc.xml[from..].find("android:name").unwrap() + from;
+    assert_eq!(
+        doc.link_at(name(second)).unwrap().sources[0].position,
+        Some((9, 17))
+    );
 }
 
 #[test]

@@ -102,7 +102,12 @@ pub struct Snapshot {
     outside: Arc<HashMap<PathBuf, Option<SystemTime>>>,
     /// Every input was read (a Stale result that returned early did not read them all).
     pub(crate) complete: bool,
+    /// Hashes of the build scripts as this load saw them (a changed one is not recorded).
+    scripts: ScriptHashes,
 }
+
+/// Content hashes of module build scripts, by path.
+pub type ScriptHashes = HashMap<PathBuf, u64>;
 
 /// The freshness data of a snapshot, cheap to move to a worker thread.
 #[derive(Clone)]
@@ -147,6 +152,19 @@ impl Snapshot {
         variant: &str,
         cancel: &AtomicBool,
     ) -> Self {
+        Self::load_with(project, module, variant, cancel, &ScriptHashes::new())
+    }
+
+    /// Like [`Snapshot::load_unless`]. `baseline` holds the build-script hashes seen by earlier
+    /// loads: a script newer than the merge whose content differs from its baseline makes the
+    /// merge stale; one with no baseline, or the same content, is only a touched file.
+    pub fn load_with(
+        project: &Project,
+        module: &Path,
+        variant: &str,
+        cancel: &AtomicBool,
+        baseline: &ScriptHashes,
+    ) -> Self {
         let mut build = Build::new(module, variant);
         let mut resolver = Resolver {
             project,
@@ -163,6 +181,8 @@ impl Snapshot {
             partial: false,
             source_texts: Default::default(),
             artifacts: Vec::new(),
+            baseline,
+            script_hashes: ScriptHashes::new(),
             cancel,
         };
         if resolver.stamp(&build.xml).is_none() {
@@ -195,6 +215,7 @@ impl Snapshot {
             inputs: Arc::new(resolver.inputs),
             artifacts: Arc::new(resolver.artifacts),
             outside: Arc::new(resolver.outside_inputs),
+            scripts: resolver.script_hashes,
             complete: !resolver.partial && matches!(result_kind, Ok(()) | Err(Unavailable::Stale)),
         }
     }
@@ -217,6 +238,19 @@ impl Snapshot {
         self.complete
     }
 
+    /// The build scripts as this load saw them.
+    pub fn script_hashes(&self) -> &ScriptHashes {
+        &self.scripts
+    }
+
+    /// Whether Save may write this file: an input of the merge that is not a build script.
+    pub fn writes(&self, path: &Path) -> bool {
+        self.uses(path)
+            && !path
+                .file_name()
+                .is_some_and(|n| n == "build.gradle" || n == "build.gradle.kts")
+    }
+
     pub fn uses(&self, path: &Path) -> bool {
         self.inputs.contains_key(path)
     }
@@ -229,6 +263,16 @@ pub fn inputs_changed(inputs: &HashMap<PathBuf, Option<SystemTime>>) -> bool {
 /// A manifest the editor must not change: a library or archive entry, a generated file under a
 /// `build` folder, or any file that resolves (through symlinks too) outside the project.
 pub fn protected(root: Option<&Path>, path: &Path) -> bool {
+    // AGP's own outputs, whatever their name (`tempAndroidManifest123.xml`).
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    if parts.windows(2).any(|w| {
+        w[0] == "build"
+            && ["intermediates", "generated", "outputs", "tmp"]
+                .iter()
+                .any(|d| w[1] == *d)
+    }) {
+        return true;
+    }
     if crate::libs::is_archive_path(path) {
         return path.file_name().is_some_and(|name| name == NAME);
     }
@@ -515,6 +559,8 @@ struct Resolver<'a> {
     source_texts: std::cell::RefCell<HashMap<PathBuf, Option<Arc<str>>>>,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
+    baseline: &'a ScriptHashes,
+    script_hashes: ScriptHashes,
 }
 
 /// Dependency reports nest one level per module. A longer chain is not a real project.
@@ -590,17 +636,18 @@ impl Resolver<'_> {
                 newest = newest.max(self.stamp(&set.path().join(NAME)));
             }
         }
-        // The build script decides where the manifest comes from (`manifest.srcFile`): a change
-        // after the merge makes the merge stale, for this module and every dependency followed.
-        // Every script is watched while the view is open; only one that configures the manifest
-        // or source sets counts against a merge written before it (a checkout touches scripts).
+        // The build script decides where the manifest comes from (`sourceSets`): it is watched,
+        // and its content is compared with what an earlier load saw (below, once the age of
+        // the merge is known). Scripts are not parsed.
+        let mut scripts = Vec::new();
         for name in ["build.gradle", "build.gradle.kts"] {
             let script = module.join(name);
             let time = self.stamp(&script);
-            if fs::read_to_string(&script)
-                .is_ok_and(|t| t.contains("srcFile") || t.contains("sourceSets"))
-            {
-                newest = newest.max(time);
+            if let Ok(text) = fs::read_to_string(&script) {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut hasher);
+                scripts.push((script, time, hasher.finish()));
             }
         }
         let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
@@ -609,6 +656,16 @@ impl Resolver<'_> {
         };
         let oldest = xml_time.min(report_time);
         let own = xml_time.max(report_time);
+        for (script, time, hash) in scripts {
+            let newer = time.is_some_and(|t| t > oldest);
+            match self.baseline.get(&script) {
+                // Edited since a load that saw the build as it was: the merge is out of date.
+                Some(old) if newer && *old != hash => newest = newest.max(time),
+                _ => {
+                    self.script_hashes.insert(script, hash);
+                }
+            }
+        }
         self.artifacts.push(build.xml.clone());
         self.artifacts.push(build.report.clone());
 
@@ -779,11 +836,21 @@ impl Resolver<'_> {
             .map(|(prefix, _)| prefix)
     }
 
-    /// Whether the module's build script moves its manifest, so its default path says nothing.
+    /// Whether the module's source set cannot be proven to be the default: its script mentions
+    /// source sets or a manifest setting in any spelling (`srcFile`, `manifest { }`, ...).
     fn custom_manifest(&self, dir: &Path) -> bool {
         ["build.gradle", "build.gradle.kts"].iter().any(|name| {
-            fs::read_to_string(dir.join(name))
-                .is_ok_and(|t| t.contains("manifest.srcFile") || t.contains("manifest.setSrcFile"))
+            fs::read_to_string(dir.join(name)).is_ok_and(|t| {
+                [
+                    "srcFile",
+                    "sourceSets",
+                    "manifest.",
+                    "manifest {",
+                    "manifest(",
+                ]
+                .iter()
+                .any(|needle| t.contains(needle))
+            })
         })
     }
 
@@ -958,6 +1025,59 @@ impl Resolver<'_> {
         Some(Occurrence {
             start: pos(sibling.range().start),
             end: pos(sibling.range().end),
+            attrs,
+        })
+    }
+
+    /// The `index`-th of the `count` same-tag children (named `name` when given) that the parent's
+    /// own source element has. `None` unless the parent's source has exactly `count` of them: the
+    /// report's record for a repeated key may belong to another parent, so a child is only
+    /// trusted where it is found inside this parent.
+    fn recover_child(
+        &self,
+        parent: &Decision,
+        tag: &str,
+        name: Option<&str>,
+        index: usize,
+        count: usize,
+    ) -> Option<Occurrence> {
+        let text = self.source_text(&parent.path)?;
+        let doc = roxmltree::Document::parse(&text).ok()?;
+        let (line, col) = parent.start?;
+        let pos = |at: usize| {
+            let p = doc.text_pos_at(at);
+            (p.row, p.col)
+        };
+        let element = doc
+            .descendants()
+            .filter(roxmltree::Node::is_element)
+            .find(|n| pos(n.range().start) == (line, col))?;
+        let kids: Vec<_> = element
+            .children()
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().name() == tag
+                    && name.is_none_or(|v| n.attribute((ANDROID, "name")) == Some(v))
+            })
+            .collect();
+        if kids.len() != count {
+            return None;
+        }
+        let kid = kids.get(index)?;
+        let attrs = kid
+            .attributes()
+            .map(|a| {
+                let name = match a.namespace() {
+                    Some(ANDROID) => format!("android:{}", a.name()),
+                    Some(TOOLS) => format!("tools:{}", a.name()),
+                    _ => a.name().to_string(),
+                };
+                (name, pos(a.range().start))
+            })
+            .collect();
+        Some(Occurrence {
+            start: pos(kid.range().start),
+            end: pos(kid.range().end),
             attrs,
         })
     }
@@ -1193,7 +1313,51 @@ fn build_spans(
         let mut remapped: Option<Decision> = None;
         let mut attr_positions: Option<HashMap<String, Position>> = None;
         let mut unlinked = false;
-        if occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
+        // Deep-link filters repeat `action`, `category` and `data` under many parents but the
+        // report may record a key once. A record that is not inside this parent's range is only
+        // evidence about another parent: look for the child in this parent's own source.
+        let tag = node.tag_name().name();
+        let count = occurrences.get(&occurrence).copied().unwrap_or(1);
+        let fell_back = !parents.is_empty()
+            && decision.is_some_and(|d| {
+                !d.element.is_empty()
+                    && !d
+                        .element
+                        .iter()
+                        .any(|r| parents.iter().any(|p| p.contains(r)))
+            });
+        let mut recovered = false;
+        if fell_back && matches!(tag, "action" | "category" | "data") {
+            recovered = true;
+            let at = if count > 1 {
+                let index = seen.entry(occurrence).or_insert(0);
+                *index += 1;
+                *index - 1
+            } else {
+                0
+            };
+            let parent_record = parents
+                .iter()
+                .copied()
+                .find(|p| p.start.is_some() && p.action != Action::Other);
+            let name = node.attribute((ANDROID, "name"));
+            match parent_record.and_then(|p| {
+                resolver
+                    .recover_child(p, tag, name, at, count)
+                    .map(|o| (p, o))
+            }) {
+                Some((p, occ)) => {
+                    remapped = Some(Decision {
+                        start: Some(occ.start),
+                        end: Some(occ.end),
+                        ..p.clone()
+                    });
+                    attr_positions = Some(occ.attrs);
+                }
+                None => unlinked = true,
+            }
+        }
+        if !recovered && occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
             let added: Vec<_> = origins
                 .iter()
                 .copied()

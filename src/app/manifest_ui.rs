@@ -20,6 +20,8 @@ pub(super) struct View {
     nav: Option<Nav>,
     /// For workers that answer a click: wake the UI when they are done.
     ctx: Option<egui::Context>,
+    /// Build-script hashes seen by earlier loads of this project (see `Snapshot::load_with`).
+    script_hashes: Option<crate::manifest::ScriptHashes>,
     /// Counts manifest writes by the editor. A snapshot or a navigation read that began before
     /// the latest write has an older revision and is never used.
     revision: u64,
@@ -242,6 +244,10 @@ impl App {
     pub(super) fn select_merged_manifest(&mut self, path: Option<PathBuf>) {
         // Leaving or entering the view ends a click still waiting for its answer.
         self.manifest_view.nav = None;
+        if path.is_none() {
+            // Leaving the view: its load (if any) is dropped, which cancels the worker.
+            self.manifest_view.pending = None;
+        }
         self.manifest_view.selected = path;
         self.completion = None;
         self.fix_popup = None;
@@ -408,9 +414,7 @@ impl App {
                 .collect();
             paths.sort();
             if let Some(root) = self.project.as_ref().map(|p| p.root.clone()) {
-                std::thread::spawn(move || {
-                    save_setting(&readonly_setting(&root), &paths.join("\n"))
-                });
+                persist_readonly(root, paths);
             }
         }
         // A contributor tab that is already open is refreshed from this read: a clean one takes
@@ -504,11 +508,11 @@ impl App {
                 let tab = &self.tabs[i];
                 tab.dirty()
                     && (i == self.active
-                        || live.is_some_and(|l| l.snapshot.uses(&tab.path))
+                        || live.is_some_and(|l| l.snapshot.writes(&tab.path))
                         || is_manifest(tab))
             })
             .partition(|&i| {
-                i == self.active || live.is_some_and(|l| l.snapshot.uses(&self.tabs[i].path))
+                i == self.active || live.is_some_and(|l| l.snapshot.writes(&self.tabs[i].path))
             });
         let unknown = live.is_none();
         let names: Vec<String> = left
@@ -559,7 +563,7 @@ impl App {
         self.manifest_view.loaded.as_ref().is_some_and(|loaded| {
             self.tabs
                 .iter()
-                .any(|tab| tab.dirty() && loaded.snapshot.uses(&tab.path))
+                .any(|tab| tab.dirty() && loaded.snapshot.writes(&tab.path))
         })
     }
 
@@ -589,6 +593,21 @@ impl App {
                 Ok(snapshot) => {
                     let pending = view.pending.take().unwrap();
                     if matches(&pending) {
+                        // Remember the scripts as this load saw them (a changed one is left out).
+                        if let Some(known) = view.script_hashes.as_mut() {
+                            let mut changed = false;
+                            for (path, hash) in snapshot.script_hashes() {
+                                changed |= known.insert(path.clone(), *hash) != Some(*hash);
+                            }
+                            if changed {
+                                let text: String = known
+                                    .iter()
+                                    .map(|(p, h)| format!("{}\t{h}\n", p.display()))
+                                    .collect();
+                                let name = project_setting("script-hashes", &project.root);
+                                std::thread::spawn(move || save_setting(&name, &text));
+                            }
+                        }
                         view.next_id += 1;
                         view.loaded = Some(Loaded::new(&pending, snapshot, view.next_id));
                     }
@@ -646,8 +665,26 @@ impl App {
             };
             let (module, variant) = (pending.module.clone(), pending.variant.clone());
             let cancel = pending.cancel.clone();
+            let setting = project_setting("script-hashes", &project.root);
+            let baseline = view
+                .script_hashes
+                .get_or_insert_with(|| {
+                    load_setting(&setting)
+                        .map(|t| {
+                            t.lines()
+                                .filter_map(|l| {
+                                    let (path, hash) = l.rsplit_once('\t')?;
+                                    Some((PathBuf::from(path), hash.parse().ok()?))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .clone();
             std::thread::spawn(move || {
-                let _ = tx.send(Snapshot::load_unless(&project, &module, &variant, &cancel));
+                let _ = tx.send(Snapshot::load_with(
+                    &project, &module, &variant, &cancel, &baseline,
+                ));
                 ctx.request_repaint();
             });
             view.pending = Some(pending);
@@ -1391,6 +1428,14 @@ mod tests {
         h.step();
         let active = h.state().active;
         h.state_mut().tabs[active].text.push_str("<!-- edit -->\n");
+        h.step();
+    }
+
+    fn dirty_text(h: &mut Harness<'static, App>, path: &Path, text: &str) {
+        h.state_mut().open_file(path, None);
+        h.step();
+        let active = h.state().active;
+        h.state_mut().tabs[active].text.push_str(text);
         h.step();
     }
 
@@ -3030,5 +3075,74 @@ mod tests {
             "freeDebug",
             "the app view is not affected"
         );
+    }
+
+    #[test]
+    fn autosave_and_save_stop_at_a_disk_conflict_until_keep_mine() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor autosave");
+        let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        let mut h = harness(&fixture);
+        dirty(&mut h, &feature);
+        let tab = h.state().active;
+        h.state_mut().tabs[tab].disk_changed = true;
+        let disk = std::fs::read(&feature).unwrap();
+        h.state_mut().autosave();
+        assert_eq!(
+            std::fs::read(&feature).unwrap(),
+            disk,
+            "autosave keeps the disk edit"
+        );
+        assert!(!h.state_mut().save_tab(tab));
+        assert!(
+            h.state().status.contains("Keep mine"),
+            "{}",
+            h.state().status
+        );
+        // Keep mine (the banner button) clears the conflict: the next save writes.
+        h.state_mut().tabs[tab].disk_changed = false;
+        assert!(h.state_mut().save_tab(tab));
+        assert_ne!(std::fs::read(&feature).unwrap(), disk);
+    }
+
+    #[test]
+    fn merged_save_never_writes_a_build_script() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor script save");
+        let script = fixture.0.join("feature/build.gradle");
+        let mut h = harness(&fixture);
+        dirty_text(&mut h, &script, "// edit\n");
+        dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
+        show_merged(&mut h);
+        let disk = std::fs::read(&script).unwrap();
+        h.state_mut().save_manifest_inputs();
+        assert_eq!(
+            std::fs::read(&script).unwrap(),
+            disk,
+            "a script is not part of the manifest batch"
+        );
+    }
+
+    #[test]
+    fn leaving_the_merged_view_cancels_its_load() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor leave load");
+        let mut h = harness(&fixture);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        h.get_by_label("Merged Manifest").click();
+        h.step();
+        let cancel = h
+            .state()
+            .manifest_view
+            .pending
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        h.state_mut().select_merged_manifest(None);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(h.state().manifest_view.pending.is_none());
     }
 }
