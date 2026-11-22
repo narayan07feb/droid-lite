@@ -774,7 +774,7 @@ fn real_app_loads_and_reports_its_time() {
         ) else {
             continue;
         };
-        let entry = indexed.entry(source.path.to_path_buf()).or_insert_with(|| {
+        indexed.entry(source.path.to_path_buf()).or_insert_with(|| {
             let text = fs::read_to_string(&source.path).ok()?;
             let sdoc = roxmltree::Document::parse(&text).ok()?;
             let pos = |at: usize| {
@@ -798,7 +798,9 @@ fn real_app_loads_and_reports_its_time() {
             }
             Some((els, attrs))
         });
-        let Some((els, attrs)) = entry else { continue };
+        let Some(Some((els, _))) = indexed.get(source.path.as_ref()) else {
+            continue;
+        };
         let at = (line as usize, col as usize);
         let want = (
             node.tag_name().name().to_string(),
@@ -839,7 +841,6 @@ fn real_app_loads_and_reports_its_time() {
                 attributes += 1;
             }
         }
-        let _ = attrs;
     }
     assert!(
         elements > 100,
