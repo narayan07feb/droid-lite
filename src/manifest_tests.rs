@@ -784,3 +784,31 @@ fn a_cancelled_load_stops() {
     assert!(snapshot.watch().len() < 3, "no module was read");
     assert_eq!(snapshot.result.err(), Some(Unavailable::Invalid));
 }
+
+#[test]
+fn a_rejected_record_never_loads_its_dependency() {
+    let fixture = Fixture::new("rejected stale");
+    // The feature's release outputs are older than its sources: loading them says Stale.
+    let release = Build::new(&fixture.0.join("feature"), "release");
+    fs::File::options()
+        .write(true)
+        .open(&release.report)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(3600))
+        .unwrap();
+    let rejected = release.library_xml_candidates()[0].clone();
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\n",
+            &format!(
+                "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\nREJECTED from [:feature] {}:5:5-60\n",
+                rejected.display()
+            ),
+        )
+    });
+    let doc = fixture
+        .load("debug")
+        .result
+        .expect("a REJECTED record is not followed, so its Stale outputs do not matter");
+    assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
+}

@@ -1454,7 +1454,8 @@ mod tests {
             .join(format!("droid lite swapped {}", std::process::id()))
             .join("AndroidManifest.xml");
         std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-        std::fs::write(&outside, "<manifest />\n").unwrap();
+        let original = "<manifest>\n    <application />\n</manifest>\n";
+        std::fs::write(&outside, original).unwrap();
         // The tab opened as an ordinary source. Now the file becomes a link to the outside.
         let active = h.state().active;
         assert!(!h.state().tabs[active].readonly);
@@ -1462,13 +1463,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &app).unwrap();
         h.state_mut().tabs[active].text.push_str("<!-- edit -->\n");
         assert!(!h.state_mut().save_tab(active));
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "<manifest />\n");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         // Refactor writes and Activity creation use the same guard.
         assert!(!h.state_mut().write_file(&app, "<manifest>changed</manifest>"));
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "<manifest />\n");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         let module = fixture.0.join("app");
         h.state_mut().add_to_manifest(&module.join("src/main/kotlin/Main.kt"), "example.fixture.app", "Main");
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "<manifest />\n");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         let _ = std::fs::remove_dir_all(outside.parent().unwrap());
     }
 
