@@ -111,6 +111,20 @@ pub fn default_accessors(prop: &str) -> (String, String) {
     }
 }
 
+/// The other language's spellings of a declaration named `name`: the property a Java `getFoo` /
+/// `setFoo` / `isFoo` is (`foo`, and `isFoo` for a setter), or the accessor names a Kotlin
+/// property `foo` has (`getFoo`, `setFoo`). A `@JvmName` rename is not covered.
+pub fn property_spellings(name: &str) -> Vec<String> {
+    match java_role(name) {
+        Some((Role::Set, prop)) => vec![prop, format!("is{}", &name[3..])],
+        Some((_, prop)) => vec![prop],
+        None => {
+            let (get, set) = default_accessors(name);
+            vec![get, set]
+        }
+    }
+}
+
 /// Whether a Java return type is a boolean (an `isFoo()` getter needs one).
 pub fn is_boolean(ty: &str) -> bool {
     matches!(ty.trim(), "boolean" | "Boolean" | "java.lang.Boolean")

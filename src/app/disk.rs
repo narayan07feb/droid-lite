@@ -30,9 +30,17 @@ impl App {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
             // the word index reads them again on its own thread
-            self.xref
-                .words
-                .changed(changed.iter().filter(|p| is_code(p)).cloned().collect());
+            // only files the project walk would list by name: not a `build` or hidden folder's
+            let project = self.project.as_ref();
+            self.xref.words.changed(
+                changed
+                    .iter()
+                    // (by name, as the walk does: `.gitignore` is not read here, it is too slow
+                    // for the window's thread when hundreds of files change)
+                    .filter(|p| is_code(p) && project.is_some_and(|pr| pr.accepts(p)))
+                    .cloned()
+                    .collect(),
+            );
             if !changed.is_empty() {
                 let (tx, rx) = channel();
                 let c = ctx.clone();

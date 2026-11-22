@@ -1640,9 +1640,9 @@ impl App {
                 self.search_lib_usages(call.clone(), ctx);
                 self.fetch_lib_source(call);
             }
-            _ => match self.ref_target(at) {
-                Some(t) => self.search_usages(word, t, ctx),
-                None => {
+            _ => match self.ref_targets(at) {
+                t if !t.is_empty() => self.search_usages(word, t, ctx),
+                _ => {
                     let target = self.usage_target(at);
                     self.search_project(word, true, target, ctx);
                 }
@@ -1677,6 +1677,30 @@ impl App {
         }
     }
 
+    /// What Find References searches for at `at`: the one declaration the name means, or both
+    /// accessors of a Java property that one use calls (`x.foo++`: its getter and its setter);
+    /// none when that is not known.
+    fn ref_targets(&self, at: usize) -> Vec<crate::resolve::DeclRef> {
+        use crate::accessors::{Role, java_role};
+        match self.resolved_at(at) {
+            Some(crate::resolve::Res::Decls(v)) if v.len() == 1 => v,
+            Some(crate::resolve::Res::Decls(v)) if v.len() == 2 && v[0].0 == v[1].0 => {
+                let index = self.index.read();
+                let role = |d: &crate::resolve::DeclRef| {
+                    let f = index.files.get(&d.0)?;
+                    let x = f.decls.iter().find(|x| x.offset == d.1)?;
+                    java_role(&x.name).map(|(r, _)| r == Role::Set)
+                };
+                if role(&v[0]).zip(role(&v[1])).is_some_and(|(a, b)| a != b) {
+                    v
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// A declaration as a search hit (name, signature, place).
     fn decl_hit(&self, d: &crate::resolve::DeclRef) -> Option<Hit> {
         let index = self.index.read();
@@ -1693,7 +1717,12 @@ impl App {
 
     /// Find References of one declaration, on the worker: the places that mean it, plus layouts
     /// and the manifest for a class.
-    fn search_usages(&mut self, word: String, target: crate::resolve::DeclRef, ctx: &egui::Context) {
+    fn search_usages(
+        &mut self,
+        word: String,
+        targets: Vec<crate::resolve::DeclRef>,
+        ctx: &egui::Context,
+    ) {
         self.fetches.usages_again = None;
         self.lib_usages_note = None;
         let Some(p) = &self.project else { return };
@@ -1702,8 +1731,8 @@ impl App {
             .index
             .read()
             .files
-            .get(&target.0)
-            .and_then(|f| f.decls.iter().find(|d| d.offset == target.1))
+            .get(&targets[0].0)
+            .and_then(|f| f.decls.iter().find(|d| d.offset == targets[0].1))
             .is_some_and(|d| d.kind.is_type());
         let other: Vec<PathBuf> = if is_type {
             p.files.iter().filter(|f| !is_code(f)).cloned().collect()
@@ -1722,7 +1751,7 @@ impl App {
             None => format!("Searching for `{word}`…"),
         };
         self.xref
-            .find_usages("find", target, open, root, move |mut found| {
+            .find_usages_of("find", targets, open, root, move |mut found| {
                 // layouts and the manifest name classes
                 for f in other {
                     let Ok(text) = std::fs::read_to_string(&f) else { continue };

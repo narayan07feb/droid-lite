@@ -303,7 +303,10 @@ fn uses_in_files(
     mut hit: impl FnMut(&Path, &str, usize, usize, Option<Access>),
 ) -> Option<()> {
     let spellings = s.resolve(texts, cache, |r| r.names_of(decls));
-    let names: Vec<String> = spellings.iter().flatten().cloned().collect();
+    let mut names: Vec<String> = spellings.iter().flatten().cloned().collect();
+    // each spelling once: the word lookup and the text scan read each only once
+    names.sort();
+    names.dedup();
     // a name that is not one plain word (a backticked name) cannot be looked up: read every file
     let plain = names.iter().all(|n| crate::words::is_word(n));
     // words read for this project only: a project opened meanwhile has its own index
@@ -562,32 +565,49 @@ impl Xref {
         root: PathBuf,
         reply: impl FnOnce(Vec<FoundLine>) + Send + 'static,
     ) {
+        self.find_usages_of(kind, vec![target], open, root, reply);
+    }
+
+    /// [`Xref::find_usages`] of several declarations one use may mean together (a Java getter and
+    /// setter that `x.foo++` calls): a place that means more than one is listed once.
+    pub fn find_usages_of(
+        &mut self,
+        kind: &'static str,
+        targets: Vec<DeclRef>,
+        open: HashMap<PathBuf, Arc<str>>,
+        root: PathBuf,
+        reply: impl FnOnce(Vec<FoundLine>) + Send + 'static,
+    ) {
         self.submit(kind, move |s, stale| {
             let files = s.code_files(&root);
             let texts = Texts::new(open);
             let cache = Cache::default();
-            let mut found = Vec::new();
-            let target = std::slice::from_ref(&target);
+            let mut found: Vec<super::FoundLine> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             let _ = uses_in_files(
                 s,
                 &texts,
                 &cache,
                 stale,
                 &files,
-                target,
+                &targets,
                 |f, text, _, at, access| {
-                    found.push(super::FoundLine {
-                        access,
-                        ..super::found_line(f, text, at)
-                    });
+                    if seen.insert((f.to_path_buf(), at)) {
+                        found.push(super::FoundLine {
+                            access,
+                            ..super::found_line(f, text, at)
+                        });
+                    }
                 },
             );
             // the declaration is listed too, like the plain search does (the hover card and the
             // usages dropdown leave it out)
-            if let Some(text) = texts.read(&target[0].0) {
-                found.push(super::found_line(&target[0].0, &text, target[0].1));
-                found.sort_by(|a, b| a.path.cmp(&b.path).then(a.offset.cmp(&b.offset)));
+            for t in &targets {
+                if let Some(text) = texts.read(&t.0) {
+                    found.push(super::found_line(&t.0, &text, t.1));
+                }
             }
+            found.sort_by(|a, b| a.path.cmp(&b.path).then(a.offset.cmp(&b.offset)));
             if !stale() {
                 reply(found);
                 if let Some(c) = &s.ctx {
@@ -754,8 +774,11 @@ fn own_digest(index: &crate::index::Index, path: &Path) -> u64 {
 /// not where in the file, so an edit above them keeps it.
 fn digest(index: &crate::index::Index, name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    index
-        .named(name)
+    // with the declarations the other language reads as `name` (`getFoo` for `foo`)
+    let spellings = std::iter::once(name.to_string())
+        .chain(crate::accessors::property_spellings(name));
+    spellings
+        .flat_map(|n| index.named(&n).collect::<Vec<_>>())
         .map(|(p, f, d)| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (p, &f.package, &d.container, d.kind, &d.modifiers).hash(&mut h);
@@ -873,7 +896,16 @@ fn names_and_usages(
         .iter()
         .map(|(_, o)| (path.to_path_buf(), *o))
         .collect();
-    let names: Vec<String> = targets.iter().map(|((_, n), _)| n.clone()).collect();
+    // every spelling the search reads files for (a Java setter is also a Kotlin property's), not
+    // only the declared one: a new file that spells just one of them changes the count
+    let mut names: Vec<String> = s
+        .resolve(texts, cache, |r| r.names_of(&decls))
+        .into_iter()
+        .flatten()
+        .chain(targets.iter().map(|((_, n), _)| n.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
     let mut usages: Usages = targets
         .iter()
         .map(|(k, _)| (k.clone(), Vec::new()))
@@ -941,6 +973,15 @@ fn still_valid(s: &State, path: &Path, k: &Kept, texts: &Texts) -> Option<u64> {
                     .get(&d.name)
                     .is_some_and(|g| *g != digest(&index, &d.name))
                 {
+                    return None;
+                }
+                // a getter or setter is also the other language's property: a name this file
+                // spells as that property (`p.foo` for `getFoo`) may mean it now
+                if crate::accessors::property_spellings(&d.name).iter().any(|n| {
+                    k.words
+                        .get(n)
+                        .is_some_and(|g| *g != digest(&index, n))
+                }) {
                     return None;
                 }
             }
@@ -1598,6 +1639,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_kept_count_of_a_java_setter_follows_a_file_that_spells_only_the_kotlin_property() {
+        // r5 #8: the count was kept while a new `p.count = 1` (no `setCount` in the file) came
+        let (j, u, v) = ("/p/Prefs.java", "/p/U.kt", "/p/V.kt");
+        let java = "package a;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n";
+        let (shared, mut open) = project(&[(j, java), (u, "package a\nfun holder(): Prefs = Prefs()\n")]);
+        let s = State::new(shared.clone(), None, Default::default());
+        let key = (Some("Prefs".to_string()), "setCount".to_string());
+        let writes = |s: &State, open: &HashMap<PathBuf, Arc<str>>| pass(s, j, 1, open).usages[&key].len();
+        assert_eq!(writes(&s, &open), 0);
+        // the file names neither the class nor a Java accessor: only `count`
+        change(&shared, &mut open, v, "package a\nfun yy() { holder().count = 1 }\n");
+        assert_eq!(writes(&s, &open), 1, "the new file's write");
+        shared.change(move |i| i.remove(Path::new(v)));
+        shared.settle();
+        open.remove(Path::new(v));
+        assert_eq!(writes(&s, &open), 0, "and gone again");
+    }
+
+    #[test]
+    fn find_usages_of_a_getter_and_setter_lists_each_place_once_and_not_another_property() {
+        // r5 #7: one `prefs.count++` means both accessors
+        let prefs = "package a;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n";
+        let other = "package a\nclass Other {\n    var count = 0\n}\n";
+        let sync = "package a\nclass Sync(val prefs: Prefs, val o: Other) {\n    fun run() {\n        prefs.count++\n        prefs.getCount()\n        prefs.setCount(1)\n        o.count = 2\n    }\n}\n";
+        let (dir, shared, words) = disk_project(
+            "pair",
+            &[("Prefs.java", prefs), ("Other.kt", other), ("Sync.kt", sync)],
+        );
+        let mut x = Xref::start_with(shared, None, words);
+        let targets = vec![
+            (dir.join("Prefs.java"), prefs.find("getCount").unwrap()),
+            (dir.join("Prefs.java"), prefs.find("setCount").unwrap()),
+        ];
+        let (tx, rx) = channel();
+        x.find_usages_of("find", targets, HashMap::new(), dir.clone(), move |f| {
+            let _ = tx.send(f);
+        });
+        let found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let got: Vec<(String, usize)> = found
+            .iter()
+            .map(|f| (f.path.file_name().unwrap().to_string_lossy().into_owned(), f.line))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            got,
+            [
+                ("Prefs.java".to_string(), 3),
+                ("Prefs.java".to_string(), 4),
+                ("Sync.kt".to_string(), 4),
+                ("Sync.kt".to_string(), 5),
+                ("Sync.kt".to_string(), 6),
+            ]
+        );
+    }
+
     /// The declarations of `text` as a tab passes them.
     fn targets_of(path: &str, text: &str) -> Vec<((Option<String>, String), usize)> {
         crate::kotlin::scan_file(Path::new(path), text)
@@ -2135,7 +2232,8 @@ mod tests {
 
     /// The word index and Find usages on a real project, read-only:
     /// `DROID_LITE_BUDGET_PROJECT=<dir> DROID_LITE_BUDGET_FILE=<file under it>
-    /// DROID_LITE_BUDGET_DECL=<name> DROID_LITE_BUDGET_CACHE=<folder>`. Prints the first build,
+    /// DROID_LITE_BUDGET_DECL=<name> DROID_LITE_BUDGET_CACHE=<existing folder, where the
+    /// test makes and removes its own>`. Prints the first build,
     /// the reopen from the saved copy, the index size and each Find usages hit with its tag.
     #[test]
     #[ignore]
@@ -2144,8 +2242,13 @@ mod tests {
         let root = PathBuf::from(var("DROID_LITE_BUDGET_PROJECT"));
         let file = root.join(var("DROID_LITE_BUDGET_FILE"));
         let decl = var("DROID_LITE_BUDGET_DECL");
-        let cache = PathBuf::from(var("DROID_LITE_BUDGET_CACHE"));
-        let _ = std::fs::remove_dir_all(&cache);
+        // a folder this test makes and removes: the variable names where to make it, never a
+        // folder that may hold something else
+        let cache = PathBuf::from(var("DROID_LITE_BUDGET_CACHE")).join(format!(
+            "droid-lite-budget-{}",
+            std::process::id()
+        ));
+        assert!(!cache.exists(), "{} exists already", cache.display());
         let t = Instant::now();
         let project = crate::project::Project::open(&root);
         let index = Index::build(&project.files);
@@ -2339,11 +2442,13 @@ mod tests {
         let files = vec![dir.join("A.kt"), dir.join("V.kt")];
         let s = State::new(shared, None, words.clone());
         let (tx, rx) = channel();
+        let (release, released) = channel::<()>();
         let w = words.clone();
+        // held until the search is back (a regression waits for the timeout)
         let holder = std::thread::spawn(move || {
             let g = w.lock();
             tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(1500));
+            let _ = released.recv_timeout(Duration::from_secs(10));
             drop(g);
         });
         rx.recv().unwrap();
@@ -2351,11 +2456,12 @@ mod tests {
         let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
         let status = words.status();
         let took = t.elapsed();
+        release.send(()).unwrap();
         holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, ["V.kt"]);
         assert_eq!(status, None);
-        assert!(took < Duration::from_millis(1000), "waited {took:?}");
+        assert!(took < Duration::from_secs(5), "waited {took:?}");
     }
 
     #[test]

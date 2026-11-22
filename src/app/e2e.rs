@@ -1007,6 +1007,58 @@ fn e2e_find_references_lists_code_and_xml_not_strings() {
 }
 
 #[test]
+fn e2e_find_references_on_a_two_accessor_use_searches_both_accessors() {
+    // r5 #7: `prefs.count++` calls the Java getter and setter; Find References from it lists the
+    // explicit calls of both, once each place, and not another class's `count`
+    let f = Fixture::new("refsaccessor");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Prefs.java")),
+        "package com.demo.ui;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Other.kt")),
+        "package com.demo.ui\nclass Other {\n    var count = 0\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val prefs: Prefs, val o: Other) {\n    fun run() {\n        prefs.count++\n        prefs.getCount()\n        prefs.setCount(1)\n        o.count = 2\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count++", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    let mut got: Vec<(String, usize)> = h
+        .state()
+        .found
+        .iter()
+        .map(|x| {
+            (
+                x.path.file_name().unwrap().to_string_lossy().into_owned(),
+                x.line,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("Prefs.java".to_string(), 3),
+            ("Prefs.java".to_string(), 4),
+            ("Sync.kt".to_string(), 4),
+            ("Sync.kt".to_string(), 5),
+            ("Sync.kt".to_string(), 6),
+        ]
+    );
+}
+
+#[test]
 fn e2e_android_studio_keymap_from_help_menu() {
     let f = Fixture::new("keymap");
     let mut h = f.harness();
