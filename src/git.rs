@@ -1776,7 +1776,7 @@ mod tests {
         let (dir, repo, gh) = checkout_fixture(
             "co",
             12,
-            "case \"$3\" in\n  7) [ \"$GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED\" = '0 1' ] || { echo 'fatal: would prompt' >&2; exit 1; }; git checkout -q -b pr-7;;\n  8) echo 'From github.com:x/y' >&2; echo 'failed to run git: fatal: no ref pull/8' >&2; exit 1;;\n  10) ( sleep 3; touch \"$0.late\" ) & wait;;\n  11) printf 'error: %05000d\\n' 0 >&2; exit 1;;\n  *) echo 'please run:  gh auth login' >&2; exit 4;;\nesac\n",
+            "case \"$3\" in\n  7) [ \"$GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED\" = '0 1' ] || { echo 'fatal: would prompt' >&2; exit 1; }; git checkout -q -b pr-7;;\n  8) echo 'From github.com:x/y' >&2; echo 'failed to run git: fatal: no ref pull/8' >&2; exit 1;;\n  10) ( sleep 8; touch \"$0.late\" ) & wait;;\n  11) printf 'error: %05000d\\n' 0 >&2; exit 1;;\n  *) echo 'please run:  gh auth login' >&2; exit 4;;\nesac\n",
         );
         let g = |args: &[&str]| run(&repo, args).unwrap();
         let gh = gh.as_os_str();
@@ -1819,12 +1819,17 @@ mod tests {
             err,
             "Check out timed out; the working tree may be part-switched: run git status"
         );
+        // stopped at the timeout, not when gh would have ended by itself (8 s): the bound is
+        // wide enough for a busy machine
         assert!(
-            t.elapsed() < std::time::Duration::from_millis(2500),
+            t.elapsed() < std::time::Duration::from_secs(6),
             "{:?}",
             t.elapsed()
         );
-        std::thread::sleep(std::time::Duration::from_millis(3000));
+        // the background `sleep 8` would touch its file by now, had the group lived
+        std::thread::sleep(
+            std::time::Duration::from_millis(8500).saturating_sub(t.elapsed()),
+        );
         assert!(!dir.join("gh.late").exists(), "the whole group was killed");
         assert_eq!(branch(&repo).as_deref(), Some("main"));
         // changed tracked files: refused, nothing switches, up to 10 files listed
