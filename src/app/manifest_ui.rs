@@ -444,7 +444,8 @@ impl App {
             .iter()
             .find_map(|f| std::fs::read_to_string(module.dir.join(f)).ok())
             .unwrap_or_default();
-        let mut letters = variant.chars();
+        let picked = self.merged_variant();
+        let mut letters = picked.chars();
         let variant: String = letters
             .next()
             .into_iter()
@@ -471,7 +472,7 @@ impl App {
             .manifest_view
             .loaded
             .as_ref()
-            .filter(|l| l.snapshot.result.is_ok());
+            .filter(|l| l.snapshot.complete());
         // Any XML buffer may be a configured manifest source.
         let is_manifest = |tab: &Tab| tab.path.extension().is_some_and(|ext| ext == "xml");
         // The batch is what the snapshot was resolved from (any file name), plus the active tab.

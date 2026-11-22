@@ -100,6 +100,8 @@ pub struct Snapshot {
     /// The merged XML and report of every build the view was resolved through.
     artifacts: Arc<Vec<PathBuf>>,
     outside: Arc<HashMap<PathBuf, Option<SystemTime>>>,
+    /// Every input was read (a Stale result that returned early did not read them all).
+    complete: bool,
 }
 
 /// The freshness data of a snapshot, cheap to move to a worker thread.
@@ -158,6 +160,7 @@ impl Snapshot {
             depth: 0,
             too_deep: false,
             missing_newest: None,
+            partial: false,
             artifacts: Vec::new(),
             cancel,
         };
@@ -185,11 +188,13 @@ impl Snapshot {
                 manifest.sources = resolver.sources.into_values().collect();
                 manifest
             });
+        let result_kind = result.as_ref().map(|_| ()).map_err(|e| *e);
         Self {
             result,
             inputs: Arc::new(resolver.inputs),
             artifacts: Arc::new(resolver.artifacts),
             outside: Arc::new(resolver.outside_inputs),
+            complete: !resolver.partial && matches!(result_kind, Ok(()) | Err(Unavailable::Stale)),
         }
     }
 
@@ -204,6 +209,11 @@ impl Snapshot {
             artifacts: self.artifacts.clone(),
             outside: self.outside.clone(),
         }
+    }
+
+    /// Whether the inputs are all known: loaded, or stale only after everything was read.
+    pub fn complete(&self) -> bool {
+        self.complete
     }
 
     pub fn uses(&self, path: &Path) -> bool {
@@ -490,6 +500,8 @@ struct Resolver<'a> {
     too_deep: bool,
     /// Newest source time of a dependency whose outputs were missing, for its parent.
     missing_newest: Option<SystemTime>,
+    /// A Stale result left before the remaining inputs were visited.
+    partial: bool,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
 }
@@ -597,7 +609,10 @@ impl Resolver<'_> {
                     // A dependency whose report is missing only loses its own links.
                     match self.load(&dependency, module, variant) {
                         Ok(time) => newest = newest.max(time),
-                        Err(Unavailable::Stale) => return Err(Unavailable::Stale),
+                        Err(Unavailable::Stale) => {
+                            self.partial = true;
+                            return Err(Unavailable::Stale);
+                        }
                         Err(_) => newest = newest.max(self.missing_newest.take()),
                     }
                 } else {
@@ -622,6 +637,7 @@ impl Resolver<'_> {
                         && decision.start.is_some()
                         && self.module_src(file)
                     {
+                        self.partial = true;
                         return Err(Unavailable::Stale);
                     }
                     newest = newest.max(stamp);
