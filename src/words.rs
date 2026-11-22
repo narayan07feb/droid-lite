@@ -1430,26 +1430,41 @@ mod tests {
         let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
         first.open(&a, files_a.clone());
         wait(&first, |p| *p == Progress::Ready);
-        // A is held in the thread just before it reads its copy, until B is queued
-        let (entered, at_gate) = channel::<()>();
-        let (release, released) = channel::<()>();
+        // A is held in the thread just before it reads its copy until B is queued; B is held
+        // when it starts, and then none of A's words may be in the index
+        let (entered_a, at_gate_a) = channel::<()>();
+        let (release_a, released_a) = channel::<()>();
+        let (entered_b, at_gate_b) = channel::<()>();
+        let (release_b, released_b) = channel::<()>();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let (entered, released) = (Mutex::new(entered), Mutex::new(released));
+        let gates = Mutex::new((entered_a, released_a, entered_b, released_b));
         let w = WordIndex::new(
             Some(cache),
             Arc::new(move || {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let _ = entered.lock().unwrap().send(());
-                    let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                let g = gates.lock().unwrap();
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let _ = g.0.send(());
+                        let _ = g.1.recv_timeout(Duration::from_secs(20));
+                    }
+                    1 => {
+                        let _ = g.2.send(());
+                        let _ = g.3.recv_timeout(Duration::from_secs(20));
+                    }
+                    _ => {}
                 }
                 false
             }),
         );
         w.open(&a, files_a);
-        at_gate.recv_timeout(Duration::from_secs(20)).expect("A reached the gate");
+        at_gate_a.recv_timeout(Duration::from_secs(20)).expect("A reached its gate");
         w.open(&b, files_b.clone());
-        release.send(()).unwrap();
+        release_a.send(()).unwrap();
+        at_gate_b.recv_timeout(Duration::from_secs(20)).expect("B reached its gate");
+        let leaked = files_of(&w, "alpha");
+        release_b.send(()).unwrap();
         wait(&w, |p| *p == Progress::Ready);
+        assert!(leaked.is_empty(), "A's words were in the index before B: {leaked:?}");
         assert_eq!(files_of(&w, "omega"), [files_b[0].clone()]);
         assert!(
             files_of(&w, "alpha").is_empty(),
@@ -1795,7 +1810,7 @@ mod tests {
     }
 
     /// Puts a checksum that fits at the end of `bytes` (its last 8 bytes are replaced).
-    fn reseal(bytes: &mut Vec<u8>) {
+    fn reseal(bytes: &mut [u8]) {
         let n = bytes.len() - 8;
         let sum = checksum(&bytes[..n]);
         bytes[n..].copy_from_slice(&sum.to_le_bytes());
@@ -2010,7 +2025,7 @@ mod tests {
         let w = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
         w.open(&dir, all);
         wait(&w, |p| *p == Progress::Ready);
-        assert_eq!(files_of(&w, "omega"), [inside.clone()]);
+        assert_eq!(files_of(&w, "omega"), std::slice::from_ref(&inside));
         std::fs::remove_dir_all(&legacy).unwrap();
         w.gone_under(legacy);
         let t = Instant::now();

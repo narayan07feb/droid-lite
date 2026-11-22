@@ -1705,21 +1705,25 @@ mod tests {
 
     #[test]
     fn a_kept_result_follows_a_new_acronym_getter() {
-        // r6 #2: `p.url` on an unknown receiver; `Prefs.getURL()` appears in another file
+        // r6 #2: `p.url` on an unknown receiver; `Prefs` gets a `getURL()` (the class itself was
+        // there before, and the file's own names are in no text of Prefs.java)
         let (t, j) = ("/p/T.kt", "/p/Prefs.java");
-        let kt = "package c\n// Prefs\nclass T {\n    val p = make()\n    fun f() {\n        every { p.url } answers { 1 }\n    }\n}\n";
-        let (shared, mut open) = project(&[(t, kt)]);
+        let kt = "package c\n// Prefs\nclass Zq {\n    val zv = make()\n    fun zf() {\n        every { zv.url } answers { 1 }\n    }\n}\n";
+        let (shared, mut open) = project(&[
+            (t, kt),
+            (j, "package a;\npublic class Prefs {\n    public int getFoo() { return 0; }\n}\n"),
+        ]);
         let s = State::new(shared.clone(), None, Default::default());
         assert_eq!(meaning(&pass(&s, t, 1, &open), &open, t, "url", 1), "-");
         change(
             &shared,
             &mut open,
             j,
-            "package a;\npublic class Prefs {\n    public String getURL() { return null; }\n}\n",
+            "package a;\npublic class Prefs {\n    public int getFoo() { return 0; }\n    public String getURL() { return null; }\n}\n",
         );
         assert_eq!(
             meaning(&pass(&s, t, 1, &open), &open, t, "url", 1),
-            "/p/Prefs.java:3"
+            "/p/Prefs.java:4"
         );
     }
 
