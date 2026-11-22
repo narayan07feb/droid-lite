@@ -111,13 +111,24 @@ pub fn default_accessors(prop: &str) -> (String, String) {
     }
 }
 
+/// The longest word [`java_names_of`] spells acronyms for (a longer one gets its plain names).
+const MAX_WORD: usize = 128;
+/// The most leading capitals of an acronym it tries.
+const MAX_ACRONYM: usize = 16;
+
 /// Every Java method name that is the getter or setter of the Kotlin property `prop`: the names
 /// whose property name ([`java_role`]) is `prop`, so `url` is `getUrl` and `getURL`, `urlString`
 /// is `getUrlString` and `getURLString`; for an `is` property, `isOn` and `setOn`.
 pub fn java_names_of(prop: &str) -> Vec<String> {
+    if prop.len() > MAX_WORD {
+        let c = capitalize(prop);
+        return vec![format!("get{c}"), format!("set{c}")];
+    }
     let chars: Vec<char> = prop.chars().collect();
+    // an acronym starts the name: only its first letters can be in capitals
+    let longest = chars.len().min(MAX_ACRONYM);
     let mut tails: Vec<String> = Vec::new();
-    for k in 1..=chars.len() {
+    for k in 1..=longest {
         let t: String = chars[..k]
             .iter()
             .map(char::to_ascii_uppercase)
@@ -200,6 +211,16 @@ mod tests {
                 assert_eq!(java_role(&n).map(|(_, prop)| prop).as_deref(), Some(p), "{n}");
             }
         }
+    }
+
+    #[test]
+    fn the_java_names_of_a_very_long_word_cost_next_to_nothing_and_a_real_acronym_still_matches() {
+        let t = std::time::Instant::now();
+        let long = "a".repeat(64 * 1024);
+        let names = java_names_of(&long);
+        assert!(names.len() <= 4, "{} names", names.len());
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(java_names_of("urlString").contains(&"getURLString".to_string()));
     }
 
     #[test]

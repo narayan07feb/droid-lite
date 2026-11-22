@@ -1769,22 +1769,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.is_some());
         assert!(asked.get() >= 4, "asked {} times for {} files", asked.get(), paths.len());
-        // and a stop asked for ends it
+        // and a stop that comes after the first empty batch ends it there
         let (dir, shared, words) = disk_project("sparse2", &refs);
         let s = State::new(shared, None, words);
         let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
         let a = dir.join("A.kt");
+        let asked = std::cell::Cell::new(0usize);
+        let stop_after_first_batch = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 2
+        };
         let stopped = uses_in_files(
             &s,
             &Texts::new(HashMap::new()),
             &Cache::default(),
-            &|| true,
+            &stop_after_first_batch,
             &paths,
             &[(a, at)],
             |_, _, _, _, _| {},
         );
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(stopped.is_none());
+        assert!(stopped.is_none(), "the search was stopped");
+        assert_eq!(asked.get(), 2, "at the first batch's end: no more work was done");
     }
 
     #[test]
@@ -2167,7 +2173,8 @@ mod tests {
         let (dir, u, v, s) = spell_project("same-time", before, true);
         assert_eq!(pass_u(&s, &dir, &u, "package a\nclass A\n"), 0);
         // V now uses A, with the same size and modification time on disk
-        let time = std::fs::metadata(&v).unwrap().modified().unwrap();
+        let was = crate::project::stamp(&std::fs::metadata(&v).unwrap());
+        let time = was.1.unwrap();
         let after = "package a\nfun yy(x: A)   = 2\n";
         assert_eq!(after.len(), before.len());
         std::fs::write(&v, after).unwrap();
@@ -2175,6 +2182,12 @@ mod tests {
         f.set_modified(time).unwrap();
         drop(f);
         assert_eq!(std::fs::metadata(&v).unwrap().modified().unwrap(), time);
+        // a disk whose change time did not move between the two writes cannot show the edit:
+        // the explicit stamps of `a_stamp_that_differs_only_in_ctime_is_not_the_same_file` cover it
+        if crate::project::stamp(&std::fs::metadata(&v).unwrap()) == was {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         let found = pass_u(&s, &dir, &u, "package a\nclass A\n// 1\n");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, 1);

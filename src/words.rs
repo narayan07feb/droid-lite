@@ -199,11 +199,13 @@ impl Words {
     }
 
     /// How many words no file spells any more.
+    #[cfg(test)]
     fn dead(&self) -> usize {
         self.refs.iter().filter(|&&r| r == 0).count()
     }
 
     /// Drops the words no file spells any more (their ids are given again from 0).
+    #[cfg(test)]
     fn compact(&mut self) {
         let mut map = vec![u32::MAX; self.names.len()];
         let (mut names, mut refs) = (Vec::new(), Vec::new());
@@ -376,6 +378,12 @@ struct Shared {
     progress: Mutex<Option<Progress>>,
     /// Counts opened projects: words read for an older one are dropped.
     project: AtomicU64,
+    /// Saved copies the index thread tried to read (tests count them).
+    #[cfg(test)]
+    restores: AtomicU64,
+    /// The most files put in at once (tests bound it).
+    #[cfg(test)]
+    max_batch: AtomicU64,
 }
 
 #[derive(Default)]
@@ -682,8 +690,9 @@ fn run(
     let mut queue = Queue::default();
     // the project whose saved copy was not read because memory was critical at its open, and
     // what was reported meanwhile: the copy is read once memory is not critical
-    let mut retry: Option<(PathBuf, Vec<PathBuf>)> = None;
-    let mut reported: Vec<PathBuf> = Vec::new();
+    // (the project's files as they are now: reports and deletions are applied to them in order)
+    let mut retry: Option<(PathBuf, std::collections::BTreeSet<PathBuf>)> = None;
+    let mut reported: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut total = 0;
     let mut project = 0;
     let mut dirty = false;
@@ -725,11 +734,13 @@ fn run(
                 // this answer is the first chunk's: a critical one is asked again, and the
                 // reading waits until that says it is not (an older poll never counts)
                 checked = if crit { Instant::now() - MEMORY_CHECK } else { Instant::now() };
-                retry = (crit && dir.is_some()).then(|| (r.clone(), files.clone()));
+                retry = (crit && dir.is_some()).then(|| (r.clone(), files.iter().cloned().collect()));
                 reported.clear();
                 let kept = if crit {
                     None
                 } else {
+                    #[cfg(test)]
+                    shared.restores.fetch_add(1, Ordering::SeqCst);
                     dir.as_deref().and_then(|d| load_copy(d, &r, &files))
                 };
                 let (words, left, trimmed) =
@@ -759,7 +770,8 @@ fn run(
             }
             Some(Msg::Changed(paths)) => {
                 if root.is_some() {
-                    if retry.is_some() {
+                    if let Some((_, files)) = retry.as_mut() {
+                        files.extend(paths.iter().cloned());
                         reported.extend(paths.iter().cloned());
                     }
                     queue.report(paths);
@@ -774,6 +786,10 @@ fn run(
                     let dirs: std::collections::HashSet<PathBuf> = dirs.into_iter().collect();
                     let under = |p: &PathBuf| p.ancestors().any(|a| dirs.contains(a));
                     queue.remove_where(under);
+                    if let Some((_, files)) = retry.as_mut() {
+                        files.retain(|p| !under(p));
+                        reported.retain(|p| !under(p));
+                    }
                     let mut i = shared.lock();
                     let gone: Vec<PathBuf> = i
                         .words
@@ -832,7 +848,12 @@ fn run(
         }
         // memory is not critical now: the saved copy skipped at the open is read after all
         if let Some((r, files)) = retry.take()
-            && let Some((words, left, trimmed)) = dir.as_deref().and_then(|d| load_copy(d, &r, &files))
+            && let Some((words, left, trimmed)) = {
+                #[cfg(test)]
+                shared.restores.fetch_add(1, Ordering::SeqCst);
+                let files: Vec<PathBuf> = files.into_iter().collect();
+                dir.as_deref().and_then(|d| load_copy(d, &r, &files))
+            }
         {
             let mut i = shared.lock();
             if !shared.is(project) {
@@ -842,7 +863,7 @@ fn run(
             drop(i);
             drop(old);
             queue = Queue::new(left);
-            queue.report(std::mem::take(&mut reported));
+            queue.report(reported.drain().collect());
             total = queue.len();
             building = total > 0;
             shared.set_progress_if(
@@ -892,6 +913,7 @@ fn run(
         #[cfg(test)]
         {
             i.read += batch.len();
+            shared.max_batch.fetch_max(batch.len() as u64, Ordering::SeqCst);
         }
         i.words.put_batch(&batch);
         held(t);
@@ -929,8 +951,8 @@ fn load_copy(dir: &Path, root: &Path, files: &[PathBuf]) -> Option<(Words, Vec<P
     let others = saved_of(dir, root).into_iter().filter(|f| *f != exact);
     let (used, (_, _, mut words)) = std::iter::once(exact.clone())
         .chain(others)
-        .filter_map(|f| Some((f.clone(), load(&f)?)))
-        .find(|(_, (r, _, _))| r == root)?;
+        .filter_map(|f| Some((f.clone(), load_for(&f, root)?)))
+        .next()?;
     // used now: pruning by age counts from the last use (a clean reopen writes no new copy)
     if let Ok(f) = std::fs::File::options().write(true).open(&used) {
         let _ = f.set_modified(SystemTime::now());
@@ -975,24 +997,26 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
     // under the lock only the shared words are copied; the size, the encoding and its checksum
     // are worked out after it is let go
     let snap = {
-        let mut i = shared.lock();
+        let i = shared.lock();
         if !shared.is(project) {
             return;
         }
         let t = Instant::now();
-        if i.words.dead() * 4 > i.words.names.len() {
-            i.words.compact();
-        }
         let snap = i.words.snapshot();
         held(t);
         snap
     };
+    // the dead words of the copy go out of it, here and not under the lock
+    let mut snap = snap;
+    if snap.dead() * 4 > snap.names.len() {
+        snap.compact();
+    }
     let size = snap.encoded_len(root, &head);
     if size as u64 > max {
         eprintln!("droid-lite: the word index is too big to save ({size} bytes)");
         return;
     }
-    let bytes = snap.encode(root, &head);
+    let bytes = snap.encode_sized(root, &head, size);
     if let Err(e) = write_file(&file, &bytes) {
         eprintln!("droid-lite: the word index was not saved: {e}");
         return;
@@ -1081,10 +1105,18 @@ pub fn save(file: &Path, root: &Path, head: &str, words: &mut Words) -> std::io:
     write_file(file, &words.snapshot().encode(root, head))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of a snapshot to work out its encoded size (tests bound them).
+    static SIZE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The words of an index copied for saving: only what is shared (the lock is let go before the
 /// size is worked out or anything is encoded).
 struct Snapshot {
     names: Vec<Arc<str>>,
+    /// How many files spell each word (as in [`Words`]).
+    refs: Vec<u32>,
     files: Vec<FileWords>,
 }
 
@@ -1093,14 +1125,40 @@ impl Words {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             names: self.names.clone(),
+            refs: self.refs.clone(),
             files: self.files.iter().flatten().cloned().collect(),
         }
     }
 }
 
 impl Snapshot {
+    /// Drops the words no file spells (their ids are given again from 0): the copy only, the
+    /// live index is not touched, so this runs without its lock.
+    fn compact(&mut self) {
+        let mut map = vec![u32::MAX; self.names.len()];
+        let mut names = Vec::new();
+        for (old, (n, r)) in self.names.iter().zip(&self.refs).enumerate() {
+            if *r > 0 {
+                map[old] = names.len() as u32;
+                names.push(n.clone());
+            }
+        }
+        for f in &mut self.files {
+            f.words = f.words.iter().map(|&w| map[w as usize]).collect();
+        }
+        self.refs = vec![1; names.len()];
+        self.names = names;
+    }
+
+    /// How many words no file spells.
+    fn dead(&self) -> usize {
+        self.refs.iter().filter(|&&r| r == 0).count()
+    }
+
     /// How many bytes [`Snapshot::encode`] gives.
     fn encoded_len(&self, root: &Path, head: &str) -> usize {
+        #[cfg(test)]
+        SIZE_WALKS.with(|n| n.set(n.get() + 1));
         let var = |mut v: u32| {
             let mut n = 1;
             while v >= 0x80 {
@@ -1137,8 +1195,14 @@ impl Snapshot {
     }
 
     /// The snapshot of `root` at `head` as a saved index, ending in a checksum of the rest.
+    #[cfg(test)]
     fn encode(&self, root: &Path, head: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.encoded_len(root, head));
+        self.encode_sized(root, head, self.encoded_len(root, head))
+    }
+
+    /// [`Snapshot::encode`] with its size already worked out (`len`).
+    fn encode_sized(&self, root: &Path, head: &str, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
         out.extend_from_slice(MAGIC);
         put_u32(&mut out, FORMAT);
         put_str(&mut out, &root.to_string_lossy());
@@ -1206,6 +1270,7 @@ fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// A saved index: its project root, its commit and the words; `None` when the file is missing,
 /// of another format or cut short.
+#[cfg(test)]
 pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
     load_within(file, MAX_COPY)
 }
@@ -1227,13 +1292,25 @@ fn read_within(r: impl Read, max: u64) -> Option<Vec<u8>> {
 const DECODED_BUDGET: u64 = 256 << 20;
 
 /// [`load`] reading at most `max` bytes: a file past it is not read at all.
+#[cfg(test)]
 fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
-    load_budgeted(file, max, DECODED_BUDGET)
+    load_budgeted(file, max, DECODED_BUDGET, None)
+}
+
+/// [`load`] of a copy of `root` only: another project's copy is refused after its header, before
+/// any record is decoded.
+fn load_for(file: &Path, root: &Path) -> Option<(PathBuf, String, Words)> {
+    load_budgeted(file, MAX_COPY, DECODED_BUDGET, Some(root))
 }
 
 /// [`load_within`] decoding to at most `budget` bytes of memory, counted before each record is
 /// allocated.
-fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String, Words)> {
+fn load_budgeted(
+    file: &Path,
+    max: u64,
+    budget: u64,
+    expect: Option<&Path>,
+) -> Option<(PathBuf, String, Words)> {
     let f = std::fs::File::open(file).ok()?;
     if f.metadata().ok()?.len() > max {
         return None;
@@ -1245,6 +1322,7 @@ fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String,
         used = used.saturating_add(n as u64);
         (used <= budget).then_some(())
     };
+    spend(0)?;
     let (body, sum) = bytes.split_at(bytes.len().checked_sub(8)?);
     if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
         return None;
@@ -1253,8 +1331,15 @@ fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String,
     if r.take(8)? != MAGIC || r.u32()? != FORMAT {
         return None;
     }
-    let root = PathBuf::from(r.str()?);
-    let head = r.str()?.to_string();
+    // the header: a root path or a commit that is not one is no copy of ours, and another
+    // project's copy is left after this, before a word or file of it is decoded
+    let root = r.str()?;
+    let head = r.str()?;
+    if root.len() > 4096 || head.len() > 256 || expect.is_some_and(|e| e != Path::new(root)) {
+        return None;
+    }
+    spend(root.len() + head.len())?;
+    let (root, head) = (PathBuf::from(root), head.to_string());
     let mut w = Words::default();
     // a count is a promise of that many records of 4 bytes at least: none past the bytes left
     let names = r.u32()? as usize;
@@ -1263,7 +1348,8 @@ fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String,
     }
     for k in 0..names {
         let n = r.str()?;
-        spend(n.len() * 2 + 48)?;
+        // (the word is held three times at the most: the map's key, the list, the shared one)
+        spend(n.len() * 3 + 64)?;
         w.intern(n);
         // a word twice would shift every id after it
         if w.names.len() != k + 1 {
@@ -1278,7 +1364,8 @@ fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String,
     let mut seen = std::collections::HashSet::new();
     for _ in 0..files {
         let path = PathBuf::from(r.str()?);
-        spend(path.as_os_str().len() * 2 + 160)?;
+        // (the path is held four times at the most: here, the set, the record, its index key)
+        spend(path.as_os_str().len() * 4 + 200)?;
         if !seen.insert(path.clone()) {
             return None; // a file twice
         }
@@ -1309,7 +1396,8 @@ fn load_budgeted(file: &Path, max: u64, budget: u64) -> Option<(PathBuf, String,
         if n > r.left() || n > w.names.len() {
             return None;
         }
-        spend(n * 4)?;
+        // (the ids are made, then copied into the shared list: twice at the peak)
+        spend(n * 8)?;
         let mut ids = Vec::with_capacity(n);
         let mut last = 0u32;
         for k in 0..n {
@@ -2268,10 +2356,14 @@ mod tests {
         w.open(&dir, files.clone());
         wait(&w, |p| matches!(p, Progress::Paused { .. }));
         let restored = w.lock().words().stamp(&files[0]).is_some();
+        let tried = w.shared.restores.load(Ordering::SeqCst);
         critical.store(false, Ordering::SeqCst);
         wait(&w, |p| *p == Progress::Ready);
+        let tried_after = w.shared.restores.load(Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!restored, "nothing of the saved copy was decoded");
+        assert_eq!(tried, 0, "the loader was not called while memory was critical");
+        assert_eq!(tried_after, 1, "and was called once it cleared");
     }
 
     #[test]
@@ -2601,24 +2693,141 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_would_decode_past_the_memory_budget_is_not_restored() {
-        // r10 #2: bytes are not the only memory a copy takes
-        let bytes = crafted_files(&["a", "b", "c"], &[("/p/A.kt", 3, &[0, 1, 1]), ("/p/B.kt", 1, &[2])]);
+    fn a_copy_that_would_decode_past_a_fixed_memory_budget_is_not_restored() {
+        // r10 #2, r11 #1: each kind of memory is charged, by hand-written numbers (not the loader's)
         let dir = std::env::temp_dir().join(format!("dl-words-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("x.words");
-        std::fs::write(&file, &bytes).unwrap();
-        let least = (0..20_000u64)
-            .find(|&b| load_budgeted(&file, u64::MAX, b).is_some())
-            .expect("some budget takes it");
-        let ok = load_budgeted(&file, u64::MAX, least).is_some();
-        let one_less = load_budgeted(&file, u64::MAX, least - 1).is_some();
-        let normal = load(&file).is_some();
+        let load_with = |bytes: &[u8], budget: u64, expect: Option<&Path>| {
+            std::fs::write(&file, bytes).unwrap();
+            load_budgeted(&file, u64::MAX, budget, expect).is_some()
+        };
+        let long = "d".repeat(100);
+        let (p0, p1) = (format!("/p/a{long}"), format!("/p/b{long}"));
+        let names = ["alpha", "beta", "gamma"];
+        let bytes = crafted_files(&names, &[(&p0, 3, &[0, 1, 1]), (&p1, 1, &[2])]);
+        // the bytes, the root and the commit, each word three times with 64 over, each path four
+        // times with 200 over, each id eight bytes
+        let words: u64 = names.iter().map(|n| n.len() as u64 * 3 + 64).sum();
+        let paths: u64 = [&p0, &p1].iter().map(|p| p.len() as u64 * 4 + 200).sum();
+        let want = bytes.len() as u64 + "/p".len() as u64 + "abc".len() as u64 + words + paths + 4 * 8;
+        let at_want = load_with(&bytes, want, None);
+        let one_less = load_with(&bytes, want - 1, None);
+        // a root of 1 MiB with no record at all, and another project's copy
+        let big_root = format!("/{}", "r".repeat(1 << 20));
+        let mut header = Vec::new();
+        header.extend_from_slice(MAGIC);
+        put_u32(&mut header, FORMAT);
+        put_str(&mut header, &big_root);
+        put_str(&mut header, "abc");
+        put_u32(&mut header, 0);
+        put_u32(&mut header, 0);
+        header.extend_from_slice(&[0; 8]);
+        reseal(&mut header);
+        let results = (
+            at_want,
+            one_less,
+            load_with(&header, 64 << 20, None),
+            load_with(&bytes, 64 << 20, Some(Path::new("/other"))),
+            load_with(&bytes, 64 << 20, Some(Path::new("/p"))),
+        );
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(least > bytes.len() as u64, "the bytes read count: {least}");
-        assert!(ok && !one_less, "the budget is exact at {least}");
-        assert!(normal, "the usual budget takes a small copy");
+        assert_eq!(
+            results,
+            (true, false, false, false, true),
+            "exact at {want}; a 1 MiB root; another project's copy"
+        );
+    }
+
+    #[test]
+    fn a_stamp_that_differs_only_in_ctime_is_not_the_same_file() {
+        // r11 #6: explicit stamps for the same-size rewrite that keeps size, inode and mtime
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 0);
+        let mut w = Words::default();
+        w.set(Path::new("/p/A.kt"), Some((10, Some(t), [5, 100, 0])), true, "alpha");
+        let ids = w.ids_of(&["alpha".to_string(), "beta".to_string()]);
+        let same = (10, Some(t), [5, 100, 0]);
+        let ctime_moved = (10, Some(t), [5, 101, 0]);
+        assert_eq!(w.spells(Path::new("/p/A.kt"), &same, &ids), Some(true));
+        assert_eq!(w.spells(Path::new("/p/A.kt"), &ctime_moved, &ids), None);
+    }
+
+    #[test]
+    fn the_worker_puts_in_no_more_than_64_files_at_once() {
+        // r11 #6: 300 files, so a larger chunk would show
+        let (dir, files) = old_files("chunk64", 300);
+        let w = WordIndex::new(None, Arc::new(|| false));
+        w.open(&dir, files);
+        wait(&w, |p| *p == Progress::Ready);
+        let most = w.shared.max_batch.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(most, 64);
+    }
+
+    #[test]
+    fn a_save_compacts_its_copy_and_leaves_the_live_index_alone_and_sizes_it_once() {
+        // r11 #4: the lock is held for the copy of the shared words, nothing more
+        let dir = std::env::temp_dir().join(format!("dl-words-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Path::new("/p");
+        let shared = Shared::default();
+        let project = shared.begin(Some(Progress::Ready));
+        {
+            let mut i = shared.lock();
+            let gone: String = (0..40).map(|k| format!("gone{k} ")).collect();
+            i.words.set(Path::new("/p/A.kt"), None, true, &gone);
+            i.words.set(Path::new("/p/A.kt"), None, true, "kept0 kept1 kept2");
+        }
+        SIZE_WALKS.with(|n| n.set(0));
+        save_copy(Some(&dir), root, &shared, project);
+        let walks = SIZE_WALKS.with(|n| n.get());
+        let live = shared.lock().words.names.len();
+        let (_, _, back) = load(&cache_file(&dir, root, "")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.names.len(), 3, "the copy has no dead word");
+        assert_eq!(live, 43, "the live index was not remapped under the lock");
+        assert_eq!(walks, 1, "the size is worked out once");
+    }
+
+    #[test]
+    fn a_paused_restore_applies_deletions_and_new_files_in_order() {
+        // r11 #3: legacy/ is deleted and legacy/New.kt made while the reopen waits for memory
+        let (dir, files) = old_files("paused-order", 2);
+        let legacy = dir.join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let old_file = legacy.join("Old.kt");
+        std::fs::write(&old_file, "val oldwordx = 1\n").unwrap();
+        old(&old_file);
+        let mut all = files.clone();
+        all.push(old_file.clone());
+        let cache = dir.join("cache");
+        let first = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        first.open(&dir, all.clone());
+        wait(&first, |p| *p == Progress::Ready);
+        drop(first);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(Some(cache), Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, all);
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        std::fs::remove_dir_all(&legacy).unwrap();
+        w.gone_under(vec![legacy.clone()]);
+        std::fs::create_dir_all(&legacy).unwrap();
+        let new_file = legacy.join("New.kt");
+        std::fs::write(&new_file, "val newwordx = 1\n").unwrap();
+        old(&new_file);
+        w.changed(vec![new_file.clone()]);
+        w.changed(vec![new_file.clone()]);
+        // (the last report is taken once the total says so)
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        critical.store(false, Ordering::SeqCst);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let (new_in, old_in) = (files_of(&w, "newwordx").len(), files_of(&w, "oldwordx").len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((new_in, old_in), (1, 0), "the new file, not the deleted one");
+        assert_eq!(read, 1, "only the new file was read");
     }
 
     #[test]
