@@ -2312,6 +2312,12 @@ mod tests {
         let s = State::new(shared, None, words.clone());
         let project = words.project();
         words.open(&dir.join("other"), Vec::new());
+        // the index thread swaps the words; wait for it
+        let t = Instant::now();
+        while words.progress() != crate::words::Progress::Ready && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(words.progress(), crate::words::Progress::Ready);
         let v = dir.join("A.kt");
         let (st, trusted) = stamp(&v).unwrap();
         keep_words(&s, project, &v, st, trusted, "package a\nclass A\n");
