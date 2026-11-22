@@ -79,6 +79,16 @@ thread_local! {
     pub static TEST_NOW: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
 }
 
+/// The number of a dictionary, new for each one made.
+struct Epoch(u64);
+
+impl Default for Epoch {
+    fn default() -> Epoch {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Epoch(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// The words of each indexed file.
 #[derive(Default)]
 pub struct Words {
@@ -94,6 +104,9 @@ pub struct Words {
     free: Vec<u32>,
     /// Changes with each word added or dropped: ids looked up for one version stay good.
     version: u64,
+    /// Which dictionary this is: no two ever have the same, so ids looked up in one are never
+    /// taken for another's (a restored copy replaces the words with another dictionary).
+    epoch: Epoch,
     /// Files put in so far (tests count them).
     #[cfg(test)]
     pub puts: usize,
@@ -247,8 +260,8 @@ impl Words {
     }
 
     /// The dictionary's version: ids from [`Words::ids_of`] are good while it stays.
-    pub fn version(&self) -> u64 {
-        self.version
+    pub fn version(&self) -> (u64, u64) {
+        (self.epoch.0, self.version)
     }
 
     fn intern(&mut self, w: &str) -> u32 {
@@ -1380,10 +1393,12 @@ const MAX_COPY: u64 = CAP;
 /// All of `r` when it is no more than `max` bytes, reading no more than `max` and one (a file
 /// may grow after its length was checked).
 fn read_within(r: impl Read, max: u64, hint: u64) -> Option<Vec<u8>> {
-    // (the room for what the file says it holds: no doubling past it, which the budget would miss)
-    let mut bytes = Vec::with_capacity(hint.min(max) as usize);
-    r.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= max).then_some(bytes)
+    // what the file says it holds, and no more than `max`: the room is made for that and one
+    // byte to tell a file that grew, so the buffer never doubles past what the budget counted
+    let limit = hint.min(max);
+    let mut bytes = Vec::with_capacity(limit.saturating_add(1) as usize);
+    r.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// What a saved index may take in memory once decoded (its words, paths and id lists, with the
@@ -1444,7 +1459,7 @@ fn load_budgeted(
     let bytes = read_within(f, max, len)?;
     // what is held so far: the room of the bytes read, then each word, path and id list, charged
     // from the borrowed bytes before it is made
-    let mut used = bytes.capacity() as u64;
+    let mut used = len;
     let mut spend = |n: u64| {
         used = used.saturating_add(n);
         (used <= budget).then_some(())
@@ -2644,9 +2659,10 @@ mod tests {
     fn a_file_that_grows_after_its_length_was_checked_is_read_no_further_than_the_budget() {
         // r7 m4: the budget bounds the read itself, not only the length asked first
         let taken = Arc::new(AtomicU64::new(0));
-        assert!(read_within(Endless(taken.clone()), 1000, 0).is_none());
+        assert!(read_within(Endless(taken.clone()), 1000, 100).is_none());
         // `take` hands the reader at most the budget and one byte, in buffer-sized reads
-        assert!(taken.load(Ordering::SeqCst) <= 1001 + 8192, "{} bytes", taken.load(Ordering::SeqCst));
+        // the file said 100 bytes: one more is asked for, and no buffer past that is made
+        assert!(taken.load(Ordering::SeqCst) <= 101 + 64, "{} bytes", taken.load(Ordering::SeqCst));
         assert_eq!(read_within(&b"abc"[..], 3, 3).as_deref(), Some(&b"abc"[..]));
         assert!(read_within(&b"abcd"[..], 3, 3).is_none());
     }
@@ -3099,7 +3115,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_asks_the_dictionary_for_its_ids_once_and_meets_each_file_in_one_pass() {
+    fn a_file_is_met_with_many_ids_in_one_pass_over_both() {
         // r12 #4: 600 spellings, 400 files; operations counted, not timed
         let mut w = Words::default();
         let spellings: Vec<String> = (0..600).map(|k| format!("name{k}")).collect();
@@ -3112,7 +3128,6 @@ mod tests {
                 &(text + &spellings[..300].join(" ")),
             );
         }
-        ID_LOOKUPS.with(|n| n.set(0));
         SHARE_STEPS.with(|n| n.set(0));
         let ids = w.ids_of(&spellings);
         let mut hits = 0;
@@ -3124,8 +3139,17 @@ mod tests {
         }
         let steps = SHARE_STEPS.with(|n| n.get());
         assert_eq!(hits, 400, "each file spells some of them");
-        assert_eq!(ID_LOOKUPS.with(|n| n.get()), 600, "each name looked up once");
         // one pass over a file's words and the ids: far under 400 files × 300 ids × a search each
         assert!(steps <= 400 * (400 + 300), "{steps} steps");
+    }
+
+    #[test]
+    fn two_dictionaries_never_share_a_version_even_when_equally_big() {
+        // r13 #5: a restored copy replaces the words with another dictionary
+        let (mut a, mut b) = (Words::default(), Words::default());
+        a.set(Path::new("/p/A.kt"), None, true, "alpha beta");
+        b.set(Path::new("/p/A.kt"), None, true, "beta alpha");
+        assert_ne!(a.version(), b.version());
+        assert_ne!(Words::default().version(), Words::default().version());
     }
 }

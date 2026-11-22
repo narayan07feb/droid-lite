@@ -1190,6 +1190,12 @@ pub struct Texts {
 
 #[cfg(test)]
 thread_local! {
+    /// Full scans of a body for a name that is not one plain word (tests bound them).
+    pub static BODY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Walks of a file's tokens for the names to look for ([`FileInfo::name_ranges`]).
     pub static NAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1789,25 +1795,46 @@ impl<'a> Resolver<'a> {
             if found.is_empty() || args.is_none() && no_field && !reference {
                 let v = self.accessor_members(&c, &members, name, args, t);
                 if !v.is_empty() {
-                    // the nearest getter and the nearest setter count
-                    let had: Vec<bool> = accessors.iter().map(|(s, _)| *s).collect();
-                    for (set, r) in v {
-                        if !had.contains(&set) {
-                            accessors.push((set, r));
-                        }
-                    }
+                    accessors.extend(v);
                     continue;
                 }
             }
-            // a member of that name above the class with accessors does not replace them
-            if accessors.is_empty()
+            // a method of that name above the class with accessors does not replace them, but a
+            // real field does: a member beats a synthetic property, wherever in the hierarchy
+            if (accessors.is_empty() || args.is_none() && !no_field)
                 && let Some(v) = pick(found, args)
             {
                 return v;
             }
         }
-        accessors.sort_by_key(|(set, _)| *set);
-        accessors.into_iter().map(|(_, r)| r).collect()
+        self.pair_accessors(accessors)
+    }
+
+    /// kotlinc's choice among the Java accessors found for one property (its
+    /// `JavaSyntheticPropertiesScope`), for both directions of the search: the getter nearest the
+    /// receiver, then the setter named exactly as that getter says (`getURL` gives `setURL`, so
+    /// a child's `setUrl` is another method; `isEnabled` gives `setEnabled`), the nearest of
+    /// that name. Getters come first.
+    fn pair_accessors(&self, found: Vec<(bool, DeclRef)>) -> Vec<DeclRef> {
+        let name_of = |r: &DeclRef| self.decl(r).map(|(f, i)| f.syms.decls[i].name.clone());
+        let getter = found.iter().find(|(set, _)| !set).map(|(_, r)| r.clone());
+        // (a Kotlin property's accessors are the one declaration: no name to match)
+        let want = getter
+            .as_ref()
+            .filter(|r| self.decl(r).is_some_and(|(f, _)| f.java))
+            .and_then(name_of)
+            .map(|g| {
+                let tail = g.strip_prefix("is").or(g.strip_prefix("get")).unwrap_or(&g);
+                format!("set{tail}")
+            });
+        let mut out: Vec<DeclRef> = getter.into_iter().collect();
+        let setter = found
+            .iter()
+            .filter(|(set, _)| *set)
+            .find(|(_, r)| want.is_none() || name_of(r) == want)
+            .map(|(_, r)| r.clone());
+        out.extend(setter);
+        out
     }
 
     /// The members of class `c` that `name` reaches through the other language's spelling:
@@ -1839,7 +1866,7 @@ impl<'a> Resolver<'a> {
                         continue;
                     }
                     let Some((f, i)) = self.decl(r) else { continue };
-                    if self.java_property(&f, i).is_some_and(|(p, _)| p == name) {
+                    if self.java_property_for(&f, i, Some(name)).is_some_and(|(p, _)| p == name) {
                         out.push((role == Role::Set, r.clone()));
                     }
                 }
@@ -1850,7 +1877,7 @@ impl<'a> Resolver<'a> {
                     && self.c.java_site.get()
                     && a.named.is_empty()
                     && !a.lambda
-                    && a.count <= 1 =>
+                    && a.count <= 2 =>
             {
                 // most calls are no Java accessor name: only `getX` / `setX` / `isX`, or a
                 // file that renames accessors with `JvmName`
@@ -1862,8 +1889,10 @@ impl<'a> Resolver<'a> {
                         continue;
                     }
                     let Some((f, i)) = self.decl(r) else { continue };
+                    // a member extension property takes its receiver as a Java parameter first
+                    let receiver = usize::from(f.receiver_text(&f.syms.decls[i]).is_some());
                     for (n, role) in self.kotlin_accessors(&f, i) {
-                        if n == name && (role == Role::Set) == (a.count == 1) {
+                        if n == name && a.count == usize::from(role == Role::Set) + receiver {
                             // a `protected set`: for a subclass, or the same package, only
                             if role == Role::Set
                                 && f.setter_narrowed(m.offset) == Some("protected")
@@ -1952,6 +1981,18 @@ impl<'a> Resolver<'a> {
     /// when the class or a class above it has that getter of the same type (Kotlin needs the
     /// getter). Static and private methods are none.
     fn java_property(&self, f: &FileInfo, di: usize) -> Option<(String, Role)> {
+        self.java_property_for(f, di, None)
+    }
+
+    /// [`Resolver::java_property`] for the property spelled `only`, when given: a setter serves
+    /// every property its getters give (`setEnabled` is `enabled` beside `getEnabled` and
+    /// `isEnabled` beside `isEnabled()`), and the spelling at the use picks.
+    fn java_property_for(
+        &self,
+        f: &FileInfo,
+        di: usize,
+        only: Option<&str>,
+    ) -> Option<(String, Role)> {
         let d = &f.syms.decls[di];
         if !f.java {
             return None;
@@ -1963,6 +2004,9 @@ impl<'a> Resolver<'a> {
         let class = self.class_of(f, d)?;
         let ty = &d.params[0].ty;
         for want in [prop, format!("is{}", &d.name[3..])] {
+            if only.is_some_and(|o| o != want) {
+                continue;
+            }
             let has_getter = self
                 .hierarchy_up(&Ty::Decl(class.clone()))
                 .into_iter()
@@ -4083,8 +4127,15 @@ impl<'a> Resolver<'a> {
                     return Vec::new();
                 };
                 let mut v = vec![f.syms.decls[i].name.clone()];
-                if let Some((p, _)) = self.java_property(&f, i) {
-                    v.push(p);
+                if let Some((p, role)) = self.java_property(&f, i) {
+                    v.push(p.clone());
+                    // a setter is every property its getters give: `is…` as well
+                    if role == Role::Set {
+                        let alt = format!("is{}", &f.syms.decls[i].name[3..]);
+                        if alt != p && self.java_property_for(&f, i, Some(&alt)).is_some() {
+                            v.push(alt);
+                        }
+                    }
                 }
                 v.extend(self.kotlin_accessors(&f, i).into_iter().map(|(n, _)| n));
                 v.dedup();
@@ -4113,7 +4164,19 @@ impl<'a> Resolver<'a> {
         text: &Arc<str>,
     ) -> Vec<(usize, usize, Option<Access>)> {
         let mut out = Vec::new();
-        if !names.iter().flatten().any(|n| text.contains(n.as_str())) {
+        // the words of the text, once: a plain name is asked of that, not searched for in the
+        // body; only a name with other characters (a backticked one) scans it
+        let spelled = crate::words::words_of(text);
+        let has = |n: &str| {
+            if n.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                spelled.contains(n)
+            } else {
+                #[cfg(test)]
+                BODY_PROBES.with(|c| c.set(c.get() + 1));
+                text.contains(n)
+            }
+        };
+        if !names.iter().flatten().any(|n| has(n)) {
             return out;
         }
         let f = self.file_from(p, text);
@@ -4121,7 +4184,7 @@ impl<'a> Resolver<'a> {
         let wanted: HashSet<&str> = names
             .iter()
             .flatten()
-            .filter(|n| text.contains(n.as_str()))
+            .filter(|n| has(n))
             .map(String::as_str)
             .collect();
         let mut ranges = f.name_ranges(&wanted);
@@ -8544,6 +8607,7 @@ class Use {
         spellings.push("value".into());
         let text = r.texts.read(Path::new("/p/U.kt")).unwrap();
         NAME_WALKS.with(|n| n.set(0));
+        BODY_PROBES.with(|n| n.set(0));
         let found = r.usages_with_access(
             std::slice::from_ref(&target),
             &[spellings],
@@ -8551,6 +8615,7 @@ class Use {
             &text,
         );
         assert_eq!(NAME_WALKS.with(|n| n.get()), 1, "one walk of the tokens");
+        assert_eq!(BODY_PROBES.with(|n| n.get()), 0, "no spelling was searched for in the body");
         assert_eq!(found.len(), 1, "the soft-keyword use is found: {found:?}");
     }
 
@@ -8572,6 +8637,85 @@ class Use {
         let u = ["/p/U.kt"];
         assert_eq!(tagged(&r, "/p/Base.java", "getCount", 3, &u), ["/p/U.kt:3 B"]);
         assert_eq!(tagged(&r, "/p/Child.java", "setCount", 3, &u), ["/p/U.kt:3 B"]);
+    }
+
+    // ---------------------------------------------------------------- review r13
+    // (kotlinc's own rule, JavaSyntheticPropertiesScope: a member beats a synthetic property, the
+    // getter nearest the receiver is chosen and its exact setter name derived from it. The first
+    // three fixtures were compiled and run with kotlinc and javac to check each outcome.)
+
+    #[test]
+    fn an_inherited_java_field_beats_a_childs_getter() {
+        let (i, t) = project(&[
+            ("/p/Base.java", "package a;\npublic class Base {\n    public int count;\n}\n"),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    public int getCount() { return 5; }\n}\n",
+            ),
+            ("/p/U.kt", "package a\nfun f(c: Child) {\n    val n = c.count\n}\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "count", 1), "/p/Base.java:3", "the field");
+        assert!(tagged(&r, "/p/Child.java", "getCount", 3, &["/p/U.kt"]).is_empty());
+    }
+
+    #[test]
+    fn the_setter_is_the_one_the_getter_names_exactly() {
+        // `getURL` gives `setURL` (Base), not the child's `setUrl`
+        let (i, t) = project(&[
+            (
+                "/p/Base.java",
+                "package a;\npublic class Base {\n    public String getURL() { return null; }\n    public void setURL(String s) {}\n}\n",
+            ),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    public void setUrl(String s) {}\n}\n",
+            ),
+            ("/p/U.kt", "package a\nfun f(c: Child) {\n    c.url = \"x\"\n    val u = c.url\n}\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "url", 1), "/p/Base.java:4", "the write");
+        assert_eq!(at(&r, "/p/U.kt", "url", 2), "/p/Base.java:3", "the read");
+        assert!(tagged(&r, "/p/Child.java", "setUrl", 3, &["/p/U.kt"]).is_empty());
+    }
+
+    #[test]
+    fn a_setter_serves_the_is_spelling_beside_two_getters() {
+        let (i, t) = project(&[
+            (
+                "/p/Flags.java",
+                "package a;\npublic class Flags {\n    public boolean getEnabled() { return true; }\n    public boolean isEnabled() { return true; }\n    public void setEnabled(boolean b) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(x: Flags) {\n    x.isEnabled = true\n    val e = x.isEnabled\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "isEnabled", 1), "/p/Flags.java:5", "the write");
+        assert_eq!(at(&r, "/p/U.kt", "isEnabled", 2), "/p/Flags.java:4", "the read");
+        assert_eq!(
+            tagged(&r, "/p/Flags.java", "setEnabled", 5, &["/p/U.kt"]),
+            ["/p/U.kt:3 W"],
+            "the setter is found from its own side"
+        );
+    }
+
+    #[test]
+    fn a_java_getter_call_counts_the_receiver_of_a_kotlin_member_extension_property() {
+        let (i, t) = project(&[
+            (
+                "/p/Kb.kt",
+                "package a\nopen class KBase {\n    val size = 1\n}\nclass KChild : KBase() {\n    val String.size: Int get() = length\n}\n",
+            ),
+            (
+                "/p/W.java",
+                "package b;\nimport a.KChild;\nclass W {\n    void f(KChild c) {\n        c.getSize();\n        c.getSize(\"abc\");\n    }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/W.java", "getSize", 1), "/p/Kb.kt:3", "no argument: the parent's");
+        assert_eq!(at(&r, "/p/W.java", "getSize", 2), "/p/Kb.kt:6", "a String: the extension's");
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

@@ -313,7 +313,7 @@ fn uses_in_files(
     let project = s.words.project();
     let (mut next, mut ready) = (0, VecDeque::new());
     // the ids of the names, for one version of the dictionary: looked up again only when it changes
-    let mut ids: Option<(u64, Vec<u32>)> = None;
+    let mut ids: Option<((u64, u64), Vec<u32>)> = None;
     loop {
         if stale() {
             return None;

@@ -1231,7 +1231,8 @@ fn e2e_android_studio_keymap_from_help_menu() {
 fn thread_cpu_ms() -> u128 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid timespec to write to.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "the thread's CPU clock could not be read");
     ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000
 }
 
@@ -1296,6 +1297,51 @@ fn e2e_bulk_disk_changes_and_background_open_do_not_block() {
     wait(&mut h, "folder delete", |a| {
         a.index.read().find_type("Gen0").is_none()
     });
+}
+
+#[test]
+fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
+    // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
+    // project and drawn frames; the deadline only cleans up, and a window that waited for the
+    // lock would let it run out
+    let f = Fixture::new("gated");
+    let mut h = f.harness();
+    let words = h.state().xref.words.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop2, timed_out2) = (stop.clone(), timed_out.clone());
+    let holder = std::thread::spawn(move || {
+        let guard = words.lock();
+        held_tx.send(()).unwrap();
+        let t = Instant::now();
+        while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            if t.elapsed() > Duration::from_secs(20) {
+                timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(guard);
+    });
+    held_rx.recv().unwrap();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    steps(&mut h, 5);
+    // and a search, which reads the files itself when it cannot have the words
+    open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    place_cursor(&mut h, "class User(", 6);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references while the words are held", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    holder.join().unwrap();
+    assert!(
+        !timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "the window waited for the word index"
+    );
 }
 
 #[test]
