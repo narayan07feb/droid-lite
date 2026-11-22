@@ -489,7 +489,9 @@ fn crlf_in_every_input_keeps_exact_links_and_rows_without_a_carriage_return() {
     // Sources first, so every output stays newer than the sources.
     crlf(fixture.0.join("app/src/main/AndroidManifest.xml"));
     crlf(fixture.0.join("feature/src/main/AndroidManifest.xml"));
-    for module in ["feature", "app"] {
+    crlf(fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml"));
+    // Dependencies first, so every merge stays newer than what it merged.
+    for module in ["nosrc", "feature", "app"] {
         let build = Build::new(&fixture.0.join(module), "debug");
         crlf(build.report.clone());
         crlf(if module == "app" {
@@ -1119,5 +1121,62 @@ fn an_outside_file_guards_only_its_own_jump() {
     assert!(!checker.is_current(&file), "the changed outside file is not followed");
     assert!(checker.is_current(&own), "the other contributors still are");
     assert!(!inputs_changed(&snapshot.watch()), "the whole view is not stale");
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn a_key_shared_by_two_parents_needs_parent_range_evidence() {
+    let fixture = Fixture::new("shared key");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/AndroidManifest.xml");
+    let meta = |value: &str| {
+        format!("            <meta-data android:name=\"android.support.PARENT_ACTIVITY\" android:value=\"{value}\" />\n")
+    };
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        &format!(
+            "        <activity android:name=\"example.fixture.app.One\">\n{}        </activity>\n        <activity android:name=\"example.fixture.app.Two\">\n{}        </activity>\n    </application>\n",
+            meta(".A"),
+            meta(".B")
+        ),
+    );
+    fs::write(&build.xml, xml).unwrap();
+    // AGP records the shared `meta-data` key once, under the first activity.
+    fixture.edit_report("app", "debug", |t| {
+        let s = src.display();
+        format!(
+            "{t}activity#example.fixture.app.One\nADDED from {s}:10:9-14:20\n\tandroid:name\n\t\tADDED from {s}:10:19-60\nactivity#example.fixture.app.Two\nADDED from {s}:15:9-19:20\n\tandroid:name\n\t\tADDED from {s}:15:19-60\nmeta-data#android.support.PARENT_ACTIVITY\nADDED from {s}:12:13-70\n\tandroid:value\n\t\tADDED from {s}:12:50-66\n"
+        )
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let first = doc.xml.find("<meta-data").unwrap();
+    let second = doc.xml.rfind("<meta-data").unwrap();
+    assert_eq!(doc.link_at(first).unwrap().sources[0].position, Some((12, 13)));
+    assert!(
+        doc.link_at(second).unwrap().sources.is_empty(),
+        "the second activity's metadata must not jump to the first activity's"
+    );
+    let value = doc.xml[second..].find("android:value").unwrap() + second;
+    assert!(doc.link_at(value).unwrap().sources.is_empty());
+}
+
+#[test]
+fn an_outside_file_edited_before_the_view_opens_keeps_its_jump_off() {
+    let fixture = Fixture::new("outside early");
+    let outside = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite early {}", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    let file = outside.join("AndroidManifest.xml");
+    fs::write(&file, "<manifest />\n").unwrap();
+    let cache = fixture
+        .0
+        .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+    fixture.edit_report("app", "debug", |t| t.replace(&format!("[example.fixture:library:1.0] {}", cache.display()), &format!("[:ghost] {}", file.display())));
+    // The outside file is edited after the report that holds its coordinates was written.
+    fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    let snapshot = fixture.load("debug");
+    assert!(snapshot.result.is_ok());
+    let checker = snapshot.checker();
+    assert!(!checker.is_current(&file), "its coordinates are older than the file");
+    assert!(checker.is_current(&fixture.0.join("app/src/main/AndroidManifest.xml")));
     let _ = fs::remove_dir_all(&outside);
 }

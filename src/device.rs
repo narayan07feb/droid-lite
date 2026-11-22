@@ -8,6 +8,14 @@ use std::process::Command;
 /// The Android Studio preview host, from `androidx.compose.ui:ui-tooling` (debug builds).
 pub const PREVIEW_ACTIVITY: &str = "androidx.compose.ui.tooling.PreviewActivity";
 
+/// Whether a build script applies the Android application plugin (id, version-catalog alias,
+/// or the plugins block of a catalog).
+pub fn is_app_plugin(build: &str) -> bool {
+    build.contains("com.android.application")
+        || build.contains("android.application")
+        || build.contains("androidApplication")
+}
+
 /// The application modules (`com.android.application`), `:app` first, with their application id.
 pub fn app_modules(p: &Project) -> Vec<(Module, Option<String>)> {
     let mut apps: Vec<(Module, Option<String>)> = p
@@ -23,10 +31,7 @@ pub fn app_modules(p: &Project) -> Vec<(Module, Option<String>)> {
                 .iter()
                 .filter_map(|f| std::fs::read_to_string(f).ok())
                 .collect::<String>();
-            let is_app = text.contains("com.android.application")
-                || text.contains("android.application")
-                || text.contains("androidApplication");
-            is_app.then(|| {
+            is_app_plugin(&text).then(|| {
                 (
                     m.clone(),
                     crate::logcat::application_ids(&files).into_iter().next(),

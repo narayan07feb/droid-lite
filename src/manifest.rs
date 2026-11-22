@@ -593,8 +593,11 @@ impl Resolver<'_> {
                     let tracked = !decision.outside && !self.build_output(&decision.path);
                     let stamp = if tracked { self.stamp(file) } else { None };
                     // An outside file only guards its own jump, not the whole view.
+                    // A file newer than the report whose coordinates point into it was changed
+                    // after they were written: its baseline is "none", so its jump stays off.
                     if decision.outside && decision.start.is_some() {
-                        self.outside_inputs.insert(file.to_path_buf(), modified(file));
+                        let time = modified(file).filter(|&t| t <= report_time);
+                        self.outside_inputs.insert(file.to_path_buf(), time);
                     }
                     // Only a missing source of this project's own modules means the merge is stale.
                     if tracked && stamp.is_none() && decision.start.is_some() && self.module_src(file)
@@ -968,7 +971,15 @@ fn node_record<'a>(
     get(&format!("{tag}{flag}"))
 }
 
-fn scoped<'a>(records: &'a [Decision], parents: &[&Decision]) -> Vec<&'a Decision> {
+/// The records that belong under `parents`. When none lies inside a parent's range the records
+/// are used as they are, unless `no_fallback`: a key that several parents share (two activities
+/// with the same `meta-data`) is recorded once by AGP, so a record outside this parent's range
+/// belongs to another one and must not be used.
+fn scoped<'a>(
+    records: &'a [Decision],
+    parents: &[&Decision],
+    no_fallback: bool,
+) -> Vec<&'a Decision> {
     let within = |record: &Decision| parents.iter().any(|parent| parent.contains(record));
     if records.iter().any(within) {
         // Synthetic records have no range to match against.
@@ -976,6 +987,8 @@ fn scoped<'a>(records: &'a [Decision], parents: &[&Decision]) -> Vec<&'a Decisio
             .iter()
             .filter(|record| record.start.is_none() || within(record))
             .collect()
+    } else if no_fallback {
+        Vec::new()
     } else {
         records.iter().collect()
     }
@@ -999,6 +1012,17 @@ fn build_spans(
         .filter(roxmltree::Node::is_element)
         .map(|node| (node, node_record(report, node, package)))
         .collect();
+    // Report keys that elements under different parents share.
+    let mut parents_of: HashMap<&str, std::collections::HashSet<Option<roxmltree::NodeId>>> =
+        HashMap::new();
+    for (node, record) in &elements {
+        if let Some((key, _)) = record {
+            parents_of
+                .entry(key)
+                .or_default()
+                .insert(node.parent_element().map(|p| p.id()));
+        }
+    }
     let mut occurrences = HashMap::new();
     for (node, record) in &elements {
         if let Some((key, _)) = record {
@@ -1015,7 +1039,9 @@ fn build_spans(
         let parents: &[&Decision] = parent
             .and_then(|n| records.get(&n.id()))
             .map_or(&[], Vec::as_slice);
-        let mut origins = decision.map_or_else(Vec::new, |d| scoped(&d.element, parents));
+        let shared = parents_of.get(key).is_some_and(|set| set.len() > 1);
+        let mut origins =
+            decision.map_or_else(Vec::new, |d| scoped(&d.element, parents, shared && !parents.is_empty()));
         let occurrence = (parent, key);
         if occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
             let added: Vec<_> = origins
@@ -1080,7 +1106,7 @@ fn build_spans(
             });
             let sources = actions.map_or_else(
                 || Arc::from([]),
-                |a| resolver.origins(&scoped(a, &origins), module),
+                |a| resolver.origins(&scoped(a, &origins, shared), module),
             );
             spans.push(Span {
                 range: pos..end,

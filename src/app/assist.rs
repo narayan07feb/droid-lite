@@ -59,7 +59,7 @@ fn add_imports(text: &mut String, imports: &[impl AsRef<str>], cursor: &mut usiz
 }
 
 /// Reads a module's build file (`build.gradle.kts` or `build.gradle`).
-fn build_text(m: &Module) -> String {
+pub(super) fn build_text(m: &Module) -> String {
     ["build.gradle.kts", "build.gradle"]
         .iter()
         .find_map(|f| std::fs::read_to_string(m.dir.join(f)).ok())
@@ -565,15 +565,27 @@ impl App {
     /// The build variant picker, next to the device picker. ▶ App installs this variant, and
     /// unit tests run for it.
     pub(super) fn variant_combo(&mut self, ui: &mut Ui) {
-        if self.variants.is_empty() {
+        // In the Merged Manifest view the picker lists the selected module's own variants.
+        let merged = self.merged_manifest_selected();
+        let list = if merged {
+            self.selected_module_variants()
+        } else {
+            self.variants.clone()
+        };
+        if list.is_empty() {
             return;
         }
+        let shown = if merged {
+            self.merged_variant()
+        } else {
+            self.variant.clone()
+        };
         let r = egui::ComboBox::from_id_salt("build_variant")
-            .selected_text(self.variant.clone())
+            .selected_text(shown.clone())
             .width(110.0)
             .show_ui(ui, |ui| {
-                for v in self.variants.clone() {
-                    if ui.selectable_label(self.variant == v, &v).clicked() {
+                for v in list.clone() {
+                    if ui.selectable_label(shown == v, &v).clicked() {
                         self.variant = v;
                         self.save_session(true);
                     }

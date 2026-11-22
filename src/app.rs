@@ -383,6 +383,8 @@ pub struct App {
     /// Whether a module's build script is a merged-view entry point (no source manifest), cached
     /// so tab drawing does not stat a file every frame.
     nosrc_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, bool)>>,
+    /// A module's build variants, read from its build script and kept for a few seconds.
+    variants_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, Vec<String>)>>,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -512,11 +514,10 @@ impl App {
             lsp: None,
             tabs: Vec::new(),
             manifest_view: Default::default(),
-            readonly_paths: load_setting("readonly-paths")
-                .map(|t| t.lines().map(PathBuf::from).collect())
-                .unwrap_or_default(),
+            readonly_paths: Default::default(),
             manifest_gen: 0,
             nosrc_cache: Default::default(),
+            variants_cache: Default::default(),
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),
@@ -671,6 +672,10 @@ impl App {
         ctx: &egui::Context,
     ) {
         remember_project(&project.root);
+        // The read-only contributors this project opened, remembered across sessions.
+        self.readonly_paths = load_setting(&readonly_setting(&project.root))
+            .map(|t| t.lines().map(PathBuf::from).collect())
+            .unwrap_or_default();
         self.index = index;
         for t in &self.tabs {
             self.index.update(&t.path, &t.text);
@@ -4712,6 +4717,14 @@ fn config_dir() -> Option<PathBuf> {
 
 fn setting_file(name: &str) -> Option<PathBuf> {
     config_dir().map(|d| d.join(name))
+}
+
+/// The setting that holds a project's read-only contributor paths.
+fn readonly_setting(root: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    format!("readonly-paths-{:x}", hasher.finish())
 }
 
 fn load_setting(name: &str) -> Option<String> {
