@@ -808,8 +808,21 @@ fn real_app_loads_and_reports_its_time() {
             node.parent_element()
                 .map(|p| p.tag_name().name().to_string()),
         );
+        // The merged name is the source's with the package added to a leading-dot name.
+        let found = els.get(&at).map(|(tag, name, parent)| {
+            let name = match (name, &want.1) {
+                (Some(n), Some(m))
+                    if (n.starts_with('.') || !n.contains('.'))
+                        && m.ends_with(n.trim_start_matches('.')) =>
+                {
+                    Some(m.clone())
+                }
+                (n, _) => n.clone(),
+            };
+            (tag.clone(), name, parent.clone())
+        });
         assert_eq!(
-            els.get(&at),
+            found.as_ref(),
             Some(&want),
             "<{}> ({:?}) -> {}:{line}:{col}",
             want.0,
@@ -834,8 +847,10 @@ fn real_app_loads_and_reports_its_time() {
                 assert_eq!(
                     attrs.get(&(l as usize, c as usize)),
                     Some(&canonical(&a)),
-                    "{} -> {}:{l}:{c}",
+                    "{} of <{} {:?}> -> {}:{l}:{c}",
                     canonical(&a),
+                    node.tag_name().name(),
+                    node.attribute((ANDROID, "name")),
                     source.path.display()
                 );
                 attributes += 1;
@@ -1710,5 +1725,36 @@ fn a_plain_build_script_touched_after_the_merge_keeps_the_view() {
     assert!(
         fixture.load("debug").result.is_ok(),
         "a checkout touches scripts"
+    );
+}
+
+#[test]
+fn a_shared_key_record_must_come_from_an_element_with_the_same_parent_tag() {
+    let fixture = Fixture::new("parent tag");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/DataManifest.xml");
+    let ns = "xmlns:android=\"http://schemas.android.com/apk/res/android\"";
+    fs::write(&src, format!("<manifest {ns}>\n  <application>\n    <meta-data android:name=\"n\" android:value=\"v\"/>\n  </application>\n</manifest>\n")).unwrap();
+    // A library put one `meta-data` straight under `manifest`; the app has one under `application`.
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    <application android:label=\"Fixture\" >\n",
+        "    <meta-data android:name=\"n\" android:value=\"v\" />\n    <application android:label=\"Fixture\" >\n        <meta-data android:name=\"n\" android:value=\"v\" />\n",
+    );
+    assert!(xml.matches("<meta-data").count() == 2, "fixture shape");
+    fs::write(&build.xml, xml).unwrap();
+    let s = src.display();
+    fixture.edit_report("app", "debug", |t| {
+        format!("{t}manifest\nADDED from {s}:1:1-5:12\napplication\nADDED from {s}:2:3-4:17\nmeta-data#n\nADDED from {s}:3:5-50\n")
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let first = doc.xml.find("<meta-data").unwrap();
+    let second = doc.xml.rfind("<meta-data").unwrap();
+    assert!(
+        doc.link_at(first).unwrap().sources.is_empty(),
+        "under manifest: not the application's"
+    );
+    assert_eq!(
+        doc.link_at(second).unwrap().sources[0].position,
+        Some((3, 5))
     );
 }

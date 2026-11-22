@@ -180,6 +180,7 @@ impl Snapshot {
             missing_newest: None,
             partial: false,
             source_texts: Default::default(),
+            parent_tags: Default::default(),
             artifacts: Vec::new(),
             baseline,
             script_hashes: ScriptHashes::new(),
@@ -557,6 +558,8 @@ struct Resolver<'a> {
     partial: bool,
     /// Text of contributor manifests read to tell apart repeated elements (cached per load).
     source_texts: std::cell::RefCell<HashMap<PathBuf, Option<Arc<str>>>>,
+    /// For each contributor file: the parent tag of the element that starts at a position.
+    parent_tags: std::cell::RefCell<HashMap<PathBuf, Option<Arc<HashMap<Position, Arc<str>>>>>>,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
     baseline: &'a ScriptHashes,
@@ -974,6 +977,30 @@ impl Resolver<'_> {
         }
     }
 
+    /// The tag of the parent of the element that starts at `at` in `path`. `None` when the file
+    /// is not readable XML or has no element there.
+    fn parent_tag_at(&self, path: &Path, at: Position) -> Option<Arc<str>> {
+        if let Some(known) = self.parent_tags.borrow().get(path) {
+            return known.as_ref()?.get(&at).cloned();
+        }
+        let index = self.source_text(path).and_then(|text| {
+            let doc = roxmltree::Document::parse(&text).ok()?;
+            let mut map = HashMap::new();
+            for node in doc.descendants().filter(roxmltree::Node::is_element) {
+                if let Some(parent) = node.parent_element() {
+                    let p = doc.text_pos_at(node.range().start);
+                    map.insert((p.row, p.col), Arc::from(parent.tag_name().name()));
+                }
+            }
+            Some(Arc::new(map))
+        });
+        let found = index.as_ref().and_then(|m| m.get(&at).cloned());
+        self.parent_tags
+            .borrow_mut()
+            .insert(path.to_path_buf(), index);
+        found
+    }
+
     /// The source XML of a contributor, read once.
     fn source_text(&self, path: &Path) -> Option<Arc<str>> {
         if let Some(known) = self.source_texts.borrow().get(path) {
@@ -1304,11 +1331,23 @@ fn build_spans(
             .map_or(&[], Vec::as_slice);
         // Intent-filter children repeat under many filters and share the filter's record, so
         // they keep the range-or-all rule; other shared keys (`meta-data`) need the evidence.
-        let shared = parents_of.get(key).is_some_and(|set| set.len() > 1)
-            && !matches!(node.tag_name().name(), "action" | "category" | "data");
+        let key_shared = parents_of.get(key).is_some_and(|set| set.len() > 1);
+        let shared =
+            key_shared && !matches!(node.tag_name().name(), "action" | "category" | "data");
         let mut origins = decision.map_or_else(Vec::new, |d| {
             scoped(&d.element, parents, shared && !parents.is_empty())
         });
+        // A record for a key that elements under different parents share must come from an
+        // element with this element's parent tag (a `meta-data` under `manifest` is not the
+        // one under `application`).
+        if key_shared {
+            let want = node.parent_element().map(|p| p.tag_name().name());
+            origins.retain(|d| {
+                d.start
+                    .and_then(|at| resolver.parent_tag_at(&d.path, at))
+                    .is_none_or(|tag| Some(&*tag) == want)
+            });
+        }
         let occurrence = (parent, key);
         let mut remapped: Option<Decision> = None;
         let mut attr_positions: Option<HashMap<String, Position>> = None;
@@ -1457,9 +1496,13 @@ fn build_spans(
                             .as_ref()
                             .and_then(|c| positions.get(c))
                             .or_else(|| positions.get(name))?;
+                        // The position is in the element's own source file: so is the path.
                         Some(Decision {
                             start: Some(*at),
                             end: Some(*at),
+                            path: own.path.clone(),
+                            label: own.label.clone(),
+                            outside: own.outside,
                             ..d.clone()
                         })
                     })
