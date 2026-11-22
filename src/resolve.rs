@@ -132,6 +132,8 @@ pub struct FileInfo {
     java: bool,
     /// The text has `JvmName`: a property may have Java accessor names of its own.
     jvm_names: bool,
+    /// [`FileInfo::spells`] answers, so a file's text is scanned once per class name.
+    spelled: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -173,11 +175,19 @@ impl FileInfo {
             },
             java,
             jvm_names,
+            spelled: Default::default(),
         };
         f.bodies = f.class_bodies();
         f.imports = f.read_imports();
         f.locals = f.read_locals();
         f
+    }
+
+    /// Whether the text has `word` as a whole word (remembered per word).
+    fn spells(&self, word: &str) -> bool {
+        let mut m = self.spelled.lock().unwrap_or_else(|e| e.into_inner());
+        *m.entry(word.to_string())
+            .or_insert_with(|| has_word(&self.text, word))
     }
 
     fn t(&self, i: usize) -> &str {
@@ -1830,7 +1840,7 @@ impl<'a> Resolver<'a> {
                 let Some(class) = d.container.as_deref() else {
                     continue;
                 };
-                if has_word(&f.text, class)
+                if f.spells(class)
                     && let Some((prop, role)) = self.java_property(&g, gi)
                     && prop == name
                 {
@@ -2068,7 +2078,11 @@ impl<'a> Resolver<'a> {
     /// `Type.name`: nested types, companion and object members, enum entries, Java statics.
     fn static_of(&self, class: &DeclRef, name: &str, args: Option<&Args>) -> Vec<DeclRef> {
         // Java's `Obj.INSTANCE`: the Kotlin object itself
-        if name == "INSTANCE" && !Self::is_java(class) && self.is_object(class) {
+        if name == "INSTANCE"
+            && self.c.java_site.get()
+            && !Self::is_java(class)
+            && self.is_object(class)
+        {
             return vec![class.clone()];
         }
         let mut scopes = vec![class.clone()];
@@ -7978,6 +7992,24 @@ class Use {
         ];
         let got: Vec<&str> = rows.iter().map(|(_, g)| g.as_str()).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn kotlin_instance_is_the_property_and_java_instance_is_the_object() {
+        let (i, t) = project(&[
+            (
+                "/p/R.kt",
+                "package a\nobject Registry {\n    val INSTANCE: String = \"\"\n}\n",
+            ),
+            ("/p/U.kt", "package b\nimport a.Registry\nval x = Registry.INSTANCE\n"),
+            (
+                "/p/Y.java",
+                "package b;\nimport a.Registry;\nclass Y {\n    Object f() { return Registry.INSTANCE; }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "INSTANCE", 1), "/p/R.kt:3");
+        assert_eq!(at(&r, "/p/Y.java", "INSTANCE", 1), "/p/R.kt:2");
     }
 
     #[test]
