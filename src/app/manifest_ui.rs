@@ -323,12 +323,10 @@ impl App {
             NavRead::Text { text, canonical, readonly } => (Preread { text, readonly }, canonical),
         };
         // Libraries and files outside the project stay read-only whenever they are opened again.
-        if source.kind == Kind::Library || source.outside {
-            if self.readonly_paths.insert(canonical) {
-                let mut paths: Vec<_> = self.readonly_paths.iter().map(|p| p.to_string_lossy()).collect();
-                paths.sort();
-                save_setting("readonly-paths", &paths.join("\n"));
-            }
+        if (source.kind == Kind::Library || source.outside) && self.readonly_paths.insert(canonical) {
+            let mut paths: Vec<_> = self.readonly_paths.iter().map(|p| p.to_string_lossy()).collect();
+            paths.sort();
+            save_setting("readonly-paths", &paths.join("\n"));
         }
         self.open_file_text(&source.path, None, Some(text));
         if let Some(tab) = self

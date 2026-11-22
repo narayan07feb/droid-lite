@@ -212,6 +212,12 @@ pub fn protected(root: Option<&Path>, path: &Path) -> bool {
     if crate::libs::is_archive_path(path) {
         return path.file_name().is_some_and(|name| name == NAME);
     }
+    // Only a manifest, or a link (it may point at one), needs the costly path resolution below.
+    if path.file_name().is_none_or(|name| name != NAME)
+        && !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
     // Resolve the final link, or for a file that is not there the parent and the name. A link
     // that leads nowhere can still be created through, so it counts as protected. The target
     // decides what the file is: an alias with another name is the same manifest.
