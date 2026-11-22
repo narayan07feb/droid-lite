@@ -398,21 +398,20 @@ impl App {
             .tabs
             .iter_mut()
             .find(|t| t.path == source.path.as_ref())
+            && (open.text != text.text || open.saved != text.text)
         {
-            if open.text != text.text || open.saved != text.text {
-                if !open.dirty() {
-                    open.text = text.text.clone();
-                    open.saved = text.text.clone();
-                    open.cursor = open.cursor.min(open.text.len());
-                    open.reanalyse();
-                } else if open.saved != text.text {
-                    open.disk_changed = true;
-                    conflict = true;
-                    self.status = format!(
-                        "{} changed on disk; your unsaved edits are kept",
-                        source.path.display()
-                    );
-                }
+            if !open.dirty() {
+                open.text = text.text.clone();
+                open.saved = text.text.clone();
+                open.cursor = open.cursor.min(open.text.len());
+                open.reanalyse();
+            } else if open.saved != text.text {
+                open.disk_changed = true;
+                conflict = true;
+                self.status = format!(
+                    "{} changed on disk; your unsaved edits are kept",
+                    source.path.display()
+                );
             }
         }
         self.open_file_text(&source.path, None, Some(text));
