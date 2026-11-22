@@ -90,7 +90,12 @@ impl Fixture {
     }
 
     /// Rewrites a module's report after the build, so it is newer than every source.
-    pub(crate) fn edit_report(&self, module: &str, variant: &str, edit: impl FnOnce(String) -> String) {
+    pub(crate) fn edit_report(
+        &self,
+        module: &str,
+        variant: &str,
+        edit: impl FnOnce(String) -> String,
+    ) {
         let build = Build::new(&self.0.join(module), variant);
         let text = edit(fs::read_to_string(&build.report).unwrap());
         fs::write(&build.report, text).unwrap();
@@ -101,7 +106,12 @@ impl Fixture {
             .find(|xml| xml.exists())
             .unwrap();
         let now = SystemTime::now();
-        fs::File::options().write(true).open(xml).unwrap().set_modified(now).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(xml)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
         if module != "app" {
             // The app merged this module's outputs after they were written.
             let app = Build::new(&self.0.join("app"), variant);
@@ -127,8 +137,17 @@ impl Fixture {
         for i in 0..count {
             let source = self.0.join(format!("lib{i}/src/main/AndroidManifest.xml"));
             self.write(source.clone(), "<manifest />\n");
-            writeln!(xml, "    <uses-permission android:name=\"example.permission.{i}\" />").unwrap();
-            writeln!(report, "uses-permission#example.permission.{i}\nADDED from [lib{i}:1.0] {}:1:5", source.display()).unwrap();
+            writeln!(
+                xml,
+                "    <uses-permission android:name=\"example.permission.{i}\" />"
+            )
+            .unwrap();
+            writeln!(
+                report,
+                "uses-permission#example.permission.{i}\nADDED from [lib{i}:1.0] {}:1:5",
+                source.display()
+            )
+            .unwrap();
         }
         xml.push_str("</manifest>\n");
         fs::write(&build.xml, xml).unwrap();
@@ -279,7 +298,9 @@ fn loads_a_1400_line_merged_manifest_quickly() {
     let elapsed = start.elapsed();
     eprintln!("1,400-line manifest loaded in {elapsed:?}");
     assert_eq!(doc.xml.lines().count(), 1400);
-    let last = doc.link_at(doc.xml.rfind("example.permission.").unwrap()).unwrap();
+    let last = doc
+        .link_at(doc.xml.rfind("example.permission.").unwrap())
+        .unwrap();
     assert_eq!(last.sources.len(), 1);
     assert_eq!(
         last.sources[0].path.as_ref(),
@@ -357,7 +378,11 @@ fn a_deleted_build_temp_manifest_is_generated_and_never_stale() {
     // The rest of the view still links to real sources.
     assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
     // No temp file is listed as a source either.
-    assert!(doc.sources.iter().all(|s| !s.path.starts_with(fixture.0.join("nosrc"))));
+    assert!(
+        doc.sources
+            .iter()
+            .all(|s| !s.path.starts_with(fixture.0.join("nosrc")))
+    );
 }
 
 #[test]
@@ -424,8 +449,12 @@ fn a_source_with_no_counterpart_here_is_outside_and_never_stale() {
 #[test]
 fn a_missing_gradle_cache_library_keeps_its_link_and_the_view_loads() {
     let fixture = Fixture::new("nolibrary");
-    fs::remove_dir_all(fixture.0.join(".gradle/caches/transforms/fixture/transformed/library"))
-        .unwrap();
+    fs::remove_dir_all(
+        fixture
+            .0
+            .join(".gradle/caches/transforms/fixture/transformed/library"),
+    )
+    .unwrap();
     let doc = fixture
         .load("debug")
         .result
@@ -471,7 +500,9 @@ fn manifest_sources_skip_rejected_and_implied_decisions() {
     let doc = fixture.load("debug").result.unwrap();
     assert!(doc.sources.iter().any(|s| s.kind == Kind::Own));
     assert!(
-        doc.sources.iter().all(|s| !s.path.starts_with(fixture.0.join("rejected"))),
+        doc.sources
+            .iter()
+            .all(|s| !s.path.starts_with(fixture.0.join("rejected"))),
         "{:?}",
         doc.sources
     );
@@ -489,7 +520,11 @@ fn crlf_in_every_input_keeps_exact_links_and_rows_without_a_carriage_return() {
     // Sources first, so every output stays newer than the sources.
     crlf(fixture.0.join("app/src/main/AndroidManifest.xml"));
     crlf(fixture.0.join("feature/src/main/AndroidManifest.xml"));
-    crlf(fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml"));
+    crlf(
+        fixture
+            .0
+            .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml"),
+    );
     // Dependencies first, so every merge stays newer than what it merged.
     for module in ["nosrc", "feature", "app"] {
         let build = Build::new(&fixture.0.join(module), "debug");
@@ -508,7 +543,11 @@ fn crlf_in_every_input_keeps_exact_links_and_rows_without_a_carriage_return() {
     let activity = contributors(&doc, "<activity");
     assert_eq!(activity[0].position, Some((5, 9)));
     assert_eq!(activity[1].position, Some((3, 9)));
-    assert!(activity[1].path.ends_with("feature/src/main/AndroidManifest.xml"));
+    assert!(
+        activity[1]
+            .path
+            .ends_with("feature/src/main/AndroidManifest.xml")
+    );
     let enabled = &contributors(&doc, "android:enabled")[0];
     assert_eq!(enabled.position, Some((3, 42)));
     // A node the merger only IMPLIED has no contributor, and a REJECTED one is not listed.
@@ -587,7 +626,10 @@ fn uses_sdk_library_is_keyed_by_its_name_only() {
     let doc = fixture.load("debug").result.unwrap();
     let element = only(&doc, "<uses-sdk-library");
     assert_eq!(element.position, Some((6, 9)));
-    assert_eq!(only(&doc, "android:name=\"com.example.sdk").position, Some((6, 28)));
+    assert_eq!(
+        only(&doc, "android:name=\"com.example.sdk").position,
+        Some((6, 28))
+    );
 }
 
 /// `count` modules, each merged from the next one's report.
@@ -605,7 +647,11 @@ fn chain(root: &Path, count: usize, close_the_loop: bool) -> Project {
     for i in (0..count).rev() {
         let dir = root.join(format!("m{i}"));
         let build = Build::new(&dir, "debug");
-        let xml = if i == 0 { build.xml.clone() } else { build.library_xml_candidates()[0].clone() };
+        let xml = if i == 0 {
+            build.xml.clone()
+        } else {
+            build.library_xml_candidates()[0].clone()
+        };
         fs::create_dir_all(xml.parent().unwrap()).unwrap();
         fs::write(&xml, "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n</manifest>\n").unwrap();
         let next = if i + 1 < count {
@@ -635,7 +681,10 @@ fn chain(root: &Path, count: usize, close_the_loop: bool) -> Project {
 
 #[test]
 fn a_very_deep_report_chain_ends_in_an_error_not_a_stack_overflow() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite deep {}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite deep {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let project = chain(&root, 400, false);
     let result = Snapshot::load(&project, &root.join("m0"), "debug").result;
@@ -645,7 +694,10 @@ fn a_very_deep_report_chain_ends_in_an_error_not_a_stack_overflow() {
 
 #[test]
 fn a_report_loop_through_an_alias_path_ends() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite loop {}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite loop {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let project = chain(&root, 4, true);
     let result = Snapshot::load(&project, &root.join("m0"), "debug").result;
@@ -688,8 +740,14 @@ fn real_app_loads_and_reports_its_time() {
             .any(|s| s.kind == Kind::Own && s.path.ends_with("app/src/main/AndroidManifest.xml")),
         "the app's own manifest contributes"
     );
-    assert!(doc.sources.iter().any(|s| s.kind == Kind::Module), "a feature module contributes");
-    assert!(doc.sources.iter().any(|s| s.kind == Kind::Library), "a library contributes");
+    assert!(
+        doc.sources.iter().any(|s| s.kind == Kind::Module),
+        "a feature module contributes"
+    );
+    assert!(
+        doc.sources.iter().any(|s| s.kind == Kind::Library),
+        "a library contributes"
+    );
 }
 
 pub(crate) fn report_of(fixture: &Fixture, module: &str, variant: &str) -> PathBuf {
@@ -703,8 +761,16 @@ fn a_rebuilt_dependency_makes_the_app_snapshot_stale() {
     // Only the feature is rebuilt: its outputs are newer than the app's merge of them.
     let feature = Build::new(&fixture.0.join("feature"), "debug");
     let later = SystemTime::now() + std::time::Duration::from_secs(30);
-    for path in [feature.report.clone(), feature.library_xml_candidates()[0].clone()] {
-        fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+    for path in [
+        feature.report.clone(),
+        feature.library_xml_candidates()[0].clone(),
+    ] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
     }
     assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
 }
@@ -712,9 +778,9 @@ fn a_rebuilt_dependency_makes_the_app_snapshot_stale() {
 #[test]
 fn a_rejected_record_with_no_dependency_report_keeps_the_view() {
     let fixture = Fixture::new("rejected missing");
-    let gone = fixture
-        .0
-        .join("gone/build/intermediates/merged_manifest/debug/processDebugManifest/AndroidManifest.xml");
+    let gone = fixture.0.join(
+        "gone/build/intermediates/merged_manifest/debug/processDebugManifest/AndroidManifest.xml",
+    );
     fixture.edit_report("app", "debug", |t| {
         t.replace(
             "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\n",
@@ -724,17 +790,31 @@ fn a_rejected_record_with_no_dependency_report_keeps_the_view() {
             ),
         )
     });
-    let doc = fixture.load("debug").result.expect("a REJECTED record is no input");
+    let doc = fixture
+        .load("debug")
+        .result
+        .expect("a REJECTED record is no input");
     assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
 }
 
 #[test]
 fn a_root_module_report_from_another_checkout_is_remapped() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite rootmod {}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite rootmod {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("src/main")).unwrap();
-    fs::write(root.join("build.gradle"), "plugins { id 'com.android.application' }\n").unwrap();
-    fs::write(root.join("src/main/AndroidManifest.xml"), "<manifest>\n</manifest>\n").unwrap();
+    fs::write(
+        root.join("build.gradle"),
+        "plugins { id 'com.android.application' }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main/AndroidManifest.xml"),
+        "<manifest>\n</manifest>\n",
+    )
+    .unwrap();
     let build = Build::new(&root, "debug");
     fs::create_dir_all(build.xml.parent().unwrap()).unwrap();
     fs::create_dir_all(build.report.parent().unwrap()).unwrap();
@@ -749,7 +829,10 @@ fn a_root_module_report_from_another_checkout_is_remapped() {
     let doc = doc.unwrap_or_else(|reason| panic!("{reason:?}"));
     let source = &contributors(&doc, "<manifest")[0];
     let _ = fs::remove_dir_all(&root);
-    assert_eq!(source.path.as_ref(), root.join("src/main/AndroidManifest.xml"));
+    assert_eq!(
+        source.path.as_ref(),
+        root.join("src/main/AndroidManifest.xml")
+    );
     assert!(!source.outside);
 }
 
@@ -837,15 +920,30 @@ fn a_feature_flagged_element_is_keyed_by_its_flag() {
         assert_eq!(sources.len(), 1, "{token}");
         sources[0].position
     };
-    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" />"), Some((6, 5)));
-    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"flag\""), Some((7, 5)));
-    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"!flag\""), Some((8, 5)));
+    assert_eq!(
+        position("<uses-permission android:name=\"example.permission.F\" />"),
+        Some((6, 5))
+    );
+    assert_eq!(
+        position(
+            "<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"flag\""
+        ),
+        Some((7, 5))
+    );
+    assert_eq!(
+        position(
+            "<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"!flag\""
+        ),
+        Some((8, 5))
+    );
 }
 
 #[test]
 fn a_rejected_cache_record_does_not_make_the_view_stale() {
     let fixture = Fixture::new("rejected cache");
-    let cache = fixture.0.join(".gradle/caches/transforms/fixture/transformed/other/AndroidManifest.xml");
+    let cache = fixture
+        .0
+        .join(".gradle/caches/transforms/fixture/transformed/other/AndroidManifest.xml");
     fixture.write(cache.clone(), "<manifest />\n");
     fixture.edit_report("app", "debug", |t| {
         t.replace(
@@ -863,21 +961,39 @@ fn a_rejected_cache_record_does_not_make_the_view_stale() {
         .unwrap()
         .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
         .unwrap();
-    let doc = fixture.load("debug").result.expect("a REJECTED record says nothing about freshness");
+    let doc = fixture
+        .load("debug")
+        .result
+        .expect("a REJECTED record says nothing about freshness");
     assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
 }
 
 #[test]
 fn an_unrelated_outside_source_never_becomes_the_root_manifest() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite ambiguous {}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite ambiguous {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("src/main")).unwrap();
-    fs::write(root.join("build.gradle"), "plugins { id 'com.android.application' }\n").unwrap();
-    fs::write(root.join("src/main/AndroidManifest.xml"), "<manifest>\n<application>\n</application>\n</manifest>\n").unwrap();
+    fs::write(
+        root.join("build.gradle"),
+        "plugins { id 'com.android.application' }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main/AndroidManifest.xml"),
+        "<manifest>\n<application>\n</application>\n</manifest>\n",
+    )
+    .unwrap();
     let build = Build::new(&root, "debug");
     fs::create_dir_all(build.xml.parent().unwrap()).unwrap();
     fs::create_dir_all(build.report.parent().unwrap()).unwrap();
-    fs::write(&build.xml, "<manifest>\n<application>\n</application>\n</manifest>\n").unwrap();
+    fs::write(
+        &build.xml,
+        "<manifest>\n<application>\n</application>\n</manifest>\n",
+    )
+    .unwrap();
     let local = root.join("src/main/AndroidManifest.xml");
     fs::write(
         &build.report,
@@ -888,12 +1004,17 @@ fn an_unrelated_outside_source_never_becomes_the_root_manifest() {
     )
     .unwrap();
     let project = Project::open(&root);
-    let doc = Snapshot::load(&project, &root, "debug").result.unwrap_or_else(|r| panic!("{r:?}"));
+    let doc = Snapshot::load(&project, &root, "debug")
+        .result
+        .unwrap_or_else(|r| panic!("{r:?}"));
     let sources = contributors(&doc, "<application").to_vec();
     let _ = fs::remove_dir_all(&root);
     assert_eq!(sources.len(), 2, "{sources:?}");
     assert!(sources[1].outside);
-    assert_eq!(sources[1].path.to_str(), Some("/other/checkout/zzz/src/main/AndroidManifest.xml"));
+    assert_eq!(
+        sources[1].path.to_str(),
+        Some("/other/checkout/zzz/src/main/AndroidManifest.xml")
+    );
 }
 
 #[test]
@@ -903,7 +1024,9 @@ fn relocation_preserves_external_library_with_matching_module_suffix() {
         .0
         .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
     let external = "/vendor/build-tree/app/src/main/AndroidManifest.xml";
-    fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), external));
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(&cache.display().to_string(), external)
+    });
     let doc = fixture.load("debug").result.unwrap();
     let source = &contributors(&doc, "<receiver")[0];
     assert_eq!(source.path.to_str(), Some(external));
@@ -935,13 +1058,19 @@ fn an_aar_under_a_build_folder_keeps_its_links() {
     let archive = fixture.0.join("app/build/fixture-aar/fixture.aar");
     fs::create_dir_all(archive.parent().unwrap()).unwrap();
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-    zip.start_file(NAME, zip::write::SimpleFileOptions::default()).unwrap();
-    zip.write_all(include_bytes!("../tests/fixtures/merged manifest/aar/AndroidManifest.xml")).unwrap();
+    zip.start_file(NAME, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(include_bytes!(
+        "../tests/fixtures/merged manifest/aar/AndroidManifest.xml"
+    ))
+    .unwrap();
     zip.finish().unwrap();
     let cache = fixture
         .0
         .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
-    fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &archive.display().to_string()));
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(&cache.display().to_string(), &archive.display().to_string())
+    });
     let doc = fixture.load("debug").result.unwrap();
     let source = &contributors(&doc, "<receiver")[0];
     assert_eq!(source.kind, Kind::Library);
@@ -963,7 +1092,10 @@ fn wide(root: &Path, count: usize, permissions: usize) -> Project {
     let app_src = root.join("app/src/main/AndroidManifest.xml");
     fs::write(&app_src, "<manifest />\n").unwrap();
     let mut xml = format!("<manifest xmlns:android=\"{ANDROID}\">\n");
-    let mut report = format!("-- Merging decision tree log ---\nmanifest\nADDED from {}:1:1-2:12\n", app_src.display());
+    let mut report = format!(
+        "-- Merging decision tree log ---\nmanifest\nADDED from {}:1:1-2:12\n",
+        app_src.display()
+    );
     for i in 1..=count {
         let dir = root.join(format!("m{i}"));
         fs::create_dir_all(dir.join("src/main")).unwrap();
@@ -983,13 +1115,11 @@ fn wide(root: &Path, count: usize, permissions: usize) -> Project {
             ),
         )
         .unwrap();
-        report += &format!(
-            "MERGED from [:m{i}] {}:1:1-3:12\n",
-            out.display()
-        );
+        report += &format!("MERGED from [:m{i}] {}:1:1-3:12\n", out.display());
     }
     for i in 1..=count {
-        let out = Build::new(&root.join(format!("m{i}")), "debug").library_xml_candidates()[0].clone();
+        let out =
+            Build::new(&root.join(format!("m{i}")), "debug").library_xml_candidates()[0].clone();
         xml += &format!("    <uses-permission android:name=\"dep.{i}\" />\n");
         write!(report, "uses-permission#dep.{i}\nADDED from [:m{i}] {}:2:5-45\n\tandroid:name\n\t\tADDED from [:m{i}] {}:2:22-42\n", out.display(), out.display()).unwrap();
     }
@@ -1008,10 +1138,15 @@ fn wide(root: &Path, count: usize, permissions: usize) -> Project {
 
 #[test]
 fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite wide {}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite wide {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let project = wide(&root, 400, 7000);
-    let report_len = fs::metadata(Build::new(&root.join("app"), "debug").report).unwrap().len();
+    let report_len = fs::metadata(Build::new(&root.join("app"), "debug").report)
+        .unwrap()
+        .len();
     let start = std::time::Instant::now();
     let snapshot = Snapshot::load(&project, &root.join("app"), "debug");
     let elapsed = start.elapsed();
@@ -1029,7 +1164,10 @@ fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
         assert_eq!(sources[0].position, Some(at), "{token}");
     }
     let last = doc.link_at(doc.xml.rfind("app.6999").unwrap()).unwrap();
-    assert_eq!(last.sources[0].path.as_ref(), root.join("app/src/main/AndroidManifest.xml"));
+    assert_eq!(
+        last.sources[0].path.as_ref(),
+        root.join("app/src/main/AndroidManifest.xml")
+    );
     let _ = fs::remove_dir_all(&root);
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
 }
@@ -1037,11 +1175,16 @@ fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
 #[test]
 fn a_record_with_another_checkout_prefix_is_not_mapped_in() {
     let fixture = Fixture::new("two prefixes");
-    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let src = fixture
+        .0
+        .join("feature/src/main/AndroidManifest.xml")
+        .display()
+        .to_string();
     let a = "/old/A/feature/src/main/AndroidManifest.xml";
     let b = "/other/B/feature/src/main/AndroidManifest.xml";
     fixture.edit_report("feature", "debug", |t| {
-        t.replace(&format!("{src}:3:9-67"), &format!("{b}:3:9-67")).replace(&src, a)
+        t.replace(&format!("{src}:3:9-67"), &format!("{b}:3:9-67"))
+            .replace(&src, a)
     });
     let doc = fixture.load("debug").result.unwrap();
     let activity = &contributors(&doc, "<activity")[1];
@@ -1049,13 +1192,20 @@ fn a_record_with_another_checkout_prefix_is_not_mapped_in() {
     assert_eq!(activity.path.to_str(), Some(b));
     let enabled = &contributors(&doc, "android:enabled")[0];
     assert!(!enabled.outside, "{enabled:?}");
-    assert_eq!(enabled.path.as_ref(), fixture.0.join("feature/src/main/AndroidManifest.xml"));
+    assert_eq!(
+        enabled.path.as_ref(),
+        fixture.0.join("feature/src/main/AndroidManifest.xml")
+    );
 }
 
 #[test]
 fn a_configured_external_manifest_is_not_mapped_to_a_local_suffix() {
     let fixture = Fixture::new("configured");
-    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let src = fixture
+        .0
+        .join("feature/src/main/AndroidManifest.xml")
+        .display()
+        .to_string();
     let vendor = "/vendor/feature/src/main/AndroidManifest.xml";
     fs::write(
         fixture.0.join("feature/build.gradle"),
@@ -1072,24 +1222,40 @@ fn a_configured_external_manifest_is_not_mapped_to_a_local_suffix() {
 #[test]
 fn rejected_records_do_not_vote_for_the_checkout_prefix() {
     let fixture = Fixture::new("votes");
-    let src = fixture.0.join("feature/src/main/AndroidManifest.xml").display().to_string();
+    let src = fixture
+        .0
+        .join("feature/src/main/AndroidManifest.xml")
+        .display()
+        .to_string();
     let a = "/old/A/feature/src/main/AndroidManifest.xml";
     let b = "/other/B/feature/src/main/AndroidManifest.xml";
     fixture.edit_report("feature", "debug", |t| {
-        let rejected: String = (1..=60).map(|i| format!("REJECTED from {b}:{i}:1-9\n")).collect();
-        t.replace(&src, a).replacen("activity#", &format!("service#example.rejected\n{rejected}activity#"), 1)
+        let rejected: String = (1..=60)
+            .map(|i| format!("REJECTED from {b}:{i}:1-9\n"))
+            .collect();
+        t.replace(&src, a).replacen(
+            "activity#",
+            &format!("service#example.rejected\n{rejected}activity#"),
+            1,
+        )
     });
     let doc = fixture.load("debug").result.unwrap();
     let enabled = &contributors(&doc, "android:enabled")[0];
     assert!(!enabled.outside, "{enabled:?}");
-    assert_eq!(enabled.path.as_ref(), fixture.0.join("feature/src/main/AndroidManifest.xml"));
+    assert_eq!(
+        enabled.path.as_ref(),
+        fixture.0.join("feature/src/main/AndroidManifest.xml")
+    );
 }
 
 #[test]
 fn two_spellings_of_one_dependency_artifact_keep_all_links() {
     let fixture = Fixture::new("spellings");
     let out = Build::new(&fixture.0.join("feature"), "debug").library_xml_candidates()[0].clone();
-    let alias = fixture.0.join("feature/../feature").join(out.strip_prefix(fixture.0.join("feature")).unwrap());
+    let alias = fixture
+        .0
+        .join("feature/../feature")
+        .join(out.strip_prefix(fixture.0.join("feature")).unwrap());
     fixture.edit_report("app", "debug", |t| {
         t.replace(
             &format!("{}:12:13-35", out.display()),
@@ -1098,29 +1264,55 @@ fn two_spellings_of_one_dependency_artifact_keep_all_links() {
     });
     let doc = fixture.load("debug").result.unwrap();
     assert_eq!(contributors(&doc, "<activity")[1].position, Some((3, 9)));
-    assert_eq!(contributors(&doc, "android:enabled")[0].position, Some((3, 42)));
+    assert_eq!(
+        contributors(&doc, "android:enabled")[0].position,
+        Some((3, 42))
+    );
 }
 
 #[test]
 fn an_outside_file_guards_only_its_own_jump() {
     let fixture = Fixture::new("outside stamp");
-    let outside = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite stamped {}", std::process::id()));
+    let outside = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite stamped {}", std::process::id()));
     fs::create_dir_all(&outside).unwrap();
     let file = outside.join("AndroidManifest.xml");
-    fs::write(&file, fs::read_to_string(fixture.0.join("feature/src/main/AndroidManifest.xml")).unwrap()).unwrap();
+    fs::write(
+        &file,
+        fs::read_to_string(fixture.0.join("feature/src/main/AndroidManifest.xml")).unwrap(),
+    )
+    .unwrap();
     let cache = fixture
         .0
         .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
     // The library is a file outside the project (no label cache, no module).
-    fixture.edit_report("app", "debug", |t| t.replace(&format!("[example.fixture:library:1.0] {}", cache.display()), &format!("[:ghost] {}", file.display())));
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            &format!("[example.fixture:library:1.0] {}", cache.display()),
+            &format!("[:ghost] {}", file.display()),
+        )
+    });
     let snapshot = fixture.load("debug");
     let own = fixture.0.join("app/src/main/AndroidManifest.xml");
     let checker = snapshot.checker();
     assert!(checker.is_current(&file) && checker.is_current(&own));
-    fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
-    assert!(!checker.is_current(&file), "the changed outside file is not followed");
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        !checker.is_current(&file),
+        "the changed outside file is not followed"
+    );
     assert!(checker.is_current(&own), "the other contributors still are");
-    assert!(!inputs_changed(&snapshot.watch()), "the whole view is not stale");
+    assert!(
+        !inputs_changed(&snapshot.watch()),
+        "the whole view is not stale"
+    );
     let _ = fs::remove_dir_all(&outside);
 }
 
@@ -1130,7 +1322,9 @@ fn a_key_shared_by_two_parents_needs_parent_range_evidence() {
     let build = Build::new(&fixture.0.join("app"), "debug");
     let src = fixture.0.join("app/src/main/AndroidManifest.xml");
     let meta = |value: &str| {
-        format!("            <meta-data android:name=\"android.support.PARENT_ACTIVITY\" android:value=\"{value}\" />\n")
+        format!(
+            "            <meta-data android:name=\"android.support.PARENT_ACTIVITY\" android:value=\"{value}\" />\n"
+        )
     };
     let xml = fs::read_to_string(&build.xml).unwrap().replace(
         "    </application>\n",
@@ -1151,7 +1345,10 @@ fn a_key_shared_by_two_parents_needs_parent_range_evidence() {
     let doc = fixture.load("debug").result.unwrap();
     let first = doc.xml.find("<meta-data").unwrap();
     let second = doc.xml.rfind("<meta-data").unwrap();
-    assert_eq!(doc.link_at(first).unwrap().sources[0].position, Some((12, 13)));
+    assert_eq!(
+        doc.link_at(first).unwrap().sources[0].position,
+        Some((12, 13))
+    );
     assert!(
         doc.link_at(second).unwrap().sources.is_empty(),
         "the second activity's metadata must not jump to the first activity's"
@@ -1163,20 +1360,36 @@ fn a_key_shared_by_two_parents_needs_parent_range_evidence() {
 #[test]
 fn an_outside_file_edited_before_the_view_opens_keeps_its_jump_off() {
     let fixture = Fixture::new("outside early");
-    let outside = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite early {}", std::process::id()));
+    let outside = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("droid lite early {}", std::process::id()));
     fs::create_dir_all(&outside).unwrap();
     let file = outside.join("AndroidManifest.xml");
     fs::write(&file, "<manifest />\n").unwrap();
     let cache = fixture
         .0
         .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
-    fixture.edit_report("app", "debug", |t| t.replace(&format!("[example.fixture:library:1.0] {}", cache.display()), &format!("[:ghost] {}", file.display())));
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            &format!("[example.fixture:library:1.0] {}", cache.display()),
+            &format!("[:ghost] {}", file.display()),
+        )
+    });
     // The outside file is edited after the report that holds its coordinates was written.
-    fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
     let snapshot = fixture.load("debug");
     assert!(snapshot.result.is_ok());
     let checker = snapshot.checker();
-    assert!(!checker.is_current(&file), "its coordinates are older than the file");
+    assert!(
+        !checker.is_current(&file),
+        "its coordinates are older than the file"
+    );
     assert!(checker.is_current(&fixture.0.join("app/src/main/AndroidManifest.xml")));
     let _ = fs::remove_dir_all(&outside);
 }

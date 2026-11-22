@@ -33,7 +33,11 @@ impl View {
     /// A manifest was written by the editor: every load and navigation in flight is out of date.
     pub(super) fn invalidate(&mut self, path: &Path) {
         let tracked = self.loaded.as_ref().is_some_and(|l| l.snapshot.uses(path));
-        if tracked || path.file_name().is_some_and(|name| name == "AndroidManifest.xml") {
+        if tracked
+            || path
+                .file_name()
+                .is_some_and(|name| name == "AndroidManifest.xml")
+        {
             self.revision += 1;
         }
     }
@@ -301,7 +305,11 @@ impl App {
                 match read {
                     // The files may have changed while they were read.
                     Some(_) if !checker.is_current(&worker.path) => NavRead::Stale,
-                    Some(text) => NavRead::Text { text, canonical, readonly },
+                    Some(text) => NavRead::Text {
+                        text,
+                        canonical,
+                        readonly,
+                    },
                     None => NavRead::Unreadable,
                 }
             };
@@ -310,7 +318,12 @@ impl App {
                 ctx.request_repaint();
             }
         });
-        self.manifest_view.nav = Some(Nav { ident, origin, source, rx });
+        self.manifest_view.nav = Some(Nav {
+            ident,
+            origin,
+            source,
+            rx,
+        });
     }
 
     /// Opens the contributor once the worker has answered, if the view is still the one clicked:
@@ -335,7 +348,10 @@ impl App {
                     revision: l.revision,
                 }
         }) && self.merged_manifest_selected()
-            && self.tabs.get(self.active).is_some_and(|t| t.path == nav.origin);
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.path == nav.origin);
         let source = nav.source;
         let (Some((line, col)), true) = (source.position, current) else {
             return;
@@ -353,20 +369,35 @@ impl App {
                 self.status = format!("Cannot read {}", source.path.display());
                 return;
             }
-            NavRead::Text { text, canonical, readonly } => (Preread { text, readonly }, canonical),
+            NavRead::Text {
+                text,
+                canonical,
+                readonly,
+            } => (Preread { text, readonly }, canonical),
         };
         // Libraries and files outside the project stay read-only whenever they are opened again.
         // Protected in memory at once; the registry is written on a worker.
-        if (source.kind == Kind::Library || source.outside) && self.readonly_paths.insert(canonical) {
-            let mut paths: Vec<_> = self.readonly_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        if (source.kind == Kind::Library || source.outside) && self.readonly_paths.insert(canonical)
+        {
+            let mut paths: Vec<_> = self
+                .readonly_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
             paths.sort();
             if let Some(root) = self.project.as_ref().map(|p| p.root.clone()) {
-                std::thread::spawn(move || save_setting(&readonly_setting(&root), &paths.join("\n")));
+                std::thread::spawn(move || {
+                    save_setting(&readonly_setting(&root), &paths.join("\n"))
+                });
             }
         }
         // A contributor tab that is already open is refreshed from this read: a clean one takes
         // the new text, a dirty one keeps its buffer and shows the conflict.
-        if let Some(open) = self.tabs.iter_mut().find(|t| t.path == source.path.as_ref()) {
+        if let Some(open) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.path == source.path.as_ref())
+        {
             if open.text != text.text || open.saved != text.text {
                 if !open.dirty() {
                     open.text = text.text.clone();
@@ -375,7 +406,10 @@ impl App {
                     open.reanalyse();
                 } else if open.saved != text.text {
                     open.disk_changed = true;
-                    self.status = format!("{} changed on disk; your unsaved edits are kept", source.path.display());
+                    self.status = format!(
+                        "{} changed on disk; your unsaved edits are kept",
+                        source.path.display()
+                    );
                 }
             }
         }
@@ -1157,7 +1191,10 @@ mod tests {
         h.step();
         let view = &h.state().manifest_view;
         assert!(view.loaded.is_some(), "the old snapshot stays visible");
-        assert_eq!(view.pending.as_ref().map(|p| p.generation), Some(before + 1));
+        assert_eq!(
+            view.pending.as_ref().map(|p| p.generation),
+            Some(before + 1)
+        );
         // Frames while that load runs must not start more loads.
         for _ in 0..6 {
             h.step();
@@ -1166,7 +1203,12 @@ mod tests {
         for _ in 0..500 {
             h.step();
             let view = &h.state().manifest_view;
-            if view.pending.is_none() && view.loaded.as_ref().is_some_and(|l| l.generation == before + 1) {
+            if view.pending.is_none()
+                && view
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|l| l.generation == before + 1)
+            {
                 assert_eq!(view.loads, 2);
                 return;
             }
@@ -1192,7 +1234,11 @@ mod tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.step();
         assert!(!h.state().tabs[active].dirty());
-        assert!(std::fs::read_to_string(&app).unwrap().ends_with("<!-- edit -->\n"));
+        assert!(
+            std::fs::read_to_string(&app)
+                .unwrap()
+                .ends_with("<!-- edit -->\n")
+        );
     }
 
     #[test]
@@ -1211,9 +1257,16 @@ mod tests {
             .join(format!("droid lite outside {}", std::process::id()))
             .join("zzz/src/main/AndroidManifest.xml");
         std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-        std::fs::write(&outside, std::fs::read_to_string(fixture.0.join("feature/src/main/AndroidManifest.xml")).unwrap()).unwrap();
+        std::fs::write(
+            &outside,
+            std::fs::read_to_string(fixture.0.join("feature/src/main/AndroidManifest.xml"))
+                .unwrap(),
+        )
+        .unwrap();
         let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
-        fixture.edit_report("feature", "debug", |t| t.replace(&src.display().to_string(), &outside.display().to_string()));
+        fixture.edit_report("feature", "debug", |t| {
+            t.replace(&src.display().to_string(), &outside.display().to_string())
+        });
         let mut h = harness(&fixture);
         let app = fixture.0.join("app/src/main/AndroidManifest.xml");
         h.state_mut().open_file(&app, None);
@@ -1229,12 +1282,17 @@ mod tests {
         let point = token_position(&h, "<activity");
         h.hover_at(point);
         h.step();
-        h.get_by_label(&format!("{}:3:9", outside.display())).click();
+        h.get_by_label(&format!("{}:3:9", outside.display()))
+            .click();
         settle_nav(&mut h);
         let active = &h.state().tabs[h.state().active];
         assert_eq!(active.path, outside);
         assert!(active.readonly);
-        assert!(h.state().status.contains("outside this project"), "{}", h.state().status);
+        assert!(
+            h.state().status.contains("outside this project"),
+            "{}",
+            h.state().status
+        );
         let _ = std::fs::remove_dir_all(outside.ancestors().nth(4).unwrap());
     }
 
@@ -1247,12 +1305,10 @@ mod tests {
             .map(PathBuf::from)
             .expect("set REAL_APP_ROOT to a built project to run this test");
         let _config = super::super::e2e::config_guard();
-        let mut h = Harness::builder()
-            .with_size([1440.0, 900.0])
-            .build_eframe({
-                let root = root.clone();
-                move |cc| App::new(cc, Some(root))
-            });
+        let mut h = Harness::builder().with_size([1440.0, 900.0]).build_eframe({
+            let root = root.clone();
+            move |cc| App::new(cc, Some(root))
+        });
         for _ in 0..3000 {
             h.step();
             if h.state().project.is_some() {
@@ -1282,7 +1338,11 @@ mod tests {
             .as_ref()
             .and_then(|l| l.snapshot.result.as_ref().ok())
             .expect("the real app must load");
-        assert!(doc.sources.iter().any(|s| s.kind == Kind::Own && s.path.ends_with("app/src/main/AndroidManifest.xml")));
+        assert!(
+            doc.sources.iter().any(
+                |s| s.kind == Kind::Own && s.path.ends_with("app/src/main/AndroidManifest.xml")
+            )
+        );
         let mut times = Vec::new();
         for _ in 0..30 {
             let t = Instant::now();
@@ -1342,7 +1402,11 @@ mod tests {
             for _ in 0..2 {
                 h.state_mut().open_file(path, None);
                 h.step();
-                assert!(h.state().tabs[h.state().active].readonly, "{}", path.display());
+                assert!(
+                    h.state().tabs[h.state().active].readonly,
+                    "{}",
+                    path.display()
+                );
                 let active = h.state().active;
                 h.state_mut().close_tab(active);
                 h.step();
@@ -1395,7 +1459,13 @@ mod tests {
         let tabs = h.state().tabs.len();
         let point_at = |h: &mut Harness<'static, App>| {
             let loaded = h.state_mut().manifest_view.loaded.as_mut().unwrap();
-            loaded.hovered = loaded.snapshot.result.as_ref().unwrap().xml.find("android:enabled");
+            loaded.hovered = loaded
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap()
+                .xml
+                .find("android:enabled");
         };
         // The build moves on: the retained snapshot is shown but cannot navigate.
         h.state_mut().manifest_gen += 1;
@@ -1411,7 +1481,11 @@ mod tests {
         point_at(&mut h);
         h.state_mut().goto_manifest_source();
         settle_nav(&mut h);
-        assert_eq!(h.state().tabs.len(), tabs + 1, "the current snapshot navigates");
+        assert_eq!(
+            h.state().tabs.len(),
+            tabs + 1,
+            "the current snapshot navigates"
+        );
     }
 
     #[test]
@@ -1423,9 +1497,22 @@ mod tests {
             .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
-        h.state_mut().manifest_view.loaded.as_mut().unwrap().next_check = Instant::now();
+        h.state_mut()
+            .manifest_view
+            .loaded
+            .as_mut()
+            .unwrap()
+            .next_check = Instant::now();
         h.step();
-        assert!(h.state().manifest_view.loaded.as_ref().unwrap().checking.is_some());
+        assert!(
+            h.state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .checking
+                .is_some()
+        );
         let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
         std::fs::File::options()
             .write(true)
@@ -1472,10 +1559,8 @@ mod tests {
         for missing in [false, true] {
             let fixture = Fixture::new("editor save2");
             if missing {
-                std::fs::remove_file(
-                    crate::manifest::tests::report_of(&fixture, "app", "debug"),
-                )
-                .unwrap();
+                std::fs::remove_file(crate::manifest::tests::report_of(&fixture, "app", "debug"))
+                    .unwrap();
             }
             let mut h = harness(&fixture);
             dirty(&mut h, &feature(&fixture));
@@ -1493,7 +1578,8 @@ mod tests {
             assert!(is_dirty(&h, &feature(&fixture)), "missing={missing}");
             let status = &h.state().status;
             assert!(
-                status.contains("Not saved") && status.contains("feature/src/main/AndroidManifest.xml"),
+                status.contains("Not saved")
+                    && status.contains("feature/src/main/AndroidManifest.xml"),
                 "{status}"
             );
         }
@@ -1510,7 +1596,11 @@ mod tests {
         assert!(!is_dirty(&h, &feature(&fixture)));
         assert!(is_dirty(&h, &release(&fixture)));
         assert_eq!(h.state().status, "Saved 2 manifests");
-        assert!(std::fs::read_to_string(feature(&fixture)).unwrap().ends_with("<!-- edit -->\n"));
+        assert!(
+            std::fs::read_to_string(feature(&fixture))
+                .unwrap()
+                .ends_with("<!-- edit -->\n")
+        );
     }
 
     #[test]
@@ -1557,13 +1647,20 @@ mod tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.step();
         assert_eq!(h.state().tabs.len(), tabs);
-        assert!(h.state().console.iter().any(|l| l.contains("./gradlew")), "Build ran");
+        assert!(
+            h.state().console.iter().any(|l| l.contains("./gradlew")),
+            "Build ran"
+        );
         h.state_mut().keymap = crate::keymap::Keymap::AndroidStudio;
         h.hover_at(point);
         h.step();
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         settle_nav(&mut h);
-        assert_eq!(h.state().tabs.len(), tabs + 1, "Android Studio: Command+B navigates");
+        assert_eq!(
+            h.state().tabs.len(),
+            tabs + 1,
+            "Android Studio: Command+B navigates"
+        );
     }
 
     #[test]
@@ -1590,20 +1687,42 @@ mod tests {
         let fixture = Fixture::new("editor archive");
         let archive = fixture.0.join(".gradle/caches/library with space.aar");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        zip.start_file("AndroidManifest.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(include_bytes!("../../tests/fixtures/merged manifest/aar/AndroidManifest.xml")).unwrap();
+        zip.start_file(
+            "AndroidManifest.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(include_bytes!(
+            "../../tests/fixtures/merged manifest/aar/AndroidManifest.xml"
+        ))
+        .unwrap();
         zip.finish().unwrap();
         let cache = fixture
             .0
             .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
-        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &archive.display().to_string()));
+        fixture.edit_report("app", "debug", |t| {
+            t.replace(&cache.display().to_string(), &archive.display().to_string())
+        });
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("<receiver").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("<receiver").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source.clone());
         settle_nav(&mut h);
@@ -1617,7 +1736,12 @@ mod tests {
         h.state_mut().open_file(&app, None);
         h.step();
         show_merged(&mut h);
-        std::fs::File::options().write(true).open(&archive).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
         h.state_mut().open_manifest_source(source);
         settle_nav(&mut h);
         assert_eq!(h.state().tabs.len(), tabs, "the old jump is suppressed");
@@ -1633,7 +1757,14 @@ mod tests {
         h.step();
         h.get_by_label("Merged Manifest").click();
         h.step();
-        let cancel = h.state().manifest_view.pending.as_ref().unwrap().cancel.clone();
+        let cancel = h
+            .state()
+            .manifest_view
+            .pending
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
         assert!(!cancel.load(Ordering::Relaxed));
         // A project switch resets the view.
         h.state_mut().manifest_view = Default::default();
@@ -1651,12 +1782,28 @@ mod tests {
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         assert!(h.state().manifest_view.nav.is_some());
-        assert_eq!(h.state().tabs.len(), tabs, "nothing is read on the frame thread");
+        assert_eq!(
+            h.state().tabs.len(),
+            tabs,
+            "nothing is read on the frame thread"
+        );
         settle_nav(&mut h);
         assert_eq!(h.state().tabs.len(), tabs + 1);
     }
@@ -1686,10 +1833,17 @@ mod tests {
         assert!(!h.state_mut().save_tab(active));
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         // Refactor writes and Activity creation use the same guard.
-        assert!(!h.state_mut().write_file(&app, "<manifest>changed</manifest>"));
+        assert!(
+            !h.state_mut()
+                .write_file(&app, "<manifest>changed</manifest>")
+        );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         let module = fixture.0.join("app");
-        h.state_mut().add_to_manifest(&module.join("src/main/kotlin/Main.kt"), "example.fixture.app", "Main");
+        h.state_mut().add_to_manifest(
+            &module.join("src/main/kotlin/Main.kt"),
+            "example.fixture.app",
+            "Main",
+        );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
         let _ = std::fs::remove_dir_all(outside.parent().unwrap());
     }
@@ -1714,7 +1868,10 @@ mod tests {
         assert!(!is_dirty(&h, &app));
         assert!(is_dirty(&h, &feature));
         let status = &h.state().status;
-        assert!(status.starts_with("Saved 1. Not saved:") && status.contains("feature/src/main"), "{status}");
+        assert!(
+            status.starts_with("Saved 1. Not saved:") && status.contains("feature/src/main"),
+            "{status}"
+        );
     }
 
     #[test]
@@ -1727,7 +1884,10 @@ mod tests {
         let wrapper = fixture.0.join("gradlew");
         std::fs::write(
             &wrapper,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\necho BUILD DONE\nexit 0\n", log.display()),
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho BUILD DONE\nexit 0\n",
+                log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1743,19 +1903,29 @@ mod tests {
             h.key_press_modifiers(Modifiers::COMMAND, Key::B);
             for _ in 0..500 {
                 h.step();
-                if h.state().console.iter().any(|l| l == "BUILD DONE") && h.state().gradle.is_none() {
+                if h.state().console.iter().any(|l| l == "BUILD DONE") && h.state().gradle.is_none()
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             panic!("the wrapper did not finish: {:?}", h.state().console);
         };
-        let last = || std::fs::read_to_string(&log).unwrap().lines().last().unwrap().to_string();
+        let last = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .to_string()
+        };
         run(&mut h);
         assert_eq!(last(), ":app:processReleaseMainManifest --console=plain");
         // A library module runs the library task.
-        h.state_mut()
-            .open_file(&fixture.0.join("feature/src/main/AndroidManifest.xml"), None);
+        h.state_mut().open_file(
+            &fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            None,
+        );
         h.step();
         show_merged(&mut h);
         run(&mut h);
@@ -1782,8 +1952,20 @@ mod tests {
         show_merged(&mut h);
         // The click reads the feature manifest while its tab is already open.
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         settle_nav(&mut h);
@@ -1811,8 +1993,20 @@ mod tests {
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         // The selection moves on before the worker's answer is applied.
@@ -1833,7 +2027,9 @@ mod tests {
         h.step();
         h.get_by_label("Merged Manifest").click();
         h.step();
-        assert!(h.state().manifest_view.pending.is_some() && h.state().manifest_view.loaded.is_none());
+        assert!(
+            h.state().manifest_view.pending.is_some() && h.state().manifest_view.loaded.is_none()
+        );
         let before = h.state().manifest_view.loads;
         // The editor writes a manifest while the worker is still loading.
         let active = h.state().active;
@@ -1841,7 +2037,10 @@ mod tests {
         assert!(h.state_mut().save_tab(active));
         wait_loaded(&mut h);
         let view = &h.state().manifest_view;
-        assert!(view.loads > before, "the load that began before the save is repeated");
+        assert!(
+            view.loads > before,
+            "the load that began before the save is repeated"
+        );
         assert_eq!(view.loaded.as_ref().unwrap().revision, view.revision);
     }
 
@@ -1851,11 +2050,25 @@ mod tests {
         let fixture = Fixture::new("editor lib reopen");
         let vendor = fixture.0.join("vendor/lib/extra.xml");
         std::fs::create_dir_all(vendor.parent().unwrap()).unwrap();
-        std::fs::write(&vendor, std::fs::read_to_string(fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml")).unwrap()).unwrap();
-        let cache = fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
-        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &vendor.display().to_string()));
+        std::fs::write(
+            &vendor,
+            std::fs::read_to_string(
+                fixture.0.join(
+                    ".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml",
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = fixture
+            .0
+            .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+        fixture.edit_report("app", "debug", |t| {
+            t.replace(&cache.display().to_string(), &vendor.display().to_string())
+        });
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let point = token_position(&h, "<receiver");
@@ -1868,7 +2081,10 @@ mod tests {
         h.state_mut().open_file(&vendor, None);
         h.step();
         let active = h.state().active;
-        assert!(h.state().tabs[active].readonly, "provenance survives a reopen");
+        assert!(
+            h.state().tabs[active].readonly,
+            "provenance survives a reopen"
+        );
         h.state_mut().tabs[active].text.push('!');
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.step();
@@ -1924,22 +2140,41 @@ mod tests {
         std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
         std::fs::write(&outside, "<manifest>\n</manifest>\n").unwrap();
         let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
-        fixture.edit_report("feature", "debug", |t| t.replace(&src.display().to_string(), &outside.display().to_string()));
+        fixture.edit_report("feature", "debug", |t| {
+            t.replace(&src.display().to_string(), &outside.display().to_string())
+        });
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         settle_nav(&mut h);
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(h.state().tabs.len(), tabs);
-        assert!(h.state().status.starts_with("Cannot read"), "{}", h.state().status);
+        assert!(
+            h.state().status.starts_with("Cannot read"),
+            "{}",
+            h.state().status
+        );
         let _ = std::fs::remove_dir_all(outside.ancestors().nth(4).unwrap());
     }
 
@@ -1948,7 +2183,8 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor gens");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let loads = h.state().manifest_view.loads;
@@ -1968,13 +2204,26 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor late");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         // The metadata check replaced the snapshot with an equal one (same module, variant,
@@ -1993,7 +2242,10 @@ mod tests {
         h.state_mut().open_file(&app, None);
         h.step();
         let active = h.state().active;
-        let outside_dir = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite dangling {}", std::process::id()));
+        let outside_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("droid lite dangling {}", std::process::id()));
         std::fs::create_dir_all(&outside_dir).unwrap();
         let target = outside_dir.join("missing.xml");
         std::fs::remove_file(&app).unwrap();
@@ -2013,18 +2265,39 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor custom name");
         let custom = fixture.0.join("feature/src/main/FeatureManifest.xml");
-        std::fs::copy(fixture.0.join("feature/src/main/AndroidManifest.xml"), &custom).unwrap();
+        std::fs::copy(
+            fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            &custom,
+        )
+        .unwrap();
         let original = fixture.0.join("feature/src/main/AndroidManifest.xml");
-        fixture.edit_report("feature", "debug", |t| t.replace(&original.display().to_string(), &custom.display().to_string()));
+        fixture.edit_report("feature", "debug", |t| {
+            t.replace(
+                &original.display().to_string(),
+                &custom.display().to_string(),
+            )
+        });
         let mut h = harness(&fixture);
         dirty(&mut h, &custom);
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
         show_merged(&mut h);
-        assert!(h.state().manifest_view.loaded.as_ref().unwrap().snapshot.uses(&custom));
+        assert!(
+            h.state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .uses(&custom)
+        );
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.step();
         assert!(!is_dirty(&h, &custom), "{}", h.state().status);
-        assert!(std::fs::read_to_string(&custom).unwrap().ends_with("<!-- edit -->\n"));
+        assert!(
+            std::fs::read_to_string(&custom)
+                .unwrap()
+                .ends_with("<!-- edit -->\n")
+        );
     }
 
     #[test]
@@ -2032,13 +2305,21 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor nosrc");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("nosrc/build.gradle"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("nosrc/build.gradle"), None);
         h.step();
         show_merged(&mut h);
         let loaded = h.state().manifest_view.loaded.as_ref().unwrap();
         assert!(loaded.module.ends_with("nosrc"));
-        let doc = loaded.snapshot.result.as_ref().expect("the module's own outputs load");
-        let at = doc.xml.find("<uses-permission android:name=\"example.permission.NOSRC").unwrap();
+        let doc = loaded
+            .snapshot
+            .result
+            .as_ref()
+            .expect("the module's own outputs load");
+        let at = doc
+            .xml
+            .find("<uses-permission android:name=\"example.permission.NOSRC")
+            .unwrap();
         let sources = &doc.link_at(at).unwrap().sources;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].kind, Kind::Generated);
@@ -2068,7 +2349,19 @@ mod tests {
         h.step();
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
-        let at = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap().xml.find("<uses-permission android:name=\"android.permission.READ_PHONE_STATE").unwrap();
+        let at = h
+            .state()
+            .manifest_view
+            .loaded
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .result
+            .as_ref()
+            .unwrap()
+            .xml
+            .find("<uses-permission android:name=\"android.permission.READ_PHONE_STATE")
+            .unwrap();
         h.state_mut().manifest_view.loaded.as_mut().unwrap().hovered = Some(at);
         assert!(h.state_mut().goto_manifest_source());
         settle_nav(&mut h);
@@ -2086,9 +2379,12 @@ mod tests {
             .0
             .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
         std::fs::copy(&cache, &vendor).unwrap();
-        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &vendor.display().to_string()));
+        fixture.edit_report("app", "debug", |t| {
+            t.replace(&cache.display().to_string(), &vendor.display().to_string())
+        });
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let point = token_position(&h, "<receiver");
@@ -2108,7 +2404,11 @@ mod tests {
             h.step();
             h.step();
             let tab = &h.state().tabs[h.state().active];
-            assert!(!tab.dirty(), "Restore {i} dirtied the buffer: {:?}", tab.text);
+            assert!(
+                !tab.dirty(),
+                "Restore {i} dirtied the buffer: {:?}",
+                tab.text
+            );
         }
         let tab = &h.state().tabs[h.state().active];
         // A restore would put the older text in the buffer, unsaved.
@@ -2121,9 +2421,18 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor save unknown");
         let custom = fixture.0.join("feature/src/main/FeatureManifest.xml");
-        std::fs::copy(fixture.0.join("feature/src/main/AndroidManifest.xml"), &custom).unwrap();
+        std::fs::copy(
+            fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            &custom,
+        )
+        .unwrap();
         let original = fixture.0.join("feature/src/main/AndroidManifest.xml");
-        fixture.edit_report("feature", "debug", |t| t.replace(&original.display().to_string(), &custom.display().to_string()));
+        fixture.edit_report("feature", "debug", |t| {
+            t.replace(
+                &original.display().to_string(),
+                &custom.display().to_string(),
+            )
+        });
         let mut h = harness(&fixture);
         dirty(&mut h, &custom);
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
@@ -2131,7 +2440,11 @@ mod tests {
         h.step();
         // The first load is pending: the membership is unknown, so the custom file is named.
         h.state_mut().save_manifest_inputs();
-        assert!(h.state().status.contains("FeatureManifest.xml"), "{}", h.state().status);
+        assert!(
+            h.state().status.contains("FeatureManifest.xml"),
+            "{}",
+            h.state().status
+        );
         assert!(is_dirty(&h, &custom));
         // After a load whose links went stale, the known membership still saves it.
         wait_loaded(&mut h);
@@ -2144,7 +2457,9 @@ mod tests {
     fn a_differently_named_alias_of_a_generated_manifest_is_not_written() {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor alias");
-        let generated = fixture.0.join("feature/build/intermediates/packaged_manifests/debug/AndroidManifest.xml");
+        let generated = fixture
+            .0
+            .join("feature/build/intermediates/packaged_manifests/debug/AndroidManifest.xml");
         std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
         std::fs::write(&generated, "<manifest />\n").unwrap();
         let alias = fixture.0.join("app/copied.xml");
@@ -2157,7 +2472,10 @@ mod tests {
         h.state_mut().tabs[active].readonly = false;
         h.state_mut().tabs[active].text.push('!');
         assert!(!h.state_mut().save_tab(active));
-        assert_eq!(std::fs::read_to_string(&generated).unwrap(), "<manifest />\n");
+        assert_eq!(
+            std::fs::read_to_string(&generated).unwrap(),
+            "<manifest />\n"
+        );
     }
 
     #[test]
@@ -2170,10 +2488,13 @@ mod tests {
             .0
             .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
         std::fs::copy(&cache, &vendor).unwrap();
-        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &vendor.display().to_string()));
+        fixture.edit_report("app", "debug", |t| {
+            t.replace(&cache.display().to_string(), &vendor.display().to_string())
+        });
         {
             let mut h = harness(&fixture);
-            h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+            h.state_mut()
+                .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
             h.step();
             show_merged(&mut h);
             let point = token_position(&h, "<receiver");
@@ -2198,7 +2519,12 @@ mod tests {
         let active = h.state().active;
         let before = h.state().tabs[active].text.clone();
         let popup = |rev: u64| assist::FixPopup {
-            fixes: vec![crate::android_kit::Fix { label: "x".into(), edits: vec![(0..0, "X".into())], imports: vec![], string: None }],
+            fixes: vec![crate::android_kit::Fix {
+                label: "x".into(),
+                edits: vec![(0..0, "X".into())],
+                imports: vec![],
+                string: None,
+            }],
             selected: 0,
             pos: egui::pos2(0.0, 0.0),
             frame: 0,
@@ -2234,8 +2560,20 @@ mod tests {
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
-            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap())
+                .unwrap()
+                .sources[0]
+                .clone()
         };
         h.state_mut().open_manifest_source(source);
         h.state_mut().select_merged_manifest(None);
@@ -2247,12 +2585,23 @@ mod tests {
     #[test]
     fn a_library_only_project_offers_its_variants_for_the_merged_view() {
         let _config = super::super::e2e::config_guard();
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite libonly {}", std::process::id()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("droid lite libonly {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("lib/src/main")).unwrap();
         std::fs::write(root.join("settings.gradle"), "include ':lib'\n").unwrap();
-        std::fs::write(root.join("lib/build.gradle"), "plugins { id 'com.android.library' }\nandroid { buildTypes { release { } } }\n").unwrap();
-        std::fs::write(root.join("lib/src/main/AndroidManifest.xml"), "<manifest />\n").unwrap();
+        std::fs::write(
+            root.join("lib/build.gradle"),
+            "plugins { id 'com.android.library' }\nandroid { buildTypes { release { } } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lib/src/main/AndroidManifest.xml"),
+            "<manifest />\n",
+        )
+        .unwrap();
         let mut h = Harness::builder().with_size([1440.0, 900.0]).build_eframe({
             let root = root.clone();
             move |cc| App::new(cc, Some(root))
@@ -2271,7 +2620,16 @@ mod tests {
 
     fn open_source_of(h: &mut Harness<'static, App>, token: &str) {
         let source = {
-            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
+            let doc = h
+                .state()
+                .manifest_view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .result
+                .as_ref()
+                .unwrap();
             doc.link_at(doc.xml.find(token).unwrap()).unwrap().sources[0].clone()
         };
         h.state_mut().open_manifest_source(source);
@@ -2284,16 +2642,20 @@ mod tests {
         let fixture = Fixture::new("editor refresh");
         let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         open_source_of(&mut h, "android:enabled");
         assert_eq!(h.state().tabs[h.state().active].path, feature);
         // The file changes elsewhere; the clean tab is stale until the next jump reads it.
-        let newer = std::fs::read_to_string(&feature).unwrap().replace("Feature", "Newer");
+        let newer = std::fs::read_to_string(&feature)
+            .unwrap()
+            .replace("Feature", "Newer");
         std::fs::write(&feature, &newer).unwrap();
         let feature_tab = h.state().active;
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         // (the snapshot is stale now, so refresh it by hand for this test)
@@ -2314,14 +2676,28 @@ mod tests {
         dirty(&mut h, &feature);
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
         show_merged(&mut h);
-        let tab = h.state().tabs.iter().position(|t| t.path == feature).unwrap();
+        let tab = h
+            .state()
+            .tabs
+            .iter()
+            .position(|t| t.path == feature)
+            .unwrap();
         h.state_mut().tabs[tab].disk_changed = true;
         let disk = std::fs::read(&feature).unwrap();
         let buffer = h.state().tabs[tab].text.clone();
         h.state_mut().save_manifest_inputs();
-        assert_eq!(std::fs::read(&feature).unwrap(), disk, "the disk edit is kept");
+        assert_eq!(
+            std::fs::read(&feature).unwrap(),
+            disk,
+            "the disk edit is kept"
+        );
         assert_eq!(h.state().tabs[tab].text, buffer, "the buffer is kept");
-        assert!(h.state().status.contains("changed on disk") && h.state().status.contains("feature/src/main"), "{}", h.state().status);
+        assert!(
+            h.state().status.contains("changed on disk")
+                && h.state().status.contains("feature/src/main"),
+            "{}",
+            h.state().status
+        );
     }
 
     #[test]
@@ -2329,15 +2705,29 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor incomplete");
         let entry = fixture.0.join("feature/src/main/entry.xml");
-        std::fs::copy(fixture.0.join("feature/src/main/AndroidManifest.xml"), &entry).unwrap();
+        std::fs::copy(
+            fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            &entry,
+        )
+        .unwrap();
         let mut h = harness(&fixture);
         dirty(&mut h, &entry);
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
         show_merged(&mut h);
         // A load that stopped early at Stale has not read every dependency.
-        h.state_mut().manifest_view.loaded.as_mut().unwrap().snapshot.result = Err(Unavailable::Stale);
+        h.state_mut()
+            .manifest_view
+            .loaded
+            .as_mut()
+            .unwrap()
+            .snapshot
+            .result = Err(Unavailable::Stale);
         h.state_mut().save_manifest_inputs();
-        assert!(h.state().status.contains("entry.xml"), "{}", h.state().status);
+        assert!(
+            h.state().status.contains("entry.xml"),
+            "{}",
+            h.state().status
+        );
         assert!(is_dirty(&h, &entry));
     }
 
@@ -2351,9 +2741,12 @@ mod tests {
             .0
             .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
         std::fs::copy(&cache, &vendor).unwrap();
-        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &vendor.display().to_string()));
+        fixture.edit_report("app", "debug", |t| {
+            t.replace(&cache.display().to_string(), &vendor.display().to_string())
+        });
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
         let point = token_position(&h, "<receiver");
@@ -2382,15 +2775,32 @@ mod tests {
         .unwrap();
         let log = fixture.0.join("gradle-args.log");
         let wrapper = fixture.0.join("gradlew");
-        std::fs::write(&wrapper, format!("#!/bin/sh\necho \"$@\" >> '{}'\necho DONE\nexit 0\n", log.display())).unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho DONE\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut h = harness(&fixture);
         h.state_mut().variant = "freeDebug".into();
-        h.state_mut().open_file(&fixture.0.join("feature/src/main/AndroidManifest.xml"), None);
+        h.state_mut().open_file(
+            &fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            None,
+        );
         h.step();
         show_merged(&mut h);
-        assert_eq!(h.state().merged_variant(), "debug", "the library has no free flavor");
-        assert_eq!(h.state().selected_module_variants(), vec!["debug".to_string(), "release".to_string()]);
+        assert_eq!(
+            h.state().merged_variant(),
+            "debug",
+            "the library has no free flavor"
+        );
+        assert_eq!(
+            h.state().selected_module_variants(),
+            vec!["debug".to_string(), "release".to_string()]
+        );
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         for _ in 0..500 {
             h.step();
@@ -2400,10 +2810,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap().lines().last().unwrap(),
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
             ":feature:processDebugManifest --console=plain"
         );
-        assert!(crate::device::is_app_plugin("alias(libs.plugins.androidApplication)"));
+        assert!(crate::device::is_app_plugin(
+            "alias(libs.plugins.androidApplication)"
+        ));
     }
 
     #[test]
@@ -2411,14 +2827,25 @@ mod tests {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor supersede");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         h.get_by_label("Merged Manifest").click();
         h.step();
-        let cancel = h.state().manifest_view.pending.as_ref().unwrap().cancel.clone();
+        let cancel = h
+            .state()
+            .manifest_view
+            .pending
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
         // The build moved on while the first load was running.
         h.state_mut().manifest_gen += 1;
         h.step();
-        assert!(cancel.load(Ordering::Relaxed), "the obsolete worker was told to stop");
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the obsolete worker was told to stop"
+        );
     }
 }

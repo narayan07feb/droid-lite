@@ -116,9 +116,18 @@ impl Checker {
     /// It reads file metadata, so it belongs on a worker.
     pub fn is_current(&self, path: &Path) -> bool {
         let text = path.to_string_lossy();
-        let file = text.split_once("!/").map_or(path, |(archive, _)| Path::new(archive));
-        let same = |path: &Path| self.inputs.get(path).is_none_or(|old| modified(path) == *old);
-        let outside_same = self.outside.get(file).is_none_or(|old| modified(file) == *old);
+        let file = text
+            .split_once("!/")
+            .map_or(path, |(archive, _)| Path::new(archive));
+        let same = |path: &Path| {
+            self.inputs
+                .get(path)
+                .is_none_or(|old| modified(path) == *old)
+        };
+        let outside_same = self
+            .outside
+            .get(file)
+            .is_none_or(|old| modified(file) == *old);
         same(file) && outside_same && self.artifacts.iter().all(|artifact| same(artifact))
     }
 }
@@ -226,7 +235,10 @@ pub fn protected(root: Option<&Path>, path: &Path) -> bool {
         Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
             return path.file_name().is_some_and(|name| name == NAME);
         }
-        Err(_) => match (path.parent().and_then(|p| fs::canonicalize(p).ok()), path.file_name()) {
+        Err(_) => match (
+            path.parent().and_then(|p| fs::canonicalize(p).ok()),
+            path.file_name(),
+        ) {
             (Some(parent), Some(name)) => parent.join(name),
             _ => return path.file_name().is_some_and(|name| name == NAME),
         },
@@ -325,7 +337,10 @@ fn report_path(build: &Path, variant: &str) -> PathBuf {
         .find(|entry| {
             let name = entry.file_name();
             name.to_str()
-                .and_then(|n| n.strip_prefix("manifest-merger-")?.strip_suffix("-report.txt"))
+                .and_then(|n| {
+                    n.strip_prefix("manifest-merger-")?
+                        .strip_suffix("-report.txt")
+                })
                 .is_some_and(|base| base.replace('-', "").to_ascii_lowercase() == wanted)
         })
         .map_or(exact, |entry| entry.path())
@@ -489,7 +504,9 @@ impl Resolver<'_> {
             return known.clone();
         }
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.identities.borrow_mut().insert(path.to_path_buf(), canonical.clone());
+        self.identities
+            .borrow_mut()
+            .insert(path.to_path_buf(), canonical.clone());
         canonical
     }
 
@@ -600,7 +617,10 @@ impl Resolver<'_> {
                         self.outside_inputs.insert(file.to_path_buf(), time);
                     }
                     // Only a missing source of this project's own modules means the merge is stale.
-                    if tracked && stamp.is_none() && decision.start.is_some() && self.module_src(file)
+                    if tracked
+                        && stamp.is_none()
+                        && decision.start.is_some()
+                        && self.module_src(file)
                     {
                         return Err(Unavailable::Stale);
                     }
@@ -655,9 +675,10 @@ impl Resolver<'_> {
 
     /// A file under `src` of one of the project's modules.
     fn module_src(&self, path: &Path) -> bool {
-        self.project
-            .module_of(path)
-            .is_some_and(|m| path.strip_prefix(&m.dir).is_ok_and(|rel| rel.starts_with("src")))
+        self.project.module_of(path).is_some_and(|m| {
+            path.strip_prefix(&m.dir)
+                .is_ok_and(|rel| rel.starts_with("src"))
+        })
     }
 
     /// Relocation rule (build caches restore reports written by another checkout):
@@ -679,7 +700,11 @@ impl Resolver<'_> {
         let rel = own.strip_prefix(root).ok()?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for node in report.values() {
-            for d in node.element.iter().chain(node.attributes.values().flatten()) {
+            for d in node
+                .element
+                .iter()
+                .chain(node.attributes.values().flatten())
+            {
                 let foreign = d.path.is_absolute()
                     && !d.path.starts_with(root)
                     && !gradle_cache(&d.path)
@@ -687,11 +712,17 @@ impl Resolver<'_> {
                 if d.action == Action::Other || d.label.is_some() || !foreign {
                     continue;
                 }
-                let Some(text) = d.path.to_str() else { continue };
+                let Some(text) = d.path.to_str() else {
+                    continue;
+                };
                 let marker = Path::new("/").join(rel).join("src");
-                let Some(marker) = marker.to_str() else { continue };
+                let Some(marker) = marker.to_str() else {
+                    continue;
+                };
                 // `<prefix><marker>/<set>/AndroidManifest.xml`
-                let Some(at) = text.rfind(&format!("{marker}/")) else { continue };
+                let Some(at) = text.rfind(&format!("{marker}/")) else {
+                    continue;
+                };
                 let tail = &text[at + marker.len() + 1..];
                 if tail.split('/').count() == 2 && tail.ends_with("/AndroidManifest.xml") {
                     *counts.entry(text[..at].to_string()).or_default() += 1;
@@ -712,7 +743,13 @@ impl Resolver<'_> {
         })
     }
 
-    fn relocation(&self, d: &Decision, own: &Path, prefix: &str, restored: bool) -> Option<PathBuf> {
+    fn relocation(
+        &self,
+        d: &Decision,
+        own: &Path,
+        prefix: &str,
+        restored: bool,
+    ) -> Option<PathBuf> {
         let root = &self.project.root;
         let path: &Path = &d.path;
         if !path.is_absolute()
@@ -724,9 +761,13 @@ impl Resolver<'_> {
             return None;
         }
         let module_dir = match d.label.as_deref() {
-            Some(name) if name.starts_with(':') => {
-                self.project.modules.iter().find(|m| m.name == name)?.dir.clone()
-            }
+            Some(name) if name.starts_with(':') => self
+                .project
+                .modules
+                .iter()
+                .find(|m| m.name == name)?
+                .dir
+                .clone(),
             Some(_) => return None,
             None => own.to_path_buf(),
         };
@@ -774,7 +815,10 @@ impl Resolver<'_> {
                 if !foreign {
                     continue;
                 }
-                match prefix.as_deref().and_then(|p| self.relocation(d, own, p, restored)) {
+                match prefix
+                    .as_deref()
+                    .and_then(|p| self.relocation(d, own, p, restored))
+                {
                     Some(mapped) => d.path = mapped.into(),
                     None => d.outside = true,
                 }
@@ -1040,8 +1084,9 @@ fn build_spans(
             .and_then(|n| records.get(&n.id()))
             .map_or(&[], Vec::as_slice);
         let shared = parents_of.get(key).is_some_and(|set| set.len() > 1);
-        let mut origins =
-            decision.map_or_else(Vec::new, |d| scoped(&d.element, parents, shared && !parents.is_empty()));
+        let mut origins = decision.map_or_else(Vec::new, |d| {
+            scoped(&d.element, parents, shared && !parents.is_empty())
+        });
         let occurrence = (parent, key);
         if occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
             let added: Vec<_> = origins

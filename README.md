@@ -152,4 +152,5 @@ Use it with `DROID_LITE_OPEN=<file>`, `DROID_LITE_SEARCH=<query>` or `DROID_LITE
 - Whether a module has no source manifest is cached for three seconds, so a manifest created by hand shows its merged button after that time.
 - Dependency chains longer than 128 modules, and loops through other spellings of the same path, end the load with "could not be read".
 - Windows paths are not handled.
-
+- A superseded load is cancelled between modules, not inside the parse of one very large report.
+- The 400-module scale test runs the loader directly; it does not drive the editor jump through the UI worker.
