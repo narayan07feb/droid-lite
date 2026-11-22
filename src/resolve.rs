@@ -210,6 +210,13 @@ impl FileInfo {
     fn newline_before(&self, i: usize) -> bool {
         i == 0 || self.text[self.end(i - 1)..self.start(i)].contains('\n')
     }
+    /// Whether token `i` sits on an `import` line (a name there is a path, never a use).
+    fn in_import(&self, mut i: usize) -> bool {
+        while i > 0 && !self.newline_before(i) {
+            i -= 1;
+        }
+        self.t(i) == "import"
+    }
     fn ident(&self, i: usize) -> bool {
         matches!(self.kind(i), Some(Tok::Ident))
             || self.kind(i) == Some(Tok::Keyword)
@@ -4004,7 +4011,7 @@ impl FileInfo {
     /// spelling: another name (`x.foo` for `getFoo`), or its own name (an `isFoo` getter) used
     /// neither as a call (`(`, `<`, a trailing `{`) nor as a reference (`::isFoo`).
     fn property_spelling(&self, i: usize, method: &str) -> bool {
-        if self.java {
+        if self.java || self.in_import(i) {
             return false;
         }
         if self.name(i) != method {
@@ -7791,7 +7798,7 @@ class Use {
         let (i, t) = project(&[
             (
                 "/p/J.java",
-                "package a;\npublic class J {\n    public int count;\n    public void run() {}\n    public void on(Runnable r) {}\n    public <T> T fetch(String k) { return null; }\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n    public void over(int x) {}\n    public void over(String x) {}\n    public String getName() { return null; }\n    public void setName(String n) {}\n    public int foo;\n    public int getFoo() { return 0; }\n    public static int twice(int x) { return x; }\n    public Integer getBoxed() { return 0; }\n    public void setBoxed(int b) {}\n    public int get_x() { return 0; }\n}\n",
+                "package a;\npublic class J {\n    public int count;\n    public void run() {}\n    public void on(Runnable r) {}\n    public <T> T fetch(String k) { return null; }\n    public int size() { return 0; }\n    public int getSize() { return 0; }\n    public void over(int x) {}\n    public void over(String x) {}\n    public String getName() { return null; }\n    public void setName(String n) {}\n    public int foo;\n    public int getFoo() { return 0; }\n    public static int twice(int x) { return x; }\n    public Integer getBoxed() { return 0; }\n    public void setBoxed(int b) {}\n    public int get_x() { return 0; }\n    public static void setStat(int s) {}\n    public static int getStat() { return 0; }\n    public static boolean isFlag() { return false; }\n}\n",
             ),
             (
                 "/p/K.kt",
@@ -7816,6 +7823,10 @@ class Use {
             (
                 "/p/Y.java",
                 "package b;\nimport a.Obj;\nclass Y {\n    int f() { return Obj.INSTANCE.getO(); }\n}\n",
+            ),
+            (
+                "/p/I.kt",
+                "package c\nimport a.J.setStat\nimport a.J.setStat as ss\nimport a.J.getStat\nimport a.J.isFlag\n",
             ),
         ]);
         let r = Resolver::new(&i, &t);
@@ -7896,6 +7907,10 @@ class Use {
                 "getO",
                 1,
             ),
+            ("Kotlin import of a Java setter", "/p/I.kt", "setStat", 1),
+            ("Kotlin import of a Java setter, aliased", "/p/I.kt", "setStat", 2),
+            ("Kotlin import of a Java getter", "/p/I.kt", "getStat", 1),
+            ("Kotlin import of a Java isX getter", "/p/I.kt", "isFlag", 1),
         ];
         forms
             .iter()
@@ -7956,6 +7971,10 @@ class Use {
             "/p/J.java:18",
             "/p/O.kt:8",
             "/p/O.kt:8",
+            "/p/J.java:19",
+            "/p/J.java:19",
+            "/p/J.java:20",
+            "/p/J.java:21",
         ];
         let got: Vec<&str> = rows.iter().map(|(_, g)| g.as_str()).collect();
         assert_eq!(got, want);
