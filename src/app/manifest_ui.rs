@@ -23,6 +23,8 @@ pub(super) struct View {
     /// Counts manifest writes by the editor. A snapshot or a navigation read that began before
     /// the latest write has an older revision and is never used.
     revision: u64,
+    /// The variant picked in this view for each module (the app's own pick is left alone).
+    pub(super) picked: HashMap<PathBuf, String>,
     /// Last snapshot id handed out.
     next_id: u64,
     #[cfg(test)]
@@ -188,10 +190,30 @@ impl App {
     /// module's first (a library without the app's flavors).
     pub(super) fn merged_variant(&self) -> String {
         let variants = self.selected_module_variants();
-        if variants.is_empty() || variants.contains(&self.variant) {
-            self.variant.clone()
-        } else {
-            variants[0].clone()
+        let module = self
+            .project
+            .as_ref()
+            .zip(self.tabs.get(self.active))
+            .and_then(|(p, tab)| p.module_of(&tab.path))
+            .map(|m| m.dir.clone());
+        let picked = module.and_then(|dir| self.manifest_view.picked.get(&dir).cloned());
+        match picked {
+            Some(v) if variants.is_empty() || variants.contains(&v) => v,
+            _ if variants.is_empty() || variants.contains(&self.variant) => self.variant.clone(),
+            _ => variants[0].clone(),
+        }
+    }
+
+    /// Picks a variant for the selected module in the Merged Manifest view only.
+    pub(super) fn pick_merged_variant(&mut self, variant: String) {
+        let dir = self
+            .project
+            .as_ref()
+            .zip(self.tabs.get(self.active))
+            .and_then(|(p, tab)| p.module_of(&tab.path))
+            .map(|m| m.dir.clone());
+        if let Some(dir) = dir {
+            self.manifest_view.picked.insert(dir, variant);
         }
     }
 
@@ -454,7 +476,7 @@ impl App {
             .chain(letters)
             .collect();
         // Apps write process<Variant>MainManifest, libraries process<Variant>Manifest.
-        let task = if crate::device::is_app_plugin(&build) {
+        let task = if crate::device::has_main_manifest_task(&build) {
             format!("process{variant}MainManifest")
         } else {
             format!("process{variant}Manifest")
@@ -2929,5 +2951,84 @@ mod tests {
             h.state().status
         );
         let _ = std::fs::remove_dir_all(outside.parent().unwrap());
+    }
+
+    #[test]
+    fn a_dynamic_feature_takes_the_main_manifest_task() {
+        use std::os::unix::fs::PermissionsExt;
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor dynamic");
+        std::fs::write(
+            fixture.0.join("feature/build.gradle"),
+            "plugins { id 'com.android.dynamic-feature' }\nandroid { namespace 'example.fixture.feature' }\n",
+        )
+        .unwrap();
+        let log = fixture.0.join("gradle-args.log");
+        let wrapper = fixture.0.join("gradlew");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho DONE\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut h = harness(&fixture);
+        h.state_mut().open_file(
+            &fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            None,
+        );
+        h.step();
+        show_merged(&mut h);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+        for _ in 0..500 {
+            h.step();
+            if h.state().console.iter().any(|l| l == "DONE") && h.state().gradle.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+            ":feature:processDebugMainManifest --console=plain"
+        );
+    }
+
+    #[test]
+    fn the_merged_view_picks_its_variant_per_module_and_leaves_run_app_alone() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor per module");
+        std::fs::write(
+            fixture.0.join("app/build.gradle"),
+            "plugins { id 'com.android.application' }\nandroid { flavorDimensions 'tier'\n productFlavors { free { dimension 'tier' } } }\n",
+        )
+        .unwrap();
+        let mut h = harness(&fixture);
+        h.state_mut().variant = "freeDebug".into();
+        h.state_mut().open_file(
+            &fixture.0.join("feature/src/main/AndroidManifest.xml"),
+            None,
+        );
+        h.step();
+        h.state_mut().pick_merged_variant("release".into());
+        assert_eq!(h.state().merged_variant(), "release");
+        assert_eq!(
+            h.state().variant,
+            "freeDebug",
+            "Run App keeps the app's variant"
+        );
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        assert_eq!(
+            h.state().merged_variant(),
+            "freeDebug",
+            "the app view is not affected"
+        );
     }
 }

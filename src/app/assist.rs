@@ -586,13 +586,18 @@ impl App {
             .show_ui(ui, |ui| {
                 for v in list.clone() {
                     if ui.selectable_label(shown == v, &v).clicked() {
-                        self.variant = v;
-                        self.save_session(true);
+                        if merged {
+                            // The merged view's pick is per module; Run App keeps its variant.
+                            self.pick_merged_variant(v);
+                        } else {
+                            self.variant = v;
+                            self.save_session(true);
+                        }
                     }
                 }
             });
         super::run_ui::name_combo(&r.response, "Build variant");
-        if r.response.clicked() {
+        if r.response.clicked() && !merged {
             self.load_variants();
         }
         r.response

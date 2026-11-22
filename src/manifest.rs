@@ -161,6 +161,7 @@ impl Snapshot {
             too_deep: false,
             missing_newest: None,
             partial: false,
+            source_texts: Default::default(),
             artifacts: Vec::new(),
             cancel,
         };
@@ -364,6 +365,14 @@ enum Action {
     Other,
 }
 
+/// Where one repeated element stands in its source XML.
+struct Occurrence {
+    start: Position,
+    end: Position,
+    attrs: HashMap<String, Position>,
+}
+
+#[derive(Clone)]
 struct Decision {
     action: Action,
     path: Arc<Path>,
@@ -502,6 +511,8 @@ struct Resolver<'a> {
     missing_newest: Option<SystemTime>,
     /// A Stale result left before the remaining inputs were visited.
     partial: bool,
+    /// Text of contributor manifests read to tell apart repeated elements (cached per load).
+    source_texts: std::cell::RefCell<HashMap<PathBuf, Option<Arc<str>>>>,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
 }
@@ -579,6 +590,11 @@ impl Resolver<'_> {
                 newest = newest.max(self.stamp(&set.path().join(NAME)));
             }
         }
+        // The build script decides where the manifest comes from (`manifest.srcFile`): a change
+        // after the merge makes the merge stale, for this module and every dependency followed.
+        for name in ["build.gradle", "build.gradle.kts"] {
+            newest = newest.max(self.stamp(&module.join(name)));
+        }
         let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
             self.missing_newest = self.missing_newest.max(newest);
             return Err(Unavailable::Missing);
@@ -613,7 +629,11 @@ impl Resolver<'_> {
                             self.partial = true;
                             return Err(Unavailable::Stale);
                         }
-                        Err(_) => newest = newest.max(self.missing_newest.take()),
+                        Err(_) => {
+                            // Its links are gone and so is what it would have named as inputs.
+                            self.partial = true;
+                            newest = newest.max(self.missing_newest.take());
+                        }
                     }
                 } else {
                     let file = decision
@@ -879,6 +899,61 @@ impl Resolver<'_> {
         }
     }
 
+    /// The source XML of a contributor, read once.
+    fn source_text(&self, path: &Path) -> Option<Arc<str>> {
+        if let Some(known) = self.source_texts.borrow().get(path) {
+            return known.clone();
+        }
+        let text = fs::read_to_string(path).ok().map(Arc::from);
+        self.source_texts
+            .borrow_mut()
+            .insert(path.to_path_buf(), text.clone());
+        text
+    }
+
+    /// One merged element among several that share a single report record (two `<data>` in one
+    /// filter): the same-tag sibling of the recorded source element that stands at the same
+    /// index. `None` when the source cannot be read or has another number of such siblings.
+    fn source_occurrence(&self, d: &Decision, index: usize, count: usize) -> Option<Occurrence> {
+        let text = self.source_text(&d.path)?;
+        let doc = roxmltree::Document::parse(&text).ok()?;
+        let (line, col) = d.start?;
+        let pos = |at: usize| {
+            let p = doc.text_pos_at(at);
+            (p.row, p.col)
+        };
+        let target = doc
+            .descendants()
+            .filter(roxmltree::Node::is_element)
+            .find(|n| pos(n.range().start) == (line, col))?;
+        let tag = target.tag_name().name();
+        let siblings: Vec<_> = target
+            .parent_element()?
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == tag)
+            .collect();
+        if siblings.len() != count {
+            return None;
+        }
+        let sibling = siblings[index];
+        let attrs = sibling
+            .attributes()
+            .map(|a| {
+                let name = match a.namespace() {
+                    Some(ANDROID) => format!("android:{}", a.name()),
+                    Some(TOOLS) => format!("tools:{}", a.name()),
+                    _ => a.name().to_string(),
+                };
+                (name, pos(a.range().start))
+            })
+            .collect();
+        Some(Occurrence {
+            start: pos(sibling.range().start),
+            end: pos(sibling.range().end),
+            attrs,
+        })
+    }
+
     fn origins(&self, records: &[&Decision], module: &Path) -> Arc<[Source]> {
         let mut sources = Vec::new();
         for record in records
@@ -1107,6 +1182,9 @@ fn build_spans(
             scoped(&d.element, parents, shared && !parents.is_empty())
         });
         let occurrence = (parent, key);
+        let mut remapped: Option<Decision> = None;
+        let mut attr_positions: Option<HashMap<String, Position>> = None;
+        let mut unlinked = false;
         if occurrences.get(&occurrence).is_some_and(|&count| count > 1) {
             let added: Vec<_> = origins
                 .iter()
@@ -1114,12 +1192,39 @@ fn build_spans(
                 .filter(|d| d.action == Action::Added)
                 .collect();
             let index = seen.entry(occurrence).or_insert(0);
-            if added.len() == occurrences[&occurrence] {
-                origins = vec![added[*index]];
-            }
+            let at = *index;
             *index += 1;
+            if added.len() == occurrences[&occurrence] {
+                origins = vec![added[at]];
+            } else {
+                // One record covers several elements: find this one in the contributor's source.
+                let contributing: Vec<_> = origins
+                    .iter()
+                    .copied()
+                    .filter(|d| d.action != Action::Other && d.start.is_some())
+                    .collect();
+                if let [only] = contributing[..] {
+                    match resolver.source_occurrence(only, at, occurrences[&occurrence]) {
+                        Some(occ) => {
+                            remapped = Some(Decision {
+                                start: Some(occ.start),
+                                end: Some(occ.end),
+                                ..only.clone()
+                            });
+                            attr_positions = Some(occ.attrs);
+                        }
+                        None => unlinked = true,
+                    }
+                }
+            }
         }
-        let source = resolver.origins(&origins, module);
+        let source = if unlinked {
+            Arc::from([])
+        } else if let Some(own) = &remapped {
+            resolver.origins(&[own], module)
+        } else {
+            resolver.origins(&origins, module)
+        };
 
         let range = node.range();
         let mut pos = range.start + 1;
@@ -1168,10 +1273,32 @@ fn build_spans(
                     .get(name)
                     .or_else(|| d.attributes.get(canonical.as_deref()?))
             });
-            let sources = actions.map_or_else(
-                || Arc::from([]),
-                |a| resolver.origins(&scoped(a, &origins, shared), module),
-            );
+            let sources = if unlinked {
+                Arc::from([])
+            } else if let (Some(own), Some(positions)) = (&remapped, &attr_positions) {
+                // The attribute records point at the first element: use this one's attribute.
+                let moved: Vec<Decision> = actions
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| {
+                        let at = canonical
+                            .as_ref()
+                            .and_then(|c| positions.get(c))
+                            .or_else(|| positions.get(name))?;
+                        Some(Decision {
+                            start: Some(*at),
+                            end: Some(*at),
+                            ..d.clone()
+                        })
+                    })
+                    .collect();
+                resolver.origins(&scoped(&moved, &[own], false), module)
+            } else {
+                actions.map_or_else(
+                    || Arc::from([]),
+                    |a| resolver.origins(&scoped(a, &origins, shared), module),
+                )
+            };
             spans.push(Span {
                 range: pos..end,
                 sources,

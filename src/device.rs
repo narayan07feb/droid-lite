@@ -16,6 +16,12 @@ pub fn is_app_plugin(build: &str) -> bool {
         || build.contains("androidApplication")
 }
 
+/// Whether a module's manifest task is `process<Variant>MainManifest`: applications and dynamic
+/// features (libraries use `process<Variant>Manifest`).
+pub fn has_main_manifest_task(build: &str) -> bool {
+    is_app_plugin(build) || build.contains("dynamic-feature") || build.contains("androidDynamicFeature")
+}
+
 /// The application modules (`com.android.application`), `:app` first, with their application id.
 pub fn app_modules(p: &Project) -> Vec<(Module, Option<String>)> {
     let mut apps: Vec<(Module, Option<String>)> = p

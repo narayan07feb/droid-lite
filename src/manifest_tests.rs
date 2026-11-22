@@ -733,7 +733,10 @@ fn real_app_loads_and_reports_its_time() {
         doc.line_count(),
         doc.spans.len(),
         doc.sources.len(),
-        doc.spans.iter().filter(|span| !span.sources.is_empty()).count()
+        doc.spans
+            .iter()
+            .filter(|span| !span.sources.is_empty())
+            .count()
     );
     let mut bare: std::collections::BTreeMap<String, usize> = Default::default();
     for span in doc.spans.iter().filter(|span| span.sources.is_empty()) {
@@ -742,7 +745,41 @@ fn real_app_loads_and_reports_its_time() {
     }
     let mut bare: Vec<_> = bare.into_iter().collect();
     bare.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    eprintln!("spans without a contributor, top: {:?}", &bare[..bare.len().min(12)]);
+    eprintln!(
+        "spans without a contributor, top: {:?}",
+        &bare[..bare.len().min(12)]
+    );
+    // Every element tag whose first contributor is a local source must stand at that position.
+    let mut checked = 0;
+    for span in &doc.spans {
+        let tag = &doc.xml[span.range.clone()];
+        let Some(source) = span.sources.first() else {
+            continue;
+        };
+        let (true, Some((line, col)), false) = (
+            tag.starts_with('<') && !tag.starts_with("</") && !tag.starts_with("<?"),
+            source.position,
+            source.outside || !matches!(source.kind, Kind::Own | Kind::Module),
+        ) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&source.path) else {
+            continue;
+        };
+        let at = crate::lsp::offset(&text, (line - 1) as usize, (col - 1) as usize);
+        assert!(
+            text[at..].starts_with(tag),
+            "{tag} -> {}:{line}:{col} holds {:?}",
+            source.path.display(),
+            text[at..].chars().take(30).collect::<String>()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 100,
+        "only {checked} element links could be checked"
+    );
+    eprintln!("{checked} element links point at their own tag");
     assert!(
         doc.sources
             .iter()
@@ -1401,4 +1438,91 @@ fn an_outside_file_edited_before_the_view_opens_keeps_its_jump_off() {
     );
     assert!(checker.is_current(&fixture.0.join("app/src/main/AndroidManifest.xml")));
     let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn repeated_data_elements_each_link_to_their_own_source_line() {
+    let fixture = Fixture::new("two data");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/DataManifest.xml");
+    let text = "<manifest>\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n";
+    fs::write(&src, text).unwrap();
+    let activity = "    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n";
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        &format!("{activity}    </application>\n"),
+    );
+    fs::write(&build.xml, xml).unwrap();
+    let s = src.display();
+    // One `data` record, as AGP writes it for the shared key, points at the first element.
+    fixture.edit_report("app", "debug", |t| {
+        format!("{t}activity#example.fixture.app.D\nADDED from {s}:3:5-8:16\n\tandroid:name\n\t\tADDED from {s}:3:15-50\nintent-filter#data:host:one.example+data:host:two.example+data:scheme:https+data:scheme:https\nADDED from {s}:4:7-7:22\ndata\nADDED from {s}:5:9-67\n\tandroid:host\n\t\tADDED from {s}:5:38-62\n\tandroid:scheme\n\t\tADDED from {s}:5:15-36\n")
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let first = doc.xml.find("<data").unwrap();
+    let second = doc.xml.rfind("<data").unwrap();
+    assert_eq!(
+        doc.link_at(first).unwrap().sources[0].position,
+        Some((5, 9))
+    );
+    assert_eq!(
+        doc.link_at(second).unwrap().sources[0].position,
+        Some((6, 9))
+    );
+    let host = |from: usize| doc.xml[from..].find("android:host").unwrap() + from;
+    assert_eq!(
+        doc.link_at(host(first)).unwrap().sources[0].position,
+        Some((5, 38))
+    );
+    assert_eq!(
+        doc.link_at(host(second)).unwrap().sources[0].position,
+        Some((6, 38))
+    );
+}
+
+#[test]
+fn repeated_elements_whose_source_count_differs_stay_unlinked() {
+    let fixture = Fixture::new("two data off");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/DataManifest.xml");
+    // The source has only one `data`, the merged XML two.
+    fs::write(&src, "<manifest>\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n").unwrap();
+    let activity = "    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\"/>\n        <data android:scheme=\"https\"/>\n      </intent-filter>\n    </activity>\n";
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        &format!("{activity}    </application>\n"),
+    );
+    fs::write(&build.xml, xml).unwrap();
+    let s = src.display();
+    fixture.edit_report("app", "debug", |t| {
+        format!("{t}activity#example.fixture.app.D\nADDED from {s}:3:5-7:16\nintent-filter#data:scheme:https+data:scheme:https\nADDED from {s}:4:7-6:22\ndata\nADDED from {s}:5:9-45\n")
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let first = doc.xml.find("<data").unwrap();
+    let second = doc.xml.rfind("<data").unwrap();
+    assert!(doc.link_at(first).unwrap().sources.is_empty());
+    assert!(doc.link_at(second).unwrap().sources.is_empty());
+}
+
+#[test]
+fn a_changed_build_script_makes_the_merge_stale() {
+    let fixture = Fixture::new("script");
+    assert!(fixture.load("debug").result.is_ok());
+    fs::File::options()
+        .write(true)
+        .open(fixture.0.join("feature/build.gradle"))
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn a_missing_dependency_report_makes_the_membership_incomplete() {
+    let fixture = Fixture::new("incomplete dep");
+    assert!(fixture.load("debug").complete());
+    fs::remove_file(Build::new(&fixture.0.join("feature"), "debug").report).unwrap();
+    let snapshot = fixture.load("debug");
+    assert!(snapshot.result.is_ok());
+    assert!(!snapshot.complete());
 }
