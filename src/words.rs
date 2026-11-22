@@ -453,6 +453,8 @@ impl WordIndex {
                 });
             if spawned.is_err() {
                 eprintln!("droid-lite: could not start the word index; searches read every file");
+                // no thread will ever finish `Loading`
+                *self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return;
             }
             *tx = Some(t);
@@ -1404,7 +1406,45 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_save_leaves_no_half_written_copy_and_old_copies_go() {
+    fn a_project_keeps_only_its_most_recently_used_copies() {
+        let dir = std::env::temp_dir().join(format!("dl-words-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, cache) = (dir.join("proj"), dir.join("cache"));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let shared = Shared::default();
+        let project = shared.begin(Some(Progress::Ready));
+        let mut heads = Vec::new();
+        for k in 0..5 {
+            git(&["commit", "-q", "--allow-empty", "-m", &format!("c{k}")]);
+            heads.push(crate::git::head_sha(&root).unwrap());
+            save_copy(Some(&cache), &root, &shared, project);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = saved_of(&cache, &root);
+        assert_eq!(left.len(), 3, "the README says 3 copies: {left:?}");
+        let newest: Vec<PathBuf> = heads[2..]
+            .iter()
+            .rev()
+            .map(|h| cache_file(&cache, &root, h))
+            .collect();
+        assert_eq!(left, newest, "the oldest copies went, the newest stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_move_leaves_no_half_written_copy_and_prune_removes_stale_and_tmp_files() {
         let dir = std::env::temp_dir().join(format!("dl-words-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // the target is a folder: the move over it fails
