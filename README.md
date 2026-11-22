@@ -154,3 +154,7 @@ Use it with `DROID_LITE_OPEN=<file>`, `DROID_LITE_SEARCH=<query>` or `DROID_LITE
 - Windows paths are not handled.
 - A superseded load is cancelled between modules, not inside the parse of one very large report.
 - The 400-module scale test runs the loader directly; it does not drive the editor jump through the UI worker.
+- Repeated elements that one report record covers (for example many `<data>` merged into one filter) are linked only when the contributor's source has the same number of such siblings; otherwise they stay unlinked rather than pointing at the first one. On a large app this leaves a few hundred deep-link spans without a link.
+- A build script counts against a merge only when it mentions `srcFile` or `sourceSets`; a script that drops such a setting after the build is not noticed until the next build.
+- Several superseded loads can briefly overlap (the old one stops at the next module), and the read-only registry is rewritten on a worker without ordering between two quick writes.
+
