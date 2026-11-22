@@ -653,7 +653,7 @@ fn real_app_loads_and_reports_its_time() {
     let snapshot = Snapshot::load(&project, &root.join("app"), "debug");
     let elapsed = start.elapsed();
     let check = std::time::Instant::now();
-    let changed = snapshot.changed();
+    let changed = inputs_changed(&snapshot.watch());
     eprintln!(
         "real app: load {elapsed:?}, changed() {:?} (changed={changed}), inputs {}",
         check.elapsed(),

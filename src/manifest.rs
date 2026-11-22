@@ -134,13 +134,7 @@ impl Snapshot {
         }
     }
 
-    /// Whether any input changed since the load. It reads the metadata of every input, so the UI
-    /// runs it through [`Snapshot::watch`] on a worker thread.
-    pub fn changed(&self) -> bool {
-        inputs_changed(&self.inputs)
-    }
-
-    /// The inputs, to hand to a worker for [`inputs_changed`].
+    /// The inputs, to hand to a worker that runs [`inputs_changed`] (it reads every file's metadata).
     pub fn watch(&self) -> Arc<HashMap<PathBuf, Option<SystemTime>>> {
         self.inputs.clone()
     }

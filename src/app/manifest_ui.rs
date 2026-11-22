@@ -1098,7 +1098,9 @@ mod tests {
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
         for _ in 0..500 {
-            h.state_mut().manifest_view.loaded.as_mut().map(|l| l.next_check = Instant::now());
+            if let Some(l) = h.state_mut().manifest_view.loaded.as_mut() {
+                l.next_check = Instant::now();
+            }
             h.step();
             let view = &h.state().manifest_view;
             // A newer source ends in a rebuilt snapshot that says the merge is stale.
