@@ -120,7 +120,13 @@ pub fn property_spellings(name: &str) -> Vec<String> {
         Some((_, prop)) => vec![prop],
         None => {
             let (get, set) = default_accessors(name);
-            vec![get, set]
+            let mut v = vec![get, set];
+            // `getURL` is the property `url`
+            let upper = name.to_ascii_uppercase();
+            if upper != capitalize(name) {
+                v.extend([format!("get{upper}"), format!("set{upper}")]);
+            }
+            v
         }
     }
 }

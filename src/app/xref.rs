@@ -357,6 +357,14 @@ fn uses_in_files(
                 }
             }
             next = end;
+            // a batch with no file to read is also a place to stop, or to let a queued request run
+            if ready.is_empty() {
+                if stale() {
+                    return None;
+                }
+                s.serve_waiting();
+                std::thread::yield_now();
+            }
         }
         if ready.is_empty() {
             return Some(());
@@ -1695,6 +1703,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_kept_result_follows_a_new_acronym_getter() {
+        // r6 #2: `p.url` on an unknown receiver; `Prefs.getURL()` appears in another file
+        let (t, j) = ("/p/T.kt", "/p/Prefs.java");
+        let kt = "package c\n// Prefs\nclass T {\n    val p = make()\n    fun f() {\n        every { p.url } answers { 1 }\n    }\n}\n";
+        let (shared, mut open) = project(&[(t, kt)]);
+        let s = State::new(shared.clone(), None, Default::default());
+        assert_eq!(meaning(&pass(&s, t, 1, &open), &open, t, "url", 1), "-");
+        change(
+            &shared,
+            &mut open,
+            j,
+            "package a;\npublic class Prefs {\n    public String getURL() { return null; }\n}\n",
+        );
+        assert_eq!(
+            meaning(&pass(&s, t, 1, &open), &open, t, "url", 1),
+            "/p/Prefs.java:3"
+        );
+    }
+
+    #[test]
+    fn a_search_of_files_that_spell_nothing_checks_for_a_stop_between_its_batches() {
+        // r6 #6: no file has a candidate, the search still asks `stale` once per batch of files
+        let files: Vec<(String, String)> = (0..4 * AHEAD)
+            .map(|k| (format!("F{k:03}.kt"), format!("package a\nfun yy{k}() = 2\n")))
+            .chain([("A.kt".to_string(), "package a\nclass A\n".to_string())])
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (dir, shared, words) = disk_project("sparse", &refs);
+        let s = State::new(shared, None, words);
+        let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
+        let asked = std::cell::Cell::new(0usize);
+        let stale = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let a = dir.join("A.kt");
+        let at = files[4 * AHEAD].1.find("class A").unwrap() + 6;
+        let r = uses_in_files(
+            &s,
+            &Texts::new(HashMap::new()),
+            &Cache::default(),
+            &stale,
+            &paths,
+            &[(a, at)],
+            |_, _, _, _, _| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_some());
+        assert!(asked.get() >= 4, "asked {} times for {} files", asked.get(), paths.len());
+        // and a stop asked for ends it
+        let (dir, shared, words) = disk_project("sparse2", &refs);
+        let s = State::new(shared, None, words);
+        let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
+        let a = dir.join("A.kt");
+        let stopped = uses_in_files(
+            &s,
+            &Texts::new(HashMap::new()),
+            &Cache::default(),
+            &|| true,
+            &paths,
+            &[(a, at)],
+            |_, _, _, _, _| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(stopped.is_none());
+    }
+
     /// The declarations of `text` as a tab passes them.
     fn targets_of(path: &str, text: &str) -> Vec<((Option<String>, String), usize)> {
         crate::kotlin::scan_file(Path::new(path), text)
@@ -1997,8 +2073,15 @@ mod tests {
         let first = kept_spelling(&s, &v);
         assert!(first.is_some(), "an old file's spelling is kept");
         // the open file changes below A: its usages are looked for again, V is not read
+        let reads = crate::resolve::DISK_READS.with(|n| n.replace(0));
+        assert!(reads >= 1, "the first pass read V ({reads})");
         assert_eq!(pass_u(&s, &dir, &u, "package a\nclass A\n// 1\n"), 0);
         assert_eq!(kept_spelling(&s, &v), first);
+        assert_eq!(
+            crate::resolve::DISK_READS.with(|n| n.get()),
+            0,
+            "no file body was read"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2264,7 +2347,9 @@ mod tests {
             .cloned()
             .collect();
         let ready = |w: &WordIndex| {
+            let t = Instant::now();
             while w.progress() != crate::words::Progress::Ready {
+                assert!(t.elapsed() < Duration::from_secs(600), "the word index is never ready");
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
@@ -2311,6 +2396,7 @@ mod tests {
         let t = Instant::now();
         words.changed(code[..n].to_vec());
         while words.lock().read < before + n {
+            assert!(t.elapsed() < Duration::from_secs(300), "the files are never read again");
             std::thread::sleep(Duration::from_millis(1));
         }
         println!(
@@ -2440,28 +2526,33 @@ mod tests {
             ],
         );
         let files = vec![dir.join("A.kt"), dir.join("V.kt")];
-        let s = State::new(shared, None, words.clone());
         let (tx, rx) = channel();
         let (release, released) = channel::<()>();
         let w = words.clone();
-        // held until the search is back (a regression waits for the timeout)
+        // held until the search is back; the deadline only cleans up
         let holder = std::thread::spawn(move || {
             let g = w.lock();
             tx.send(()).unwrap();
-            let _ = released.recv_timeout(Duration::from_secs(10));
+            let _ = released.recv_timeout(Duration::from_secs(120));
             drop(g);
         });
         rx.recv().unwrap();
-        let t = Instant::now();
-        let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
-        let status = words.status();
-        let took = t.elapsed();
+        let (done, back) = channel();
+        let w2 = words.clone();
+        let dir2 = dir.clone();
+        let w3 = words.clone();
+        std::thread::spawn(move || {
+            let s = State::new(shared, None, w3);
+            let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir2, &files);
+            let _ = done.send((found, w2.status()));
+        });
+        let got = back.recv_timeout(Duration::from_secs(60));
         release.send(()).unwrap();
         holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        let (found, status) = got.expect("the search came back while the words were held");
         assert_eq!(found, ["V.kt"]);
         assert_eq!(status, None);
-        assert!(took < Duration::from_secs(5), "waited {took:?}");
     }
 
     #[test]

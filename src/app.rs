@@ -1684,7 +1684,8 @@ impl App {
         use crate::accessors::{Role, java_role};
         match self.resolved_at(at) {
             Some(crate::resolve::Res::Decls(v)) if v.len() == 1 => v,
-            Some(crate::resolve::Res::Decls(v)) if v.len() == 2 && v[0].0 == v[1].0 => {
+            // (the getter and the setter may be declared in two files: a class and its parent)
+            Some(crate::resolve::Res::Decls(v)) if v.len() == 2 => {
                 let index = self.index.read();
                 let role = |d: &crate::resolve::DeclRef| {
                     let f = index.files.get(&d.0)?;

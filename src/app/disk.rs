@@ -190,6 +190,11 @@ impl App {
                     tree_dirty |= project.files.len() != before;
                     let p = path.clone();
                     self.index.change(move |i| i.remove_under(&p));
+                    // a deleted folder's files leave the word index too (the watcher may name
+                    // only the folder; a code file is read again through `changed`)
+                    if !is_code(&path) {
+                        self.xref.words.gone_under(path.clone());
+                    }
                     for t in self.tabs.iter_mut().filter(|t| t.path.starts_with(&path)) {
                         t.deleted = true;
                     }

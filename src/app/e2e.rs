@@ -1059,6 +1059,62 @@ fn e2e_find_references_on_a_two_accessor_use_searches_both_accessors() {
 }
 
 #[test]
+fn e2e_find_references_on_an_accessor_pair_declared_in_two_files_searches_both() {
+    // r6 #1: the getter is in the parent class, the setter in the child
+    let f = Fixture::new("refspair2");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Base.java")),
+        "package com.demo.ui;\npublic class Base {\n    public int getCount() { return 0; }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Child.java")),
+        "package com.demo.ui;\npublic class Child extends Base {\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Other.kt")),
+        "package com.demo.ui\nclass Other {\n    var count = 0\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val c: Child, val o: Other) {\n    fun run() {\n        c.count++\n        c.getCount()\n        c.setCount(1)\n        o.count = 2\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count++", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    let mut got: Vec<(String, usize)> = h
+        .state()
+        .found
+        .iter()
+        .map(|x| {
+            (
+                x.path.file_name().unwrap().to_string_lossy().into_owned(),
+                x.line,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("Base.java".to_string(), 3),
+            ("Child.java".to_string(), 3),
+            ("Sync.kt".to_string(), 4),
+            ("Sync.kt".to_string(), 5),
+            ("Sync.kt".to_string(), 6),
+        ]
+    );
+}
+
+#[test]
 fn e2e_android_studio_keymap_from_help_menu() {
     let f = Fixture::new("keymap");
     let mut h = f.harness();

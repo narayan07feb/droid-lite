@@ -1171,6 +1171,12 @@ pub struct Texts {
     missed: std::sync::Mutex<Vec<PathBuf>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Files [`Texts::read_fresh`] read from disk on this thread (tests count reads with it).
+    pub static DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Texts {
     pub fn new(open: HashMap<PathBuf, Arc<str>>) -> Texts {
         Texts {
@@ -1193,6 +1199,8 @@ impl Texts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(p);
+        #[cfg(test)]
+        DISK_READS.with(|n| n.set(n.get() + 1));
         std::fs::read_to_string(p).ok().map(Arc::from)
     }
 
