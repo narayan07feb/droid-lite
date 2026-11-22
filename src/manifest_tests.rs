@@ -812,3 +812,85 @@ fn a_rejected_record_never_loads_its_dependency() {
         .expect("a REJECTED record is not followed, so its Stale outputs do not matter");
     assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
 }
+
+#[test]
+fn a_feature_flagged_element_is_keyed_by_its_flag() {
+    let fixture = Fixture::new("flagged");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/AndroidManifest.xml");
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        "    </application>\n    <uses-permission android:name=\"example.permission.F\" />\n    <uses-permission android:name=\"example.permission.F\" android:featureFlag=\"flag\" />\n    <uses-permission android:name=\"example.permission.F\" android:featureFlag=\"!flag\" />\n",
+    );
+    fs::write(&build.xml, xml).unwrap();
+    fixture.edit_report("app", "debug", |t| {
+        let s = src.display();
+        format!(
+            "{t}uses-permission#example.permission.F\nADDED from {s}:6:5-60\nuses-permission#example.permission.F#flag\nADDED from {s}:7:5-60\nuses-permission#example.permission.F#!flag\nADDED from {s}:8:5-60\n"
+        )
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let position = |token: &str| {
+        let at = doc.xml.find(token).unwrap();
+        let sources = &doc.link_at(at).unwrap().sources;
+        assert_eq!(sources.len(), 1, "{token}");
+        sources[0].position
+    };
+    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" />"), Some((6, 5)));
+    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"flag\""), Some((7, 5)));
+    assert_eq!(position("<uses-permission android:name=\"example.permission.F\" android:featureFlag=\"!flag\""), Some((8, 5)));
+}
+
+#[test]
+fn a_rejected_cache_record_does_not_make_the_view_stale() {
+    let fixture = Fixture::new("rejected cache");
+    let cache = fixture.0.join(".gradle/caches/transforms/fixture/transformed/other/AndroidManifest.xml");
+    fixture.write(cache.clone(), "<manifest />\n");
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\n",
+            &format!(
+                "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\nREJECTED from [other:lib:1.0] {}:1:1-10\n",
+                cache.display()
+            ),
+        )
+    });
+    // The file was restored after the app merged.
+    fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    let doc = fixture.load("debug").result.expect("a REJECTED record says nothing about freshness");
+    assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
+}
+
+#[test]
+fn an_unrelated_outside_source_never_becomes_the_root_manifest() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite ambiguous {}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/main")).unwrap();
+    fs::write(root.join("build.gradle"), "plugins { id 'com.android.application' }\n").unwrap();
+    fs::write(root.join("src/main/AndroidManifest.xml"), "<manifest>\n<application>\n</application>\n</manifest>\n").unwrap();
+    let build = Build::new(&root, "debug");
+    fs::create_dir_all(build.xml.parent().unwrap()).unwrap();
+    fs::create_dir_all(build.report.parent().unwrap()).unwrap();
+    fs::write(&build.xml, "<manifest>\n<application>\n</application>\n</manifest>\n").unwrap();
+    let local = root.join("src/main/AndroidManifest.xml");
+    fs::write(
+        &build.report,
+        format!(
+            "-- Merging decision tree log ---\nmanifest\nADDED from {0}:1:1-4:12\napplication\nADDED from {0}:2:1-3:15\nMERGED from /other/checkout/zzz/src/main/AndroidManifest.xml:2:1-3:15\n",
+            local.display()
+        ),
+    )
+    .unwrap();
+    let project = Project::open(&root);
+    let doc = Snapshot::load(&project, &root, "debug").result.unwrap_or_else(|r| panic!("{r:?}"));
+    let sources = contributors(&doc, "<application").to_vec();
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(sources.len(), 2, "{sources:?}");
+    assert!(sources[1].outside);
+    assert_eq!(sources[1].path.to_str(), Some("/other/checkout/zzz/src/main/AndroidManifest.xml"));
+}

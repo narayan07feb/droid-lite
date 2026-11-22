@@ -98,7 +98,26 @@ pub struct Snapshot {
     pub result: Result<Manifest, Unavailable>,
     inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
     /// The merged XML and report of every build the view was resolved through.
-    artifacts: Vec<PathBuf>,
+    artifacts: Arc<Vec<PathBuf>>,
+}
+
+/// The freshness data of a snapshot, cheap to move to a worker thread.
+#[derive(Clone)]
+pub struct Checker {
+    inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
+    artifacts: Arc<Vec<PathBuf>>,
+}
+
+impl Checker {
+    /// Whether a link into `path` is still valid: the file (an `archive!/entry` is checked as its
+    /// archive) and every build artifact the view was resolved through have their load-time mtime.
+    /// It reads file metadata, so it belongs on a worker.
+    pub fn is_current(&self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        let file = text.split_once("!/").map_or(path, |(archive, _)| Path::new(archive));
+        let same = |path: &Path| self.inputs.get(path).is_none_or(|old| modified(path) == *old);
+        same(file) && self.artifacts.iter().all(|artifact| same(artifact))
+    }
 }
 
 impl Snapshot {
@@ -153,7 +172,7 @@ impl Snapshot {
         Self {
             result,
             inputs: Arc::new(resolver.inputs),
-            artifacts: resolver.artifacts,
+            artifacts: Arc::new(resolver.artifacts),
         }
     }
 
@@ -162,13 +181,11 @@ impl Snapshot {
         self.inputs.clone()
     }
 
-    /// Whether a link into `path` is still valid: the file (an `archive!/entry` is checked as its
-    /// archive) and every build artifact the view was resolved through have their load-time mtime.
-    pub fn is_current(&self, path: &Path) -> bool {
-        let text = path.to_string_lossy();
-        let file = text.split_once("!/").map_or(path, |(archive, _)| Path::new(archive));
-        let same = |path: &Path| self.inputs.get(path).is_none_or(|old| modified(path) == *old);
-        same(file) && self.artifacts.iter().all(|artifact| same(artifact))
+    pub fn checker(&self) -> Checker {
+        Checker {
+            inputs: self.inputs.clone(),
+            artifacts: self.artifacts.clone(),
+        }
     }
 
     pub fn uses(&self, path: &Path) -> bool {
@@ -500,13 +517,21 @@ impl Resolver<'_> {
         if report.is_empty() {
             return Err(Unavailable::Invalid);
         }
+        // A report restored from another checkout has no record of this checkout's own sources.
+        let root = &self.project.root;
+        let restored = !report.values().any(|node| {
+            node.element
+                .iter()
+                .chain(node.attributes.values().flatten())
+                .any(|d| d.path.starts_with(root.join("src")))
+        });
         for node in report.values_mut() {
             for decision in node
                 .element
                 .iter_mut()
                 .chain(node.attributes.values_mut().flatten())
             {
-                self.relocate(decision);
+                self.relocate(decision, restored);
             }
         }
         for node in report.values() {
@@ -515,12 +540,13 @@ impl Resolver<'_> {
                 .iter()
                 .chain(node.attributes.values().flatten())
             {
+                // A REJECTED or IMPLIED record gives no link: it needs no report and says nothing
+                // about freshness (the source-set checks above still apply).
+                if decision.action == Action::Other {
+                    continue;
+                }
                 if let Some((dependency, module, variant)) = Build::intermediate(&decision.path) {
-                    // A REJECTED or IMPLIED record gives no link, so it needs no report. A
-                    // dependency whose report is missing only loses its own links.
-                    if decision.action == Action::Other {
-                        continue;
-                    }
+                    // A dependency whose report is missing only loses its own links.
                     match self.load(&dependency, module, variant) {
                         Ok(time) => newest = newest.max(time),
                         Err(Unavailable::Stale) => return Err(Unavailable::Stale),
@@ -542,7 +568,7 @@ impl Resolver<'_> {
                     }
                     newest = newest.max(stamp);
                     let mut source = self.terminal_source(decision, module);
-                    if source.kind != Kind::Generated && decision.action != Action::Other {
+                    if source.kind != Kind::Generated {
                         source.position = Some((1, 1));
                         self.sources
                             .entry((source.kind, source.path.clone()))
@@ -597,7 +623,7 @@ impl Resolver<'_> {
     /// Build caches restore reports written by another checkout. Map such a path (a source, or a
     /// module's merged manifest) to the same module-relative file here. A module this project does
     /// not have leaves the path outside it.
-    fn relocate(&self, decision: &mut Decision) {
+    fn relocate(&self, decision: &mut Decision, restored: bool) {
         let path: &Path = &decision.path;
         let root = &self.project.root;
         if !path.is_absolute()
@@ -609,11 +635,16 @@ impl Resolver<'_> {
             return;
         }
         let Some(text) = path.to_str() else { return };
+        // A `[:module]` label names the module: use only that one, or none if this project has
+        // no such module.
+        let label = decision.label.as_deref().filter(|name| name.starts_with(':'));
         let mut modules: Vec<_> = self
             .project
             .modules
             .iter()
+            .filter(|m| label.is_none_or(|name| m.name == name))
             .filter_map(|m| m.dir.strip_prefix(root).ok())
+            .filter(|rel| !rel.as_os_str().is_empty() || restored)
             .collect();
         // The longest module directory first. The root module (empty) is last and, because any
         // path has a `/src/`, only counts when the file exists here.
@@ -797,23 +828,28 @@ fn node_record<'a>(
             .or_else(|| android("accessDefaultComponents"))
             .map(str::to_owned),
     };
+    // AGP appends `#<flag>` (`#!<flag>` when negated) to the key of a feature-flagged element
+    // (manifest-merger 32.2.1 OrphanXmlElement.java:135-144, FeatureFlag.kt:33-45).
+    let flag = node
+        .attribute((ANDROID, "featureFlag"))
+        .map_or_else(String::new, |flag| format!("#{flag}"));
     let get = |key: &str| {
         report
             .get_key_value(key)
             .map(|(key, node)| (key.as_str(), node))
     };
     if let Some(key) = key {
-        if let Some(entry) = get(&format!("{tag}#{key}")) {
+        if let Some(entry) = get(&format!("{tag}#{key}{flag}")) {
             return Some(entry);
         }
         if !package.is_empty() && (key.starts_with('.') || !key.contains('.')) {
             let key = key.trim_start_matches('.');
-            if let Some(entry) = get(&format!("{tag}#{package}.{key}")) {
+            if let Some(entry) = get(&format!("{tag}#{package}.{key}{flag}")) {
                 return Some(entry);
             }
         }
     }
-    get(tag)
+    get(&format!("{tag}{flag}"))
 }
 
 fn scoped<'a>(records: &'a [Decision], parents: &[&Decision]) -> Vec<&'a Decision> {

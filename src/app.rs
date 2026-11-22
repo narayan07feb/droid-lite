@@ -369,8 +369,11 @@ pub struct App {
     lsp: Option<Lsp>,
     tabs: Vec<Tab>,
     manifest_view: manifest_ui::View,
-    /// Text a worker already read for the next `show_file` of this path.
-    preloaded: Option<(PathBuf, String)>,
+    /// Canonical paths of manifests opened as read-only contributors (libraries, outside files):
+    /// they stay protected when opened or written again.
+    readonly_paths: std::collections::HashSet<PathBuf>,
+    /// Bumped when a Gradle run finishes: the generation of the merged manifest artifacts.
+    manifest_gen: u64,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -500,7 +503,8 @@ impl App {
             lsp: None,
             tabs: Vec::new(),
             manifest_view: Default::default(),
-            preloaded: None,
+            readonly_paths: Default::default(),
+            manifest_gen: 0,
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),
@@ -713,15 +717,25 @@ impl App {
     }
 
     fn open_file(&mut self, path: &Path, offset: Option<usize>) {
+        self.open_file_text(path, offset, None);
+    }
+
+    /// Like `open_file`. `text` is the file's content, already read by a worker; it is used only
+    /// when a new tab opens and dropped when the tab exists.
+    fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<String>) {
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
         }
-        self.show_file(path, offset);
+        self.show_file_text(path, offset, text);
     }
 
     /// Opens or focuses a tab without touching the back/forward history.
     fn show_file(&mut self, path: &Path, offset: Option<usize>) {
+        self.show_file_text(path, offset, None);
+    }
+
+    fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<String>) {
         self.select_merged_manifest(None);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
@@ -733,8 +747,7 @@ impl App {
                 self.status = format!("{} has no sources to show (binary only)", path.display());
                 return;
             }
-            let preloaded = self.preloaded.take().filter(|(p, _)| p == path);
-            let text = if let Some((_, text)) = preloaded {
+            let text = if let Some(text) = read {
                 Some(text)
             } else if crate::libs::is_archive_path(path) {
                 crate::libs::read_entry(path)
@@ -761,7 +774,7 @@ impl App {
                 disk_changed: false,
                 deleted: false,
                 readonly: crate::libs::is_archive_path(path)
-                    || crate::manifest::protected(self.project.as_ref().map(|p| p.root.as_path()), path),
+                    || self.write_protected(path),
                 git: Default::default(),
                 rev: 0,
                 annotations: None,
@@ -810,6 +823,8 @@ impl App {
     /// every write, because the file can change into a symlink after the tab opened.
     fn write_protected(&self, path: &Path) -> bool {
         crate::manifest::protected(self.project.as_ref().map(|p| p.root.as_path()), path)
+            || (!self.readonly_paths.is_empty()
+                && std::fs::canonicalize(path).is_ok_and(|c| self.readonly_paths.contains(&c)))
     }
 
     /// Saves one tab. Returns whether the file was written.
@@ -1280,6 +1295,7 @@ impl App {
                 }
                 self.after_install(code == Some(0), ctx);
                 self.outputs_gen += 1;
+                self.manifest_gen += 1;
                 self.collect_build_problems(since);
                 // a build can write new stability dumps or Compose compiler reports
                 if let Some(p) = self.project.take() {

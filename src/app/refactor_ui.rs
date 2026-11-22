@@ -27,6 +27,8 @@ pub(super) enum Refactor {
     },
     Preview(Preview),
     Extract {
+        /// The tab the extraction started in.
+        path: PathBuf,
         sel: Range<usize>,
         name: String,
     },
@@ -116,6 +118,9 @@ impl App {
     }
 
     pub(super) fn start_rename(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -348,6 +353,9 @@ impl App {
     }
 
     pub(super) fn optimize_imports(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -371,6 +379,9 @@ impl App {
     }
 
     pub(super) fn start_extract(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
@@ -380,6 +391,7 @@ impl App {
         }
         let name = refactor::suggest_name(&t.text[t.selection.clone()]);
         self.refactor = Some(Refactor::Extract {
+            path: t.path.clone(),
             sel: t.selection.clone(),
             name,
         });
@@ -524,7 +536,7 @@ impl App {
                     self.refactor = Some(Refactor::Preview(p));
                 }
             }
-            Refactor::Extract { sel, mut name } => {
+            Refactor::Extract { path, sel, mut name } => {
                 let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 window("Extract variable")
                     .default_width(360.0)
@@ -537,9 +549,13 @@ impl App {
                                 .small(),
                         );
                     });
+                // The edit applies only to the tab it started in, and never to a read-only view.
+                let editable = !self.active_editor_readonly();
                 let done = enter
+                    && editable
                     && self.tabs.get_mut(self.active).is_some_and(|t| {
-                        match refactor::extract_variable(&t.text, sel.clone(), &name) {
+                        t.path == path
+                            && match refactor::extract_variable(&t.text, sel.clone(), &name) {
                             Some((text, at)) => {
                                 t.text = text;
                                 t.goto = Some(at);
@@ -557,7 +573,7 @@ impl App {
                         l.did_change(&path, &text);
                     }
                 } else {
-                    self.refactor = Some(Refactor::Extract { sel, name });
+                    self.refactor = Some(Refactor::Extract { path, sel, name });
                 }
             }
         }

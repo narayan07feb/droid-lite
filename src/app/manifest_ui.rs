@@ -18,28 +18,47 @@ pub(super) struct View {
     pending: Option<Pending>,
     /// A contributor being read on a worker, to open once it is in.
     nav: Option<Nav>,
+    /// Counts manifest writes by the editor. A snapshot or a navigation read that began before
+    /// the latest write has an older revision and is never used.
+    revision: u64,
     #[cfg(test)]
     loads: usize,
 }
 
 impl View {
-    /// An input was written by the editor: the snapshot's links are off until a new load.
+    /// A manifest was written by the editor: every load and navigation in flight is out of date.
     pub(super) fn invalidate(&mut self, path: &Path) {
-        if let Some(loaded) = self.loaded.as_mut().filter(|l| l.snapshot.uses(path)) {
-            loaded.stale = true;
+        if path.file_name().is_some_and(|name| name == "AndroidManifest.xml") {
+            self.revision += 1;
         }
     }
 }
 
+/// What a request was made for. A result is applied only while this is still what is shown.
+#[derive(Clone, PartialEq)]
+struct Ident {
+    module: PathBuf,
+    variant: String,
+    generation: u64,
+    revision: u64,
+}
+
+/// One worker request: check the clicked link is fresh and read its file.
 struct Nav {
+    ident: Ident,
+    /// The merged-manifest tab the click came from.
+    origin: PathBuf,
     source: Source,
     rx: Receiver<NavRead>,
 }
 
 enum NavRead {
+    /// The merged files changed since the snapshot: no link is followed.
+    Stale,
     /// A library manifest whose Gradle cache folder is gone.
     NotCached,
-    Text(Option<String>),
+    Unreadable,
+    Text { text: String, canonical: PathBuf },
 }
 
 /// A snapshot being loaded on a worker thread. At most one runs at a time.
@@ -47,6 +66,7 @@ struct Pending {
     module: PathBuf,
     variant: String,
     generation: u64,
+    revision: u64,
     rx: Receiver<Snapshot>,
     /// Set when this load is dropped (project closed or replaced): the worker stops.
     cancel: Arc<AtomicBool>,
@@ -62,6 +82,7 @@ struct Loaded {
     module: PathBuf,
     variant: String,
     generation: u64,
+    revision: u64,
     next_check: Instant,
     snapshot: Snapshot,
     /// A worker is comparing the snapshot's inputs with the disk.
@@ -84,6 +105,7 @@ impl Loaded {
             module: pending.module.clone(),
             variant: pending.variant.clone(),
             generation: pending.generation,
+            revision: pending.revision,
             next_check: Instant::now() + REFRESH,
             snapshot,
             checking: None,
@@ -140,9 +162,7 @@ impl App {
                 let span = doc.link_at(loaded.hovered.or(loaded.caret)?)?;
                 span.sources
                     .first()
-                    .filter(|source| {
-                        source.position.is_some() && loaded.snapshot.is_current(&source.path)
-                    })
+                    .filter(|source| source.position.is_some())
                     .cloned()
             });
         if let Some(source) = source {
@@ -160,34 +180,54 @@ impl App {
             .module_of(&self.tabs.get(self.active)?.path)?;
         (loaded.module == module.dir
             && loaded.variant == self.variant
-            && loaded.generation == self.outputs_gen
+            && loaded.generation == self.manifest_gen
+            && loaded.revision == self.manifest_view.revision
             && !loaded.stale)
             .then_some(loaded)
     }
 
-    /// Starts opening a contributor. Its file (an archive entry can be slow) is read on a worker.
+    /// Starts opening a contributor with one worker request: it checks that the link is still
+    /// fresh and reads the file. Nothing here touches the disk.
     fn open_manifest_source(&mut self, source: Source) {
         if source.position.is_none() || self.manifest_view.nav.is_some() {
             return;
         }
+        let Some(loaded) = self.manifest_live() else {
+            return;
+        };
+        let ident = Ident {
+            module: loaded.module.clone(),
+            variant: loaded.variant.clone(),
+            generation: loaded.generation,
+            revision: loaded.revision,
+        };
+        let origin = self.tabs[self.active].path.clone();
+        let checker = loaded.snapshot.checker();
         let (tx, rx) = channel();
         let worker = source.clone();
         std::thread::spawn(move || {
             let text = worker.path.to_string_lossy();
             let file = text.split_once("!/").map_or(&*text, |(archive, _)| archive);
-            let read = if worker.kind == Kind::Library && !Path::new(file).exists() {
+            let read = if !checker.is_current(&worker.path) {
+                NavRead::Stale
+            } else if worker.kind == Kind::Library && !Path::new(file).exists() {
                 NavRead::NotCached
-            } else if crate::libs::is_archive_path(&worker.path) {
-                NavRead::Text(crate::libs::read_entry(&worker.path))
             } else {
-                NavRead::Text(std::fs::read_to_string(&*worker.path).ok())
+                let read = if crate::libs::is_archive_path(&worker.path) {
+                    crate::libs::read_entry(&worker.path)
+                } else {
+                    std::fs::read_to_string(&*worker.path).ok()
+                };
+                let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
+                read.map_or(NavRead::Unreadable, |text| NavRead::Text { text, canonical })
             };
             let _ = tx.send(read);
         });
-        self.manifest_view.nav = Some(Nav { source, rx });
+        self.manifest_view.nav = Some(Nav { ident, origin, source, rx });
     }
 
-    /// Opens the contributor once the worker has read it, if the view is still the one clicked.
+    /// Opens the contributor once the worker has answered, if the view is still the one clicked:
+    /// same module, variant, build and manifest revision, and the same merged tab.
     fn finish_manifest_source(&mut self) {
         let Some(nav) = &self.manifest_view.nav else {
             return;
@@ -195,22 +235,43 @@ impl App {
         let read = match nav.rx.try_recv() {
             Ok(read) => read,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => NavRead::Text(None),
+            Err(TryRecvError::Disconnected) => NavRead::Unreadable,
         };
-        let source = self.manifest_view.nav.take().unwrap().source;
-        let current = self.manifest_live().is_some_and(|l| l.snapshot.is_current(&source.path));
+        let nav = self.manifest_view.nav.take().unwrap();
+        let current = self.manifest_live().is_some_and(|l| {
+            nav.ident
+                == Ident {
+                    module: l.module.clone(),
+                    variant: l.variant.clone(),
+                    generation: l.generation,
+                    revision: l.revision,
+                }
+        }) && self.merged_manifest_selected()
+            && self.tabs.get(self.active).is_some_and(|t| t.path == nav.origin);
+        let source = nav.source;
         let (Some((line, col)), true) = (source.position, current) else {
             return;
         };
-        match read {
+        let (text, canonical) = match read {
+            NavRead::Stale => {
+                self.status = "The manifests changed. Build again or wait for the reload.".into();
+                return;
+            }
             NavRead::NotCached => {
                 self.status = "library manifest not in Gradle cache".into();
                 return;
             }
-            NavRead::Text(Some(text)) => self.preloaded = Some((source.path.to_path_buf(), text)),
-            NavRead::Text(None) => {}
+            NavRead::Unreadable => {
+                self.status = format!("Cannot read {}", source.path.display());
+                return;
+            }
+            NavRead::Text { text, canonical } => (text, canonical),
+        };
+        // Libraries and files outside the project stay read-only whenever they are opened again.
+        if source.kind == Kind::Library || source.outside {
+            self.readonly_paths.insert(canonical);
         }
-        self.open_file(&source.path, None);
+        self.open_file_text(&source.path, None, Some(text));
         if let Some(tab) = self
             .tabs
             .get_mut(self.active)
@@ -315,14 +376,18 @@ impl App {
         };
         let view = &mut self.manifest_view;
         let dir = &module.dir;
-        let matches = |module: &Path, variant: &str, generation: u64| {
-            module == dir && variant == self.variant && generation == self.outputs_gen
+        let revision = view.revision;
+        let matches = |p: &Pending| {
+            p.module == *dir
+                && p.variant == self.variant
+                && p.generation == self.manifest_gen
+                && p.revision == revision
         };
         if let Some(pending) = &view.pending {
             match pending.rx.try_recv() {
                 Ok(snapshot) => {
                     let pending = view.pending.take().unwrap();
-                    if matches(&pending.module, &pending.variant, pending.generation) {
+                    if matches(&pending) {
                         view.loaded = Some(Loaded::new(&pending, snapshot));
                     }
                 }
@@ -364,7 +429,7 @@ impl App {
                 });
                 loaded.checking = Some(rx);
             }
-            loaded.generation != self.outputs_gen || loaded.stale
+            loaded.generation != self.manifest_gen || loaded.revision != revision || loaded.stale
         });
         if load && view.pending.is_none() {
             let (tx, rx) = channel();
@@ -372,7 +437,8 @@ impl App {
             let pending = Pending {
                 module: dir.clone(),
                 variant: self.variant.clone(),
-                generation: self.outputs_gen,
+                generation: self.manifest_gen,
+                revision,
                 rx,
                 cancel: Arc::default(),
             };
@@ -467,7 +533,6 @@ impl App {
             .inner;
         if let Some(source) = source
             && live
-            && loaded.snapshot.is_current(&source.path)
         {
             self.open_manifest_source(source);
         }
@@ -943,8 +1008,8 @@ mod tests {
         h.get_by_label("Loading merged manifest...");
         wait_loaded(&mut h);
 
-        let before = h.state().outputs_gen;
-        h.state_mut().outputs_gen = before + 1;
+        let before = h.state().manifest_gen;
+        h.state_mut().manifest_gen = before + 1;
         h.step();
         let view = &h.state().manifest_view;
         assert!(view.loaded.is_some(), "the old snapshot stays visible");
@@ -1135,9 +1200,6 @@ mod tests {
                 h.step();
                 assert!(h.state().tabs[h.state().active].readonly, "{}", path.display());
                 let active = h.state().active;
-                if path == &cache {
-                    break;
-                }
                 h.state_mut().close_tab(active);
                 h.step();
             }
@@ -1192,7 +1254,7 @@ mod tests {
             loaded.hovered = loaded.snapshot.result.as_ref().unwrap().xml.find("android:enabled");
         };
         // The build moves on: the retained snapshot is shown but cannot navigate.
-        h.state_mut().outputs_gen += 1;
+        h.state_mut().manifest_gen += 1;
         h.step();
         assert!(h.state().manifest_live().is_none());
         point_at(&mut h);
@@ -1391,7 +1453,7 @@ mod tests {
             .0
             .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
         let entry = PathBuf::from(format!("{}!/AndroidManifest.xml", cache.display()));
-        assert!(loaded.snapshot.is_current(&entry));
+        assert!(loaded.snapshot.checker().is_current(&entry));
         std::fs::File::options()
             .write(true)
             .open(&cache)
@@ -1399,7 +1461,7 @@ mod tests {
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
         let loaded = h.state().manifest_view.loaded.as_ref().unwrap();
-        assert!(!loaded.snapshot.is_current(&entry), "the archive changed");
+        assert!(!loaded.snapshot.checker().is_current(&entry), "the archive changed");
     }
 
     #[test]
@@ -1498,8 +1560,18 @@ mod tests {
 
     #[test]
     fn build_in_the_merged_view_runs_the_manifest_task_of_the_selected_variant() {
+        use std::os::unix::fs::PermissionsExt;
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor build");
+        // A recording Gradle wrapper: it appends its arguments to a log and succeeds.
+        let log = fixture.0.join("gradle-args.log");
+        let wrapper = fixture.0.join("gradlew");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\necho BUILD DONE\nexit 0\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut h = harness(&fixture);
         let app = fixture.0.join("app/src/main/AndroidManifest.xml");
         h.state_mut().open_file(&app, None);
@@ -1507,27 +1579,224 @@ mod tests {
         show_merged(&mut h);
         h.state_mut().variant = "release".into();
         h.step();
-        // Each run clears the console, so check one run at a time.
-        let ran = |h: &Harness<'static, App>, task: &str| {
-            let line = format!("> ./gradlew {task}");
-            assert!(h.state().console.contains(&line), "{task}: {:?}", h.state().console);
+        // Press Build and wait for the wrapper to exit.
+        let run = |h: &mut Harness<'static, App>| {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+            for _ in 0..500 {
+                h.step();
+                if h.state().console.iter().any(|l| l == "BUILD DONE") && h.state().gradle.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the wrapper did not finish: {:?}", h.state().console);
         };
-        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
-        h.step();
-        ran(&h, ":app:processReleaseMainManifest");
+        let last = || std::fs::read_to_string(&log).unwrap().lines().last().unwrap().to_string();
+        run(&mut h);
+        assert_eq!(last(), ":app:processReleaseMainManifest --console=plain");
         // A library module runs the library task.
         h.state_mut()
             .open_file(&fixture.0.join("feature/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
-        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
-        h.step();
-        ran(&h, ":feature:processReleaseManifest");
+        run(&mut h);
+        assert_eq!(last(), ":feature:processReleaseManifest --console=plain");
         // Outside the merged view, Build is the normal one.
         h.state_mut().select_merged_manifest(None);
         h.step();
-        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+        run(&mut h);
+        assert_eq!(last(), ":feature:compileDebugKotlin --console=plain");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn a_contributor_opened_from_the_merged_view_reopens_with_the_disk_text() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor reopen");
+        let mut h = harness(&fixture);
+        let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        h.state_mut().open_file(&feature, None);
         h.step();
-        ran(&h, ":feature:compileDebugKotlin");
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        // The click reads the feature manifest while its tab is already open.
+        let source = {
+            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+        };
+        h.state_mut().open_manifest_source(source);
+        settle_nav(&mut h);
+        assert_eq!(h.state().tabs[h.state().active].path, feature);
+        // Newer text lands on disk; the tab is closed and opened again from Recent.
+        let newer = "<manifest>\n<!-- newer -->\n</manifest>\n";
+        std::fs::write(&feature, newer).unwrap();
+        let active = h.state().active;
+        h.state_mut().close_tab(active);
+        h.state_mut().open_file(&feature, None);
+        h.step();
+        let tab = &h.state().tabs[h.state().active];
+        assert_eq!(tab.text, newer);
+        assert_eq!(tab.saved, newer);
+    }
+
+    #[test]
+    fn a_click_is_dropped_when_the_variant_changes_before_the_answer() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor ident");
+        let mut h = harness(&fixture);
+        let app = fixture.0.join("app/src/main/AndroidManifest.xml");
+        h.state_mut().open_file(&app, None);
+        h.step();
+        show_merged(&mut h);
+        let tabs = h.state().tabs.len();
+        let source = {
+            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+        };
+        h.state_mut().open_manifest_source(source);
+        // The selection moves on before the worker's answer is applied.
+        h.state_mut().variant = "release".into();
+        settle_nav(&mut h);
+        wait_loaded(&mut h);
+        assert_eq!(h.state().tabs.len(), tabs, "the old click opened nothing");
+        assert_eq!(h.state().tabs[h.state().active].path, app);
+    }
+
+    #[test]
+    fn a_save_during_the_first_load_keeps_the_old_result_from_going_live() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor race");
+        let mut h = harness(&fixture);
+        let app = fixture.0.join("app/src/main/AndroidManifest.xml");
+        h.state_mut().open_file(&app, None);
+        h.step();
+        h.get_by_label("Merged Manifest").click();
+        h.step();
+        assert!(h.state().manifest_view.pending.is_some() && h.state().manifest_view.loaded.is_none());
+        let before = h.state().manifest_view.loads;
+        // The editor writes a manifest while the worker is still loading.
+        let active = h.state().active;
+        h.state_mut().tabs[active].text.push_str("<!-- edit -->\n");
+        assert!(h.state_mut().save_tab(active));
+        wait_loaded(&mut h);
+        let view = &h.state().manifest_view;
+        assert!(view.loads > before, "the load that began before the save is repeated");
+        assert_eq!(view.loaded.as_ref().unwrap().revision, view.revision);
+    }
+
+    #[test]
+    fn a_library_opened_from_the_merged_view_stays_read_only_when_reopened() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor lib reopen");
+        let vendor = fixture.0.join("vendor/lib/extra.xml");
+        std::fs::create_dir_all(vendor.parent().unwrap()).unwrap();
+        std::fs::write(&vendor, std::fs::read_to_string(fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml")).unwrap()).unwrap();
+        let cache = fixture.0.join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml");
+        fixture.edit_report("app", "debug", |t| t.replace(&cache.display().to_string(), &vendor.display().to_string()));
+        let mut h = harness(&fixture);
+        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        let point = token_position(&h, "<receiver");
+        click(&mut h, point);
+        assert_eq!(h.state().tabs[h.state().active].path, vendor);
+        assert!(h.state().tabs[h.state().active].readonly);
+        let before = std::fs::read(&vendor).unwrap();
+        let active = h.state().active;
+        h.state_mut().close_tab(active);
+        h.state_mut().open_file(&vendor, None);
+        h.step();
+        let active = h.state().active;
+        assert!(h.state().tabs[active].readonly, "provenance survives a reopen");
+        h.state_mut().tabs[active].text.push('!');
+        h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+        h.step();
+        assert_eq!(std::fs::read(&vendor).unwrap(), before);
+        assert!(!h.state_mut().write_file(&vendor, "changed"));
+        assert_eq!(std::fs::read(&vendor).unwrap(), before);
+    }
+
+    #[test]
+    fn refactor_commands_leave_the_hidden_source_alone_in_the_merged_view() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor refactor");
+        let mut h = harness(&fixture);
+        let app = fixture.0.join("app/src/main/AndroidManifest.xml");
+        h.state_mut().open_file(&app, None);
+        h.step();
+        let active = h.state().active;
+        let at = h.state().tabs[active].text.find("Fixture").unwrap();
+        h.state_mut().tabs[active].selection = at..at + 7;
+        h.state_mut().tabs[active].cursor = at;
+        show_merged(&mut h);
+        let before = h.state().tabs[active].text.clone();
+        h.state_mut().start_extract();
+        assert!(h.state().refactor.is_none(), "the menu handler refuses");
+        h.state_mut().start_rename();
+        assert!(h.state().refactor.is_none());
+        h.state_mut().optimize_imports();
+        // A window already open still cannot apply to the hidden buffer.
+        h.state_mut().refactor = Some(refactor_ui::Refactor::Extract {
+            path: app.clone(),
+            sel: at..at + 7,
+            name: "value".into(),
+        });
+        h.key_press(Key::Enter);
+        h.step();
+        assert_eq!(h.state().tabs[active].text, before);
+    }
+
+    #[test]
+    fn an_unreadable_contributor_reports_it_and_opens_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor unreadable");
+        let outside = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("droid lite unreadable {}", std::process::id()))
+            .join("zzz/src/main/AndroidManifest.xml");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "<manifest>\n</manifest>\n").unwrap();
+        let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        fixture.edit_report("feature", "debug", |t| t.replace(&src.display().to_string(), &outside.display().to_string()));
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut h = harness(&fixture);
+        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        let tabs = h.state().tabs.len();
+        let source = {
+            let doc = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap();
+            doc.link_at(doc.xml.find("android:enabled").unwrap()).unwrap().sources[0].clone()
+        };
+        h.state_mut().open_manifest_source(source);
+        settle_nav(&mut h);
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(h.state().tabs.len(), tabs);
+        assert!(h.state().status.starts_with("Cannot read"), "{}", h.state().status);
+        let _ = std::fs::remove_dir_all(outside.ancestors().nth(4).unwrap());
+    }
+
+    #[test]
+    fn a_stability_scan_does_not_reload_the_merged_manifest() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor gens");
+        let mut h = harness(&fixture);
+        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        let loads = h.state().manifest_view.loads;
+        // The stability worker bumps `outputs_gen` after a build; the manifest has its own count.
+        h.state_mut().outputs_gen += 1;
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(h.state().manifest_view.loads, loads);
+        h.state_mut().manifest_gen += 1;
+        wait_loaded(&mut h);
+        assert_eq!(h.state().manifest_view.loads, loads + 1);
     }
 }
