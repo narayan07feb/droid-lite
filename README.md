@@ -143,3 +143,13 @@ Use it with `DROID_LITE_OPEN=<file>`, `DROID_LITE_SEARCH=<query>` or `DROID_LITE
 - No debugger, Layout Inspector or emulator manager yet.
 - Rename without kotlin-lsp matches by name, so two different symbols with the same name both show up in the preview. Untick the wrong ones.
 - Optimize imports does not sort imports. This avoids fights with ktlint's import order.
+
+## Merged Manifest: known limits
+
+- A project whose build script moves the manifest (`manifest.srcFile`) is never remapped from another checkout; its contributors open as outside, read-only files.
+- A report restored from another checkout is mapped only when the module's own manifest record proves the old prefix. A dependency record in a report whose own manifest is local is not mapped.
+- The second freshness check after a contributor is read is not covered by a test (the window is a few milliseconds).
+- Whether a module has no source manifest is cached for three seconds, so a manifest created by hand shows its merged button after that time.
+- Dependency chains longer than 128 modules, and loops through other spellings of the same path, end the load with "could not be read".
+- Windows paths are not handled.
+
