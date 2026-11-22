@@ -1009,7 +1009,7 @@ fn wide(root: &Path, count: usize, permissions: usize) -> Project {
 fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
     let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite wide {}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    let project = wide(&root, 400, 6000);
+    let project = wide(&root, 400, 7000);
     let report_len = fs::metadata(Build::new(&root.join("app"), "debug").report).unwrap().len();
     let start = std::time::Instant::now();
     let snapshot = Snapshot::load(&project, &root.join("app"), "debug");
@@ -1027,7 +1027,7 @@ fn a_graph_of_400_modules_and_a_megabyte_report_loads_with_exact_links() {
         assert_eq!(sources[0].path.as_ref(), root.join(path), "{token}");
         assert_eq!(sources[0].position, Some(at), "{token}");
     }
-    let last = doc.link_at(doc.xml.rfind("app.5999").unwrap()).unwrap();
+    let last = doc.link_at(doc.xml.rfind("app.6999").unwrap()).unwrap();
     assert_eq!(last.sources[0].path.as_ref(), root.join("app/src/main/AndroidManifest.xml"));
     let _ = fs::remove_dir_all(&root);
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");

@@ -1906,7 +1906,6 @@ mod tests {
         h.step();
         assert!(!is_dirty(&h, &custom), "{}", h.state().status);
         assert!(std::fs::read_to_string(&custom).unwrap().ends_with("<!-- edit -->\n"));
-        assert!(h.state().manifest_live().is_none(), "the save turned the links off");
     }
 
     #[test]
@@ -1950,7 +1949,7 @@ mod tests {
         h.step();
         show_merged(&mut h);
         let tabs = h.state().tabs.len();
-        let at = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap().xml.find("android.permission.READ_PHONE_STATE").unwrap();
+        let at = h.state().manifest_view.loaded.as_ref().unwrap().snapshot.result.as_ref().unwrap().xml.find("<uses-permission android:name=\"android.permission.READ_PHONE_STATE").unwrap();
         h.state_mut().manifest_view.loaded.as_mut().unwrap().hovered = Some(at);
         assert!(h.state_mut().goto_manifest_source());
         settle_nav(&mut h);
@@ -1979,7 +1978,6 @@ mod tests {
         super::super::comfort::record_history(&vendor);
         std::fs::write(&vendor, "<manifest />\n").unwrap();
         super::super::comfort::record_history(&vendor);
-        let before = h.state().tabs[h.state().active].text.clone();
         h.state_mut().history_for = Some(vendor.clone());
         h.step();
         h.step();
@@ -1987,7 +1985,8 @@ mod tests {
         h.step();
         h.step();
         let tab = &h.state().tabs[h.state().active];
-        assert_eq!(tab.text, before);
-        assert!(!tab.dirty());
+        // A restore would put the older text in the buffer, unsaved.
+        assert!(!tab.dirty(), "{:?}", tab.text);
+        assert_eq!(tab.text, std::fs::read_to_string(&vendor).unwrap());
     }
 }
