@@ -2240,7 +2240,7 @@ impl<'a> Resolver<'a> {
                 // `Prefs::url` of a getter with no setter cannot write
                 // (only a `::` reference: `x.foo++` calls the setter, which may sit in a subclass)
                 Access::Both
-                    if f.t(i.wrapping_sub(1)) == ":" && !self.has_java_setter(&g, gi, &prop)
+                    if f.t(i.wrapping_sub(1)) == ":" && !self.reference_has_setter(f, i, &g, gi, &prop)
                         || self.assign_operator_read(f, i, d) =>
                 {
                     Access::Read
@@ -2256,7 +2256,27 @@ impl<'a> Resolver<'a> {
         let Some(class) = self.class_of(f, &f.syms.decls[di]) else {
             return false;
         };
-        self.hierarchy_up(&Ty::Decl(class)).into_iter().any(|t| {
+        self.setter_in_hierarchy(&class, prop)
+    }
+
+    /// Whether the `Type::prop` reference at name token `i` of `f` has a setter: looked for from
+    /// the class named before `::`, so that the getter in a parent and the setter in a child give
+    /// the same answer whichever of them is searched; else from the accessor at `di` of `g`.
+    fn reference_has_setter(&self, f: &FileInfo, i: usize, g: &FileInfo, di: usize, prop: &str) -> bool {
+        if i >= 3
+            && f.t(i - 1) == ":"
+            && f.t(i - 2) == ":"
+            && f.ident(i - 3)
+            && let Some(Ty::Decl(c)) = self.type_text(f, f.name(i - 3), f.start(i - 3), &[])
+        {
+            return self.setter_in_hierarchy(&c, prop);
+        }
+        self.has_java_setter(g, di, prop)
+    }
+
+    /// Whether `class` or a class above it has the Java setter of the property `prop`.
+    fn setter_in_hierarchy(&self, class: &DeclRef, prop: &str) -> bool {
+        self.hierarchy_up(&Ty::Decl(class.clone())).into_iter().any(|t| {
             let Ty::Decl(c) = t else { return false };
             self.members(&c).iter().any(|(r, m)| {
                 m.name.starts_with("set")
@@ -8532,6 +8552,26 @@ class Use {
         );
         assert_eq!(NAME_WALKS.with(|n| n.get()), 1, "one walk of the tokens");
         assert_eq!(found.len(), 1, "the soft-keyword use is found: {found:?}");
+    }
+
+    #[test]
+    fn a_property_reference_to_a_split_accessor_pair_has_the_same_tag_whichever_is_searched() {
+        // r12 #5: `Child::count` with the getter in Base and the setter in Child
+        let (i, t) = project(&[
+            (
+                "/p/Base.java",
+                "package a;\npublic class Base {\n    public int getCount() { return 0; }\n}\n",
+            ),
+            (
+                "/p/Child.java",
+                "package a;\npublic class Child extends Base {\n    public void setCount(int c) {}\n}\n",
+            ),
+            ("/p/U.kt", "package a\nfun f() {\n    val r = Child::count\n}\n"),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let u = ["/p/U.kt"];
+        assert_eq!(tagged(&r, "/p/Base.java", "getCount", 3, &u), ["/p/U.kt:3 B"]);
+        assert_eq!(tagged(&r, "/p/Child.java", "setCount", 3, &u), ["/p/U.kt:3 B"]);
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

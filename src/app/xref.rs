@@ -312,6 +312,8 @@ fn uses_in_files(
     // words read for this project only: a project opened meanwhile has its own index
     let project = s.words.project();
     let (mut next, mut ready) = (0, VecDeque::new());
+    // the ids of the names, for one version of the dictionary: looked up again only when it changes
+    let mut ids: Option<(u64, Vec<u32>)> = None;
     loop {
         if stale() {
             return None;
@@ -322,37 +324,65 @@ fn uses_in_files(
             // an open tab's text is its own (maybe unsaved): never the index's
             let stamps: Vec<Option<(Stamp, bool)>> = files[next..end]
                 .iter()
-                .map(|f| (!texts.open.contains_key(f)).then(|| stamp(f)).flatten())
+                .map(|f| {
+                    let st = (!texts.open.contains_key(f)).then(|| stamp(f)).flatten();
+                    #[cfg(test)]
+                    STAT_HOOK.with(|h| {
+                        if let Some(hook) = h.borrow().as_ref() {
+                            hook(f);
+                        }
+                    });
+                    st
+                })
                 .collect();
             // what the index knows of each file (`None`: not in, or changed since): the index
             // thread may hold the words (a chunk, a save), then these files are read
             let known: Vec<Option<bool>> = match s.words.try_lock() {
                 Some(mut i) => {
                     let w = i.words();
-                    let ids = w.ids_of(&names);
+                    if ids.as_ref().map(|c| c.0) != Some(w.version()) {
+                        ids = Some((w.version(), w.ids_of(&names)));
+                    }
+                    let ids = &ids.as_ref().expect("just set").1;
                     files[next..end]
                         .iter()
                         .zip(&stamps)
-                        .map(|(f, st)| st.as_ref().and_then(|(st, _)| w.spells(f, st, &ids)))
+                        .map(|(f, st)| st.as_ref().and_then(|(st, _)| w.spells(f, st, ids)))
                         .collect()
                 }
                 None => vec![None; end - next],
             };
             for ((f, on_disk), known) in files[next..end].iter().zip(stamps).zip(known) {
-                if plain && known == Some(false) {
+                // a file the index says spells none of the names is skipped only if its stamp is
+                // still the one it was judged by: it may have been rewritten since the batch's
+                // first stat (an edit in the instant after this one is the limit, as for any search)
+                if plain
+                    && known == Some(false)
+                    && on_disk
+                        .as_ref()
+                        .is_some_and(|(st, _)| stamp(f).is_some_and(|(now, _)| now == *st))
+                {
                     continue;
                 }
                 // read now, after its stamp: a copy read ahead earlier may be older
                 let Some(t) = texts.read_fresh(f) else {
                     continue;
                 };
+                // the words of the text, once: for the index and for the names asked
+                let spelled = words_of(&t);
                 // put in only what the index lacks or holds from before
                 if let Some((st, trusted)) = on_disk
                     && known.is_none()
                 {
-                    keep_words(s, project, f, st, trusted, &t);
+                    let all: Vec<&str> = spelled.iter().copied().collect();
+                    keep_word_set(s, project, f, st, trusted, &all);
                 }
-                if names.iter().any(|n| t.contains(n.as_str())) {
+                let uses = if plain {
+                    names.iter().any(|n| spelled.contains(n.as_str()))
+                } else {
+                    names.iter().any(|n| t.contains(n.as_str()))
+                };
+                if uses {
                     ready.push_back((f, t));
                 }
             }
@@ -391,16 +421,31 @@ fn uses_in_files(
     }
 }
 
+#[cfg(test)]
+type StatHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after each file a search stats, with its path (tests rewrite a file between two stats).
+    static STAT_HOOK: std::cell::RefCell<Option<StatHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Puts the words of file `f` (read at stamp `st`) in the word index, when it is still for
 /// `project` and the index thread does not hold it now (the next search reads the file again).
+#[cfg(test)]
 fn keep_words(s: &State, project: u64, f: &Path, st: Stamp, trusted: bool, text: &str) {
+    let words: Vec<&str> = words_of(text).into_iter().collect();
+    keep_word_set(s, project, f, st, trusted, &words);
+}
+
+/// [`keep_words`] with the words already split.
+fn keep_word_set(s: &State, project: u64, f: &Path, st: Stamp, trusted: bool, words: &[&str]) {
     // a file that changed while it was read has words nobody can vouch for later
     let trusted = trusted && crate::words::unchanged_since(f, &st);
-    let words: Vec<&str> = words_of(text).into_iter().collect();
     if let Some(mut i) = s.words.try_lock()
         && s.words.project() == project
     {
-        i.words().set_words(f, Some(st), trusted, &words);
+        i.words().set_words(f, Some(st), trusted, words);
     }
 }
 
@@ -1779,6 +1824,9 @@ mod tests {
             asked.set(asked.get() + 1);
             asked.get() >= 2
         };
+        let statted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+        let seen = statted.clone();
+        STAT_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |f| seen.borrow_mut().push(f.to_path_buf()))));
         let stopped = uses_in_files(
             &s,
             &Texts::new(HashMap::new()),
@@ -1788,9 +1836,13 @@ mod tests {
             &[(a, at)],
             |_, _, _, _, _| {},
         );
+        STAT_HOOK.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(stopped.is_none(), "the search was stopped");
-        assert_eq!(asked.get(), 2, "at the first batch's end: no more work was done");
+        assert_eq!(asked.get(), 2, "at the first batch's end");
+        let statted = statted.borrow();
+        assert_eq!(statted.len(), AHEAD, "one batch of files was statted, none of the second");
+        assert!(statted.iter().all(|p| paths[..AHEAD].contains(p)));
     }
 
     #[test]
@@ -1822,14 +1874,21 @@ mod tests {
         let paths: Vec<PathBuf> = files.iter().map(|(n, _)| dir.join(n)).collect();
         let search = |s: &State| {
             crate::resolve::DISK_READS.with(|n| n.set(0));
+            crate::words::ID_LOOKUPS.with(|n| n.set(0));
             let mut hits = uses_of_class_a(s, &Texts::new(HashMap::new()), &dir, &paths);
             hits.sort();
-            (hits, crate::resolve::DISK_READS.with(|n| n.get()))
+            (
+                hits,
+                crate::resolve::DISK_READS.with(|n| n.get()),
+                crate::words::ID_LOOKUPS.with(|n| n.get()),
+            )
         };
         let cold = State::new(shared.clone(), None, Default::default());
         let warm = State::new(shared.clone(), None, words.clone());
-        let (cold_hits, cold_reads) = search(&cold);
-        let (warm_hits, warm_reads) = search(&warm);
+        let (cold_hits, cold_reads, _) = search(&cold);
+        let (warm_hits, warm_reads, warm_lookups) = search(&warm);
+        // the names' ids are asked of the dictionary once for the 38 batches, not once each
+        assert!(warm_lookups <= 2, "{warm_lookups} lookups");
         assert_eq!(warm_hits, cold_hits, "the same files");
         assert_eq!(cold_hits.len(), 6);
         assert!(cold_reads >= 600, "without the index every file is read ({cold_reads})");
@@ -1846,11 +1905,39 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(20), "the checkout is never read");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (after_warm, _) = search(&warm);
-        let (after_cold, _) = search(&cold);
+        let (after_warm, _, _) = search(&warm);
+        let (after_cold, _, _) = search(&cold);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after_warm, after_cold, "the same files after the checkout");
         assert_eq!(after_warm.len(), 11);
+    }
+
+    #[test]
+    fn a_negative_lookup_rechecks_a_file_changed_after_its_stat_in_the_batch() {
+        // r12 #1: V.kt is rewritten (`B` to `A`, the same size) right after its stat
+        let (dir, shared, words) = disk_project(
+            "negative",
+            &[
+                ("A.kt", "package a\nclass A\n"),
+                ("V.kt", "package a\nfun yy(x: B) = 2\nclass B\n"),
+            ],
+        );
+        let v = dir.join("V.kt");
+        let rewritten = std::cell::Cell::new(false);
+        let target = v.clone();
+        STAT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |f| {
+                if f == target && !rewritten.replace(true) {
+                    std::fs::write(f, "package a\nfun yy(x: A) = 2\nclass B\n").unwrap();
+                }
+            }))
+        });
+        let s = State::new(shared, None, words);
+        let files = vec![dir.join("A.kt"), v];
+        let found = uses_of_class_a(&s, &Texts::new(HashMap::new()), &dir, &files);
+        STAT_HOOK.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, ["V.kt"], "the file the index called a negative was read again");
     }
 
     /// The declarations of `text` as a tab passes them.

@@ -111,6 +111,12 @@ pub fn default_accessors(prop: &str) -> (String, String) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Candidate spellings [`java_names_of`] built (tests bound them, not the time they take).
+    pub static ACRONYM_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The longest word [`java_names_of`] spells acronyms for (a longer one gets its plain names).
 const MAX_WORD: usize = 128;
 /// The most leading capitals of an acronym it tries.
@@ -129,6 +135,8 @@ pub fn java_names_of(prop: &str) -> Vec<String> {
     let longest = chars.len().min(MAX_ACRONYM);
     let mut tails: Vec<String> = Vec::new();
     for k in 1..=longest {
+        #[cfg(test)]
+        ACRONYM_CANDIDATES.with(|n| n.set(n.get() + 1));
         let t: String = chars[..k]
             .iter()
             .map(char::to_ascii_uppercase)
@@ -214,13 +222,15 @@ mod tests {
     }
 
     #[test]
-    fn the_java_names_of_a_very_long_word_cost_next_to_nothing_and_a_real_acronym_still_matches() {
-        let t = std::time::Instant::now();
+    fn the_java_names_of_a_very_long_word_build_no_acronym_candidate_and_a_real_one_matches() {
+        ACRONYM_CANDIDATES.with(|n| n.set(0));
         let long = "a".repeat(64 * 1024);
         let names = java_names_of(&long);
-        assert!(names.len() <= 4, "{} names", names.len());
-        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
-        assert!(java_names_of("urlString").contains(&"getURLString".to_string()));
+        assert_eq!(names.len(), 2, "the plain getter and setter");
+        assert_eq!(ACRONYM_CANDIDATES.with(|n| n.get()), 0, "no candidate was built");
+        let urls = java_names_of("urlString");
+        assert!(urls.contains(&"getURLString".to_string()));
+        assert!(ACRONYM_CANDIDATES.with(|n| n.get()) <= MAX_ACRONYM);
     }
 
     #[test]
