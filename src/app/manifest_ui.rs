@@ -393,6 +393,7 @@ impl App {
         }
         // A contributor tab that is already open is refreshed from this read: a clean one takes
         // the new text, a dirty one keeps its buffer and shows the conflict.
+        let mut conflict = false;
         if let Some(open) = self
             .tabs
             .iter_mut()
@@ -406,6 +407,7 @@ impl App {
                     open.reanalyse();
                 } else if open.saved != text.text {
                     open.disk_changed = true;
+                    conflict = true;
                     self.status = format!(
                         "{} changed on disk; your unsaved edits are kept",
                         source.path.display()
@@ -423,7 +425,7 @@ impl App {
                 tab.readonly = true;
             }
             tab.goto = Some(lsp::offset(&tab.text, line - 1, col - 1));
-            if source.outside {
+            if source.outside && !conflict {
                 self.status = "Opened read-only: this file is outside this project".into();
             }
         }
@@ -2638,40 +2640,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_jump_refreshes_a_clean_open_tab_and_keeps_a_dirty_one() {
-        let _config = super::super::e2e::config_guard();
-        let fixture = Fixture::new("editor refresh");
-        let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
-        let mut h = harness(&fixture);
-        h.state_mut()
-            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
-        h.step();
-        show_merged(&mut h);
-        open_source_of(&mut h, "android:enabled");
-        assert_eq!(h.state().tabs[h.state().active].path, feature);
-        // The file changes elsewhere; the clean tab is stale until the next jump reads it.
-        let newer = std::fs::read_to_string(&feature)
-            .unwrap()
-            .replace("Feature", "Newer");
-        let before = std::fs::metadata(&feature).unwrap().modified().unwrap();
-        std::fs::write(&feature, &newer).unwrap();
-        // The merge outputs still match the source's time: only the text differs.
-        std::fs::File::options().write(true).open(&feature).unwrap().set_modified(before).unwrap();
-        let feature_tab = h.state().active;
-        h.state_mut()
-            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
-        h.step();
-        show_merged(&mut h);
-        // (the snapshot is stale now, so refresh it by hand for this test)
-        h.state_mut().manifest_view.loaded.as_mut().unwrap().stale = false;
-        let _ = feature_tab;
-        open_source_of(&mut h, "android:enabled");
-        let tab = &h.state().tabs[h.state().active];
-        assert_eq!(tab.path, feature);
-        assert_eq!(tab.text, newer, "the clean tab took the text the jump read");
-    }
-
-    #[test]
     fn merged_save_skips_a_tab_with_a_disk_conflict() {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor conflict");
@@ -2719,7 +2687,13 @@ mod tests {
         dirty(&mut h, &fixture.0.join("app/src/main/AndroidManifest.xml"));
         show_merged(&mut h);
         // A load that stopped early at Stale has not read every dependency.
-        let snapshot = &mut h.state_mut().manifest_view.loaded.as_mut().unwrap().snapshot;
+        let snapshot = &mut h
+            .state_mut()
+            .manifest_view
+            .loaded
+            .as_mut()
+            .unwrap()
+            .snapshot;
         snapshot.result = Err(Unavailable::Stale);
         snapshot.complete = false;
         h.state_mut().save_manifest_inputs();
@@ -2817,6 +2791,29 @@ mod tests {
                 .unwrap(),
             ":feature:processDebugManifest --console=plain"
         );
+        // The app itself (catalog plugin alias, flavored) takes the application task.
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+        for _ in 0..500 {
+            h.step();
+            if std::fs::read_to_string(&log).unwrap().lines().count() == 2
+                && h.state().gradle.is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+            ":app:processFreeDebugMainManifest --console=plain"
+        );
         assert!(crate::device::is_app_plugin(
             "alias(libs.plugins.androidApplication)"
         ));
@@ -2849,28 +2846,89 @@ mod tests {
         );
     }
 
+    /// A fixture whose feature manifest is a file outside the project (the watcher cannot see it).
+    fn outside_feature(fixture: &Fixture, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("droid lite {name} {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("AndroidManifest.xml");
+        let src = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        std::fs::copy(&src, &file).unwrap();
+        fixture.edit_report("feature", "debug", |t| {
+            t.replace(&src.display().to_string(), &file.display().to_string())
+        });
+        file
+    }
+
+    /// Changes a file's text and keeps its time, so the merge still validates it.
+    fn change_text(file: &Path, text: &str) {
+        let before = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_second_jump_refreshes_a_clean_open_tab() {
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor refresh");
+        let outside = outside_feature(&fixture, "refresh");
+        let mut h = harness(&fixture);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        open_source_of(&mut h, "android:enabled");
+        assert_eq!(h.state().tabs[h.state().active].path, outside);
+        let newer = std::fs::read_to_string(&outside)
+            .unwrap()
+            .replace("Feature", "Newer");
+        change_text(&outside, &newer);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        show_merged(&mut h);
+        open_source_of(&mut h, "android:enabled");
+        let tab = &h.state().tabs[h.state().active];
+        assert_eq!(tab.path, outside);
+        assert_eq!(tab.text, newer, "the clean tab took the text the jump read");
+        let _ = std::fs::remove_dir_all(outside.parent().unwrap());
+    }
+
     #[test]
     fn a_second_jump_keeps_a_dirty_open_tab_and_flags_the_conflict() {
         let _config = super::super::e2e::config_guard();
         let fixture = Fixture::new("editor refresh dirty");
-        let feature = fixture.0.join("feature/src/main/AndroidManifest.xml");
+        let outside = outside_feature(&fixture, "refresh dirty");
         let mut h = harness(&fixture);
-        h.state_mut().open_file(&feature, None);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
+        show_merged(&mut h);
+        open_source_of(&mut h, "android:enabled");
         let tab = h.state().active;
         h.state_mut().tabs[tab].text.push_str("<!-- mine -->\n");
         let mine = h.state().tabs[tab].text.clone();
-        h.state_mut().open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        change_text(&outside, "<manifest>\n<!-- theirs -->\n</manifest>\n");
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
         h.step();
         show_merged(&mut h);
-        // The same file changes on disk (same time, other text).
-        let before = std::fs::metadata(&feature).unwrap().modified().unwrap();
-        std::fs::write(&feature, "<manifest>\n<!-- theirs -->\n</manifest>\n").unwrap();
-        std::fs::File::options().write(true).open(&feature).unwrap().set_modified(before).unwrap();
         open_source_of(&mut h, "android:enabled");
         let t = &h.state().tabs[tab];
         assert_eq!(t.text, mine, "the unsaved edits are kept");
         assert!(t.disk_changed, "the conflict is flagged");
-        assert!(h.state().status.contains("changed on disk"), "{}", h.state().status);
+        assert!(
+            h.state().status.contains("changed on disk"),
+            "{}",
+            h.state().status
+        );
+        let _ = std::fs::remove_dir_all(outside.parent().unwrap());
     }
 }
