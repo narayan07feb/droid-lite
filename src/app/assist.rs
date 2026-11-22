@@ -222,7 +222,7 @@ impl App {
 
     /// Applies a fix of the popup only to the tab and buffer it was computed for, and never to a
     /// read-only view.
-    fn apply_fix_for(&mut self, p: &FixPopup, i: usize) {
+    pub(super) fn apply_fix_for(&mut self, p: &FixPopup, i: usize) {
         let current = self
             .tabs
             .get(self.active)

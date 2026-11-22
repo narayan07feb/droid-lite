@@ -383,7 +383,12 @@ impl App {
     pub(super) fn save_manifest_inputs(&mut self) {
         // The membership of the last snapshot stays usable after its links went stale; only
         // before any snapshot exists is it unknown.
-        let live = self.manifest_view.loaded.as_ref();
+        // Stale means every input was read; Missing or Invalid stopped before the contributors.
+        let live = self
+            .manifest_view
+            .loaded
+            .as_ref()
+            .filter(|l| matches!(l.snapshot.result, Ok(_) | Err(Unavailable::Stale)));
         let is_manifest = |tab: &Tab| {
             tab.path.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
