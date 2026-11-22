@@ -230,10 +230,19 @@ impl FileInfo {
     fn ident(&self, i: usize) -> bool {
         matches!(self.kind(i), Some(Tok::Ident))
             || self.kind(i) == Some(Tok::Keyword)
-                && matches!(
+                && (matches!(
                     self.t(i),
                     "value" | "data" | "get" | "set" | "field" | "by" | "out" | "in"
-                )
+                ) || i > 0 && self.t(i - 1) == "." && soft_keyword(self.t(i)))
+    }
+
+    /// The byte ranges of the name tokens spelled `name`, as the resolver reads them (a soft
+    /// keyword like `value` is a name): strings and comments are none.
+    fn name_ranges(&self, name: &str) -> Vec<Range<usize>> {
+        (0..self.toks.len())
+            .filter(|&i| self.ident(i) && self.name(i) == name)
+            .map(|i| self.toks[i].range.clone())
+            .collect()
     }
     fn name(&self, i: usize) -> &str {
         self.t(i).trim_matches('`')
@@ -2046,8 +2055,9 @@ impl<'a> Resolver<'a> {
                         if d.name == name {
                             f.property_spelling(i, &d.name)
                         } else {
-                            prop == name
-                                || role == Role::Set && is_form(name) && d.name[3..] == name[2..]
+                            (prop == name
+                                || role == Role::Set && is_form(name) && d.name[3..] == name[2..])
+                                && !f.imported_as(i, &d.name)
                         }
                     });
                 // a Kotlin property only through one of its Java accessor names (an import alias
@@ -2077,11 +2087,13 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
-    /// Whether the use at name token `i` is `x.foo += 1` (or `-=`, `*=`, `/=`, `%=`) on a value of
-    /// `getter`'s type that has that `operator fun plusAssign` (…): Kotlin calls it on the value
-    /// `foo` returns, so `foo` is only read and no setter is called.
+    /// Whether the use at name token `i` is `x.foo += 1` (or `-=`, `*=`, `/=`, `%=`) that Kotlin
+    /// resolves to `operator fun plusAssign` (…) of the value `getter` returns, a member or a
+    /// visible extension: `foo` is then only read and no setter is called. With only a `plus`
+    /// (or none, as for numbers) `foo` is read and set. (With both Kotlin reports an ambiguity:
+    /// no program to read.)
     fn assign_operator_read(&self, f: &FileInfo, i: usize, getter: &DeclRef) -> bool {
-        let op = match f.t(i + 1) {
+        let assign = match f.t(i + 1) {
             "+" => "plusAssign",
             "-" => "minusAssign",
             "*" => "timesAssign",
@@ -2092,8 +2104,24 @@ impl<'a> Resolver<'a> {
         if f.t(i + 2) != "=" || f.t(i + 3) == "=" || f.end(i + 1) != f.start(i + 2) {
             return false;
         }
-        self.type_of_decl(getter)
-            .is_some_and(|t| !self.member_of(&t, op, None).is_empty())
+        let Some(t) = self.type_of_decl(getter) else {
+            return false;
+        };
+        self.operator_found(f, i, &t, assign)
+    }
+
+    /// Whether a value of type `t` has an operator `name`: a member or an extension visible at
+    /// token `i` of `f` that is declared `operator` (a Java method of that name is one).
+    fn operator_found(&self, f: &FileInfo, i: usize, t: &Ty, name: &str) -> bool {
+        let operator = |r: &DeclRef| {
+            self.decl(r)
+                .is_some_and(|(g, gi)| g.java || g.syms.decls[gi].has_modifier("operator"))
+        };
+        self.member_of(t, name, None).iter().any(operator)
+            || self
+                .extensions(f, name, Some(t), None, f.start(i))
+                .iter()
+                .any(operator)
     }
 
     /// How the use of the name token `i` of `f` touches `d` (the declaration searched for), when
@@ -3996,7 +4024,7 @@ impl<'a> Resolver<'a> {
             if !seen.insert(name) {
                 continue;
             }
-            for r in crate::refactor::occurrences(&f.text, name) {
+            for r in f.name_ranges(name) {
                 // a declaration (an override too) is not a use
                 if f.syms.decls.iter().any(|d| d.offset == r.start)
                     || f.tok_at(r.start).is_some_and(|i| {
@@ -4159,6 +4187,16 @@ impl FileInfo {
         false
     }
 
+    /// Whether the name token `i` (not a member access) is an import alias of a declaration
+    /// named `method`.
+    fn imported_as(&self, i: usize, method: &str) -> bool {
+        (i == 0 || self.t(i - 1) != ".")
+            && self.imports.named.get(self.name(i)).is_some_and(|v| {
+                v.iter()
+                    .any(|q| q.rsplit('.').next().is_some_and(|last| last == method))
+            })
+    }
+
     /// Whether the name token `i` reaches the Java method `method` through Kotlin's property
     /// spelling: another name (`x.foo` for `getFoo`), or its own name (an `isFoo` getter) used
     /// neither as a call (`(`, `<`, a trailing `{`) nor as a reference (`::isFoo`).
@@ -4167,7 +4205,9 @@ impl FileInfo {
             return false;
         }
         if self.name(i) != method {
-            return true;
+            // an import alias of that very method (`import a.Flags.setFlag as flag`) is the
+            // method, whatever it is spelled like
+            return !self.imported_as(i, method);
         }
         let call = matches!(self.t(i + 1), "(" | "<")
             || self.t(i + 1) == "{" && !self.newline_before(i + 1);
@@ -4389,6 +4429,19 @@ fn same_type_args(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => x == y || open(&x) || open(&y),
         _ => true,
     }
+}
+
+/// A word the lexer calls a keyword that Kotlin only reads as one in a modifier or declaration
+/// position: after a `.` it is a member's name (`box.open`, `x.inner`).
+fn soft_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "value" | "data" | "get" | "set" | "field" | "by" | "out" | "open" | "inner" | "sealed"
+            | "abstract" | "final" | "override" | "annotation" | "companion" | "const"
+            | "crossinline" | "external" | "infix" | "inline" | "internal" | "lateinit"
+            | "noinline" | "operator" | "private" | "protected" | "public" | "reified"
+            | "suspend" | "tailrec" | "vararg" | "where" | "enum" | "actual" | "expect" | "init"
+    )
 }
 
 /// A Java method's accessor role and Kotlin property name by its name and signature alone (a
@@ -8147,6 +8200,82 @@ class Use {
         let r = Resolver::new(&i, &t);
         assert_eq!(at(&r, "/p/T.kt", "url", 1), "/p/a/Prefs.java:3");
         assert_eq!(at(&r, "/p/T.kt", "foo", 1), "-", "a.Prefs and b.Prefs are two");
+    }
+
+    // ---------------------------------------------------------------- review r7
+
+    #[test]
+    fn a_static_setter_aliased_to_its_property_name_keeps_its_declaration() {
+        // r7 #1: `flag(true)` is the method `setFlag`, though `flag` is also its property spelling
+        let (i, t) = project(&[
+            (
+                "/p/Flags.java",
+                "package a;\npublic class Flags {\n    public static void setFlag(boolean flag) {}\n    public static boolean getFlag() { return true; }\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package b\nimport a.Flags.setFlag as flag\nimport a.Flags.getFlag as update\nfun f() {\n    flag(true)\n    val x = update()\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "flag", 2), "/p/Flags.java:3");
+        assert_eq!(at(&r, "/p/U.kt", "update", 2), "/p/Flags.java:4", "the control");
+    }
+
+    #[test]
+    fn a_property_spelled_with_a_soft_keyword_is_found_from_its_accessors() {
+        // r7 #2: `b.value` and `d.open` are names, not keywords, after a dot
+        let (i, t) = project(&[
+            (
+                "/p/Box.java",
+                "package a;\npublic class Box {\n    public int getValue() { return 0; }\n    public void setValue(int v) {}\n    public boolean getOpen() { return true; }\n    public void setOpen(boolean o) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(b: Box) {\n    val n = b.value\n    b.value = 1\n    val o = b.open\n    b.open = false\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let u = ["/p/U.kt"];
+        assert_eq!(tagged(&r, "/p/Box.java", "getValue", 3, &u), ["/p/U.kt:3 R"]);
+        assert_eq!(tagged(&r, "/p/Box.java", "setValue", 4, &u), ["/p/U.kt:4 W"]);
+        assert_eq!(tagged(&r, "/p/Box.java", "getOpen", 5, &u), ["/p/U.kt:5 R"]);
+        assert_eq!(tagged(&r, "/p/Box.java", "setOpen", 6, &u), ["/p/U.kt:6 W"]);
+    }
+
+    #[test]
+    fn plus_assign_is_chosen_like_kotlin_does() {
+        // r7 #3: only an `operator` plusAssign counts, and `plus` beside it is the other way
+        let (i, t) = project(&[
+            (
+                "/p/Bag.kt",
+                "package a\nclass Bag {\n    fun plusAssign(n: Int) {}\n    operator fun plus(n: Int): Bag = this\n}\nclass Bag2\noperator fun Bag2.plusAssign(n: Int) {}\nclass Bag4 {\n    operator fun plusAssign(n: Int) {}\n    fun plus(n: Int): Bag4 = this\n}\n",
+            ),
+            (
+                "/p/Prefs.java",
+                "package a;\npublic class Prefs {\n    public Bag getBag() { return null; }\n    public void setBag(Bag b) {}\n    public Bag2 getBag2() { return null; }\n    public void setBag2(Bag2 b) {}\n    public Bag4 getBag4() { return null; }\n    public void setBag4(Bag4 b) {}\n}\n",
+            ),
+            (
+                "/p/U.kt",
+                "package a\nfun f(p: Prefs) {\n    p.bag += 1\n    p.bag2 += 1\n    p.bag4 += 1\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(
+            at(&r, "/p/U.kt", "bag", 1),
+            "/p/Prefs.java:3 /p/Prefs.java:4",
+            "a plain fun plusAssign is no operator: `plus` and the setter"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "bag2", 1),
+            "/p/Prefs.java:5",
+            "an operator extension plusAssign: the getter only"
+        );
+        assert_eq!(
+            at(&r, "/p/U.kt", "bag4", 1),
+            "/p/Prefs.java:7",
+            "an operator plusAssign beside a plus that is no operator: the getter only"
+        );
     }
 
     // ---------------------------------------------------------------- parity table (review r2)

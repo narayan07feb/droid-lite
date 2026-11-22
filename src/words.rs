@@ -56,6 +56,7 @@ pub struct Words {
     pub puts: usize,
 }
 
+#[derive(Clone)]
 struct FileWords {
     path: PathBuf,
     /// Size and times when it was read; `None` for a text that was not read from disk.
@@ -250,7 +251,8 @@ impl Words {
         self.by_path.len()
     }
 
-    /// About how many bytes the index holds on the heap.
+    /// About how many bytes the index holds on the heap (the budget test prints it).
+    #[cfg(test)]
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         let words: usize = self.names.iter().map(|n| n.len()).sum();
@@ -301,8 +303,8 @@ enum Msg {
         project: u64,
     },
     Changed(Vec<PathBuf>),
-    /// A folder is gone: every file under it is taken out.
-    Under(PathBuf),
+    /// Paths that are gone (files or folders): each file at or under one is taken out.
+    Under(Vec<PathBuf>),
     Close,
 }
 
@@ -318,6 +320,8 @@ pub struct WordIndex {
     critical: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where saved copies go; `None` saves nothing.
     dir: Option<PathBuf>,
+    /// How long without a change before one is saved ([`SAVE_AFTER`]; tests shorten it).
+    save_after: Duration,
 }
 
 /// What the window, the searches and the index thread share. The words have their own lock;
@@ -405,20 +409,32 @@ impl WordIndex {
             tx: Mutex::new(None),
             critical,
             dir,
+            save_after: SAVE_AFTER,
         }
+    }
+
+    /// Saves after `after` without a change (tests).
+    #[cfg(test)]
+    pub fn with_save_after(mut self, after: Duration) -> WordIndex {
+        self.save_after = after;
+        self
     }
 
     fn send(&self, m: Msg) {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if tx.is_none() {
             let (t, rx) = channel();
-            let (shared, critical, dir) =
-                (self.shared.clone(), self.critical.clone(), self.dir.clone());
+            let (shared, critical, dir, save_after) = (
+                self.shared.clone(),
+                self.critical.clone(),
+                self.dir.clone(),
+                self.save_after,
+            );
             let spawned = std::thread::Builder::new()
                 .name("droid-lite-words".into())
                 .spawn(move || {
                     below_the_editor();
-                    run(rx, shared, critical, dir)
+                    run(rx, shared, critical, dir, save_after)
                 });
             if spawned.is_err() {
                 eprintln!("droid-lite: could not start the word index; searches read every file");
@@ -444,11 +460,11 @@ impl WordIndex {
         });
     }
 
-    /// A folder was deleted (the watcher names only it): its files leave the index, and the
-    /// copy saved next.
-    pub fn gone_under(&self, dir: PathBuf) {
-        if self.progress() != Progress::Idle {
-            self.send(Msg::Under(dir));
+    /// Paths that are gone (the watcher may name only a deleted folder, even one called
+    /// `x.kt`): the files at or under them leave the index, and the copy saved next.
+    pub fn gone_under(&self, dirs: Vec<PathBuf>) {
+        if !dirs.is_empty() && self.progress() != Progress::Idle {
+            self.send(Msg::Under(dirs));
         }
     }
 
@@ -543,10 +559,14 @@ fn run(
     shared: Arc<Shared>,
     critical: Arc<dyn Fn() -> bool + Send + Sync>,
     dir: Option<PathBuf>,
+    save_after: Duration,
 ) {
     let mut next: Option<Msg> = None;
     let mut root: Option<PathBuf> = None;
-    let mut todo: Vec<PathBuf> = Vec::new();
+    // the files to read, taken from the back; `queued` holds the same paths, so a report of a
+    // file not waiting costs no scan of the queue
+    let mut todo: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    let mut queued: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut total = 0;
     let mut project = 0;
     let mut dirty = false;
@@ -557,7 +577,7 @@ fn run(
         let msg = match next.take() {
             Some(m) => Some(m),
             None if !todo.is_empty() => rx.try_recv().ok(),
-            None if dirty => match rx.recv_timeout(SAVE_AFTER) {
+            None if dirty => match rx.recv_timeout(save_after) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(r) = &root {
@@ -607,8 +627,8 @@ fn run(
                         Progress::Ready
                     },
                 );
-                todo = left;
-                todo.reverse(); // taken from the end: in file order
+                queued = left.iter().cloned().collect();
+                todo = left.into_iter().rev().collect(); // taken from the end: in file order
                 root = Some(r);
                 dirty = false;
                 continue;
@@ -618,29 +638,48 @@ fn run(
                     // each once: one already waiting moves to the newest place
                     paths.sort();
                     paths.dedup();
-                    todo.retain(|p| paths.binary_search(p).is_err());
-                    todo.splice(0..0, paths); // after the files already waiting
+                    if paths.iter().any(|p| queued.contains(p)) {
+                        #[cfg(test)]
+                        QUEUE_SCANS.fetch_add(1, Ordering::SeqCst);
+                        todo.retain(|p| paths.binary_search(p).is_err());
+                    }
+                    // after the files already waiting
+                    for p in paths.into_iter().rev() {
+                        queued.insert(p.clone());
+                        todo.push_front(p);
+                    }
                     if building {
                         total = total.max(todo.len());
                     }
                 }
                 continue;
             }
-            Some(Msg::Under(dir)) => {
+            Some(Msg::Under(dirs)) => {
                 if root.is_some() {
-                    todo.retain(|p| !p.starts_with(&dir));
+                    let dirs: std::collections::HashSet<PathBuf> = dirs.into_iter().collect();
+                    let under = |p: &PathBuf| p.ancestors().any(|a| dirs.contains(a));
+                    todo.retain(|p| !under(p));
+                    queued.retain(|p| !under(p));
                     let mut i = shared.lock();
                     let gone: Vec<PathBuf> = i
                         .words
                         .by_path
                         .keys()
-                        .filter(|p| p.starts_with(&dir))
+                        .filter(|p| under(p))
                         .cloned()
                         .collect();
                     if !gone.is_empty() {
                         let batch: Vec<Batched> = gone.iter().map(|p| (p.as_path(), None)).collect();
                         i.words.put_batch(&batch);
                         dirty = true;
+                    }
+                    drop(i);
+                    // the folder was the last of what waited: the reading is done
+                    if building && todo.is_empty() {
+                        building = false;
+                        total = 0;
+                        dirty = true;
+                        shared.set_progress_if(project, Progress::Ready);
                     }
                 }
                 continue;
@@ -649,6 +688,7 @@ fn run(
                 let old = std::mem::take(&mut shared.lock().words);
                 drop(old);
                 todo.clear();
+                queued.clear();
                 root = None;
                 dirty = false;
                 building = false;
@@ -678,7 +718,10 @@ fn run(
         }
         // a chunk: read and split into words without the lock, put in under it in one batch
         let take = todo.len().min(CHUNK);
-        let chunk: Vec<PathBuf> = todo.split_off(todo.len() - take);
+        let chunk: Vec<PathBuf> = todo.split_off(todo.len() - take).into();
+        for p in &chunk {
+            queued.remove(p);
+        }
         let read: Vec<ReadFile> = chunk
             .into_iter()
             .rev()
@@ -710,6 +753,7 @@ fn run(
         let mut i = shared.lock();
         if !shared.is(project) {
             todo.clear();
+            queued.clear();
             continue;
         }
         let t = Instant::now();
@@ -795,7 +839,9 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
     let Some(dir) = dir else { return };
     let head = crate::git::head_sha(root).unwrap_or_default();
     let file = cache_file(dir, root, &head);
-    let bytes = {
+    // under the lock only the size is worked out and, when it fits, the words copied; the
+    // encoding and its checksum run after it is let go
+    let snap = {
         let mut i = shared.lock();
         if !shared.is(project) {
             return;
@@ -804,14 +850,18 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
         if i.words.dead() * 4 > i.words.names.len() {
             i.words.compact();
         }
-        let b = encode(root, &head, &i.words);
+        let snap = i.words.snapshot(root, &head, max);
         held(t);
-        b
+        snap
     };
-    if bytes.len() as u64 > max {
-        eprintln!("droid-lite: the word index is too big to save ({} bytes)", bytes.len());
-        return;
-    }
+    let snap = match snap {
+        Ok(s) => s,
+        Err(size) => {
+            eprintln!("droid-lite: the word index is too big to save ({size} bytes)");
+            return;
+        }
+    };
+    let bytes = snap.encode(root, &head);
     if let Err(e) = write_file(&file, &bytes) {
         eprintln!("droid-lite: the word index was not saved: {e}");
         return;
@@ -821,6 +871,9 @@ fn save_copy_within(dir: Option<&Path>, root: &Path, shared: &Shared, project: u
     }
     prune(dir, SystemTime::now(), CAP);
 }
+
+#[cfg(test)]
+static QUEUE_SCANS: AtomicU64 = AtomicU64::new(0);
 
 /// How long a saved copy of a project not opened since is kept.
 const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -897,53 +950,117 @@ pub fn cache_file(dir: &Path, root: &Path, head: &str) -> PathBuf {
 #[cfg(test)]
 pub fn save(file: &Path, root: &Path, head: &str, words: &mut Words) -> std::io::Result<()> {
     words.compact();
-    write_file(file, &encode(root, head, words))
+    let snap = words.snapshot(root, head, u64::MAX).unwrap_or_else(|n| panic!("{n} bytes"));
+    write_file(file, &snap.encode(root, head))
 }
 
-/// `words` of `root` at `head` as a saved index, ending in a checksum of the rest.
-fn encode(root: &Path, head: &str, words: &Words) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.heap_bytes() / 2);
-    out.extend_from_slice(MAGIC);
-    put_u32(&mut out, FORMAT);
-    put_str(&mut out, &root.to_string_lossy());
-    put_str(&mut out, head);
-    put_u32(&mut out, words.names.len() as u32);
-    for n in &words.names {
-        put_str(&mut out, n);
-    }
-    let files: Vec<&FileWords> = words.files.iter().flatten().collect();
-    put_u32(&mut out, files.len() as u32);
-    for f in files {
-        put_str(&mut out, &f.path.to_string_lossy());
-        match &f.stamp {
-            Some((size, time, more)) => {
-                out.push(1);
-                put_u64(&mut out, *size);
-                match time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
-                    Some(d) => {
-                        out.push(1);
-                        put_u64(&mut out, d.as_secs());
-                        put_u32(&mut out, d.subsec_nanos());
-                    }
-                    None => out.push(0),
-                }
-                for m in more {
-                    put_u64(&mut out, *m as u64);
-                }
-            }
-            None => out.push(0),
+/// The words of an index copied for saving: the lock is let go before they are encoded.
+struct Snapshot {
+    names: Vec<Box<str>>,
+    files: Vec<FileWords>,
+    /// The size of the encoded index, as worked out before the copy.
+    len: usize,
+}
+
+impl Words {
+    /// A copy of the words to save for `root` at `head`, or `Err(size)` when the encoded index
+    /// would be past `max` bytes (nothing is copied or encoded then).
+    fn snapshot(&self, root: &Path, head: &str, max: u64) -> Result<Snapshot, u64> {
+        let files: Vec<&FileWords> = self.files.iter().flatten().collect();
+        let len = encoded_len(root, head, &self.names, &files);
+        if len as u64 > max {
+            return Err(len as u64);
         }
-        out.push(f.trusted as u8);
-        put_u32(&mut out, f.words.len() as u32);
+        Ok(Snapshot {
+            names: self.names.clone(),
+            files: files.into_iter().cloned().collect(),
+            len,
+        })
+    }
+}
+
+/// How many bytes [`Snapshot::encode`] gives.
+fn encoded_len(root: &Path, head: &str, names: &[Box<str>], files: &[&FileWords]) -> usize {
+    let var = |mut v: u32| {
+        let mut n = 1;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
+    };
+    let mut n = MAGIC.len() + 4 + 4 + root.to_string_lossy().len() + 4 + head.len() + 4;
+    n += names.iter().map(|w| 4 + w.len()).sum::<usize>() + 4;
+    for f in files {
+        n += 4 + f.path.to_string_lossy().len();
+        n += match &f.stamp {
+            Some((_, time, _)) => {
+                1 + 8
+                    + 1
+                    + if time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_some() {
+                        12
+                    } else {
+                        0
+                    }
+                    + 24
+            }
+            None => 1,
+        };
+        n += 1 + 4;
         let mut last = 0;
         for &w in f.words.iter() {
-            put_var(&mut out, w - last);
+            n += var(w - last);
             last = w;
         }
     }
-    let sum = checksum(&out);
-    put_u64(&mut out, sum);
-    out
+    n + 8
+}
+
+impl Snapshot {
+    /// The snapshot of `root` at `head` as a saved index, ending in a checksum of the rest.
+    fn encode(&self, root: &Path, head: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        out.extend_from_slice(MAGIC);
+        put_u32(&mut out, FORMAT);
+        put_str(&mut out, &root.to_string_lossy());
+        put_str(&mut out, head);
+        put_u32(&mut out, self.names.len() as u32);
+        for n in &self.names {
+            put_str(&mut out, n);
+        }
+        put_u32(&mut out, self.files.len() as u32);
+        for f in &self.files {
+            put_str(&mut out, &f.path.to_string_lossy());
+            match &f.stamp {
+                Some((size, time, more)) => {
+                    out.push(1);
+                    put_u64(&mut out, *size);
+                    match time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+                        Some(d) => {
+                            out.push(1);
+                            put_u64(&mut out, d.as_secs());
+                            put_u32(&mut out, d.subsec_nanos());
+                        }
+                        None => out.push(0),
+                    }
+                    for m in more {
+                        put_u64(&mut out, *m as u64);
+                    }
+                }
+                None => out.push(0),
+            }
+            out.push(f.trusted as u8);
+            put_u32(&mut out, f.words.len() as u32);
+            let mut last = 0;
+            for &w in f.words.iter() {
+                put_var(&mut out, w - last);
+                last = w;
+            }
+        }
+        let sum = checksum(&out);
+        put_u64(&mut out, sum);
+        out
+    }
 }
 
 /// FNV-1a over `b`: a changed byte in a saved index makes it unread, never a word left out.
@@ -978,18 +1095,21 @@ pub fn load(file: &Path) -> Option<(PathBuf, String, Words)> {
 /// passes (a larger file is no copy of ours).
 const MAX_COPY: u64 = CAP;
 
+/// All of `r` when it is no more than `max` bytes, reading no more than `max` and one (a file
+/// may grow after its length was checked).
+fn read_within(r: impl Read, max: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    r.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
+
 /// [`load`] reading at most `max` bytes: a file past it is not read at all.
 fn load_within(file: &Path, max: u64) -> Option<(PathBuf, String, Words)> {
     let f = std::fs::File::open(file).ok()?;
     if f.metadata().ok()?.len() > max {
         return None;
     }
-    let mut bytes = Vec::new();
-    // the length may grow after the check: still no more than `max` (and one more to see it)
-    f.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max {
-        return None;
-    }
+    let bytes = read_within(f, max)?;
     let (body, sum) = bytes.split_at(bytes.len().checked_sub(8)?);
     if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
         return None;
@@ -1801,12 +1921,14 @@ mod tests {
         let f = files[0].clone();
         w.changed(vec![f.clone(), f.clone()]);
         w.changed(vec![f.clone()]);
+        // a third file last: the worker has taken every report once the total says three
+        w.changed(vec![dir.join("Extra.kt")]);
+        wait(&w, |p| matches!(p, Progress::Paused { total: 3, .. }));
         critical.store(false, Ordering::SeqCst);
         wait(&w, |p| *p == Progress::Ready);
-        std::thread::sleep(Duration::from_millis(100));
         let read = w.lock().read;
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(read, 2, "each file once");
+        assert_eq!(read, 3, "each file once");
     }
 
     /// Puts a checksum that fits at the end of `bytes` (its last 8 bytes are replaced).
@@ -2022,20 +2144,30 @@ mod tests {
         let mut all = files.clone();
         all.push(inside.clone());
         let cache = dir.join("cache");
-        let w = WordIndex::new(Some(cache.clone()), Arc::new(|| false));
+        let w = WordIndex::new(Some(cache.clone()), Arc::new(|| false))
+            .with_save_after(Duration::from_millis(100));
         w.open(&dir, all);
         wait(&w, |p| *p == Progress::Ready);
         assert_eq!(files_of(&w, "omega"), std::slice::from_ref(&inside));
         std::fs::remove_dir_all(&legacy).unwrap();
-        w.gone_under(legacy);
+        w.gone_under(vec![legacy]);
         let t = Instant::now();
         while !files_of(&w, "omega").is_empty() {
             assert!(t.elapsed() < Duration::from_secs(20), "still indexed");
             std::thread::sleep(Duration::from_millis(5));
         }
-        save_copy(Some(&cache), &dir, &w.shared, w.shared.project.load(Ordering::SeqCst));
-        let file = saved_of(&cache, &dir).remove(0);
-        let (_, _, back) = load(&file).unwrap();
+        // the next copy is written by the index thread itself, after a quiet moment
+        let t = Instant::now();
+        let back = loop {
+            let copy = saved_of(&cache, &dir).into_iter().next().and_then(|f| load(&f));
+            if let Some((_, _, back)) = copy
+                && !back.by_path.contains_key(&inside)
+            {
+                break back;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no copy without the folder was saved");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!back.by_path.contains_key(&inside), "no record of the deleted file");
         assert_eq!(back.len(), 2);
@@ -2095,5 +2227,85 @@ mod tests {
         w.put_batch(&out);
         assert_eq!(w.len(), 0);
         assert_eq!(w.dead(), w.names.len(), "each count is back to 0");
+    }
+
+    #[test]
+    fn removing_the_last_pending_folder_reaches_ready() {
+        // r7 m1: the only file still to read is under a folder that is deleted while paused
+        let dir = std::env::temp_dir().join(format!("dl-words-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let legacy = dir.join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let only = legacy.join("A.kt");
+        std::fs::write(&only, "val alpha = 1\n").unwrap();
+        old(&only);
+        let w = WordIndex::new(None, Arc::new(|| true));
+        w.open(&dir, vec![only]);
+        wait(&w, |p| matches!(p, Progress::Paused { done: 0, total: 1 }));
+        w.gone_under(vec![legacy]);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, 0, "nothing was read");
+    }
+
+    #[test]
+    fn many_single_path_reports_cost_no_scan_of_the_queue() {
+        // r7 m3: 10,000 distinct files reported one at a time while the worker is paused
+        let (dir, files) = old_files("burst", 1);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, files);
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        let before = QUEUE_SCANS.load(Ordering::SeqCst);
+        for k in 0..10_000 {
+            w.changed(vec![dir.join(format!("N{k}.kt"))]);
+        }
+        wait(&w, |p| matches!(p, Progress::Paused { total, .. } if *total >= 10_001));
+        let scans = QUEUE_SCANS.load(Ordering::SeqCst) - before;
+        critical.store(false, Ordering::SeqCst);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scans, 0, "no report found its file waiting");
+        assert_eq!(read, 10_001, "each file once");
+    }
+
+    /// A reader of endless bytes that counts what was taken.
+    struct Endless(std::sync::Arc<std::sync::atomic::AtomicU64>);
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            buf.fill(1);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_file_that_grows_after_its_length_was_checked_is_read_no_further_than_the_budget() {
+        // r7 m4: the budget bounds the read itself, not only the length asked first
+        let taken = Arc::new(AtomicU64::new(0));
+        assert!(read_within(Endless(taken.clone()), 1000).is_none());
+        // `take` hands the reader at most the budget and one byte, in buffer-sized reads
+        assert!(taken.load(Ordering::SeqCst) <= 1001 + 8192, "{} bytes", taken.load(Ordering::SeqCst));
+        assert_eq!(read_within(&b"abc"[..], 3).as_deref(), Some(&b"abc"[..]));
+        assert!(read_within(&b"abcd"[..], 3).is_none());
+    }
+
+    #[test]
+    fn the_size_worked_out_before_a_save_is_the_size_encoded() {
+        // r7 M4: the budget is checked on the number, before anything is copied or encoded
+        let mut w = Words::default();
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
+        w.set(Path::new("/p/A.kt"), Some((12, Some(t), [1, 2, 3])), true, "alpha beta gamma");
+        w.set(Path::new("/p/B.kt"), None, false, "beta delta");
+        w.set(Path::new("/p/C.kt"), Some((3, None, [0; 3])), true, "gamma");
+        let snap = w.snapshot(Path::new("/p"), "abc", u64::MAX).ok().unwrap();
+        let bytes = snap.encode(Path::new("/p"), "abc");
+        assert_eq!(snap.len, bytes.len());
+        let over = w.snapshot(Path::new("/p"), "abc", bytes.len() as u64 - 1);
+        assert_eq!(over.err(), Some(bytes.len() as u64), "refused with its size, nothing copied");
+        assert!(w.snapshot(Path::new("/p"), "abc", bytes.len() as u64).is_ok());
     }
 }

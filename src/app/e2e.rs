@@ -1115,6 +1115,27 @@ fn e2e_find_references_on_an_accessor_pair_declared_in_two_files_searches_both()
 }
 
 #[test]
+fn e2e_a_deleted_folder_called_dot_kt_leaves_the_word_index() {
+    // r7 m2: only the folder `legacy.kt` is reported; its file leaves the word index
+    let f = Fixture::new("gonedotkt");
+    let dir = f.path("app/src/main/java/com/demo/legacy.kt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Old.kt"), "package com.demo.legacy\nval omegaword = 1\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("omegaword").count() == 1
+    });
+    // only the report, the files stay: nothing but the report takes them out of the index
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::Gone(dir)], &ctx);
+    wait(&mut h, "the word index forgets it", |a| {
+        a.xref.words.lock().words().files_with("omegaword").count() == 0
+    });
+}
+
+#[test]
 fn e2e_android_studio_keymap_from_help_menu() {
     let f = Fixture::new("keymap");
     let mut h = f.harness();

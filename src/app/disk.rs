@@ -87,7 +87,7 @@ impl App {
         }
     }
 
-    fn apply_disk_changes(&mut self, changes: Vec<DiskChange>, ctx: &egui::Context) {
+    pub(super) fn apply_disk_changes(&mut self, changes: Vec<DiskChange>, ctx: &egui::Context) {
         #[cfg(test)]
         SEEN.with_borrow_mut(|seen| {
             seen.extend(changes.iter().map(|c| match c {
@@ -109,6 +109,7 @@ impl App {
         }
         let mut tree_dirty = false;
         let mut reports = false;
+        let mut gone: Vec<PathBuf> = Vec::new();
         for change in changes {
             let Some(project) = self.project.as_mut() else {
                 return;
@@ -190,17 +191,16 @@ impl App {
                     tree_dirty |= project.files.len() != before;
                     let p = path.clone();
                     self.index.change(move |i| i.remove_under(&p));
-                    // a deleted folder's files leave the word index too (the watcher may name
-                    // only the folder; a code file is read again through `changed`)
-                    if !is_code(&path) {
-                        self.xref.words.gone_under(path.clone());
-                    }
+                    gone.push(path.clone());
                     for t in self.tabs.iter_mut().filter(|t| t.path.starts_with(&path)) {
                         t.deleted = true;
                     }
                 }
             }
         }
+        // their files leave the word index too, whatever the path is called (the watcher may name
+        // only a deleted folder, even `legacy.kt`)
+        self.xref.words.gone_under(gone);
         if tree_dirty && let Some(p) = &self.project {
             self.tree = tree::build(p, self.tree_view);
         }
