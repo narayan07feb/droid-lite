@@ -1,0 +1,17 @@
+-- Merging decision tree log ---
+manifest
+ADDED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml:2:1-4:12
+INJECTED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml:2:1-4:12
+	package
+		INJECTED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml
+	xmlns:android
+		ADDED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml:2:13-83
+uses-sdk
+INJECTED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml reason: use-sdk injection requested
+INJECTED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml
+	android:minSdkVersion
+		INJECTED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml
+uses-permission#example.permission.NOSRC
+ADDED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml:3:5-60
+	android:name
+		ADDED from @FIXTURE@/nosrc/build/intermediates/tmp/ProcessLibraryManifest/debug/tempAndroidManifest123.xml:3:22-57

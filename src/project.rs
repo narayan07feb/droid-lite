@@ -114,6 +114,17 @@ impl Project {
         }
     }
 
+    /// A copy that keeps the root and modules but not the file list, cheap to move to a worker.
+    pub fn without_files(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            name: self.name.clone(),
+            modules: self.modules.clone(),
+            files: Vec::new(),
+            module_dirs: self.module_dirs.clone(),
+        }
+    }
+
     /// The module that owns `path`: the one with the longest matching directory.
     pub fn module_of(&self, path: &Path) -> Option<&Module> {
         path.ancestors()

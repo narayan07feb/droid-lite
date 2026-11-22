@@ -30,6 +30,8 @@ pub struct Source {
     pub position: Option<Position>,
     pub kind: Kind,
     pub library: Option<Arc<str>>,
+    /// A source file outside the project root that has no counterpart inside it.
+    pub outside: bool,
 }
 
 pub struct Span {
@@ -55,11 +57,15 @@ impl Manifest {
     }
 
     pub fn line_range(&self, row: usize) -> Range<usize> {
-        let end = self
+        let start = self.lines[row];
+        let mut end = self
             .lines
             .get(row + 1)
             .map_or(self.xml.len(), |next| next - 1);
-        self.lines[row]..end
+        if end > start && self.xml.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        start..end
     }
 
     pub fn spans_in(&self, range: &Range<usize>) -> impl Iterator<Item = &Span> {
@@ -218,6 +224,7 @@ struct Decision {
     label: Option<Arc<str>>,
     start: Option<Position>,
     end: Option<Position>,
+    outside: bool,
 }
 
 impl Decision {
@@ -270,6 +277,7 @@ impl Decision {
             label,
             start,
             end,
+            outside: false,
         })
     }
 }
@@ -373,9 +381,18 @@ impl Resolver<'_> {
         }
 
         let text = fs::read_to_string(&build.report).map_err(|_| Unavailable::Missing)?;
-        let report = parse_report(&text, module);
+        let mut report = parse_report(&text, module);
         if report.is_empty() {
             return Err(Unavailable::Invalid);
+        }
+        for node in report.values_mut() {
+            for decision in node
+                .element
+                .iter_mut()
+                .chain(node.attributes.values_mut().flatten())
+            {
+                self.relocate(decision);
+            }
         }
         for node in report.values() {
             for decision in node
@@ -391,13 +408,17 @@ impl Resolver<'_> {
                         .to_str()
                         .and_then(|path| path.split_once("!/"))
                         .map_or(decision.path.as_ref(), |(archive, _)| Path::new(archive));
-                    let stamp = self.stamp(file);
-                    if stamp.is_none() && decision.start.is_some() {
+                    // Build leftovers and files of another checkout say nothing about freshness.
+                    let tracked = !decision.outside && !self.build_output(&decision.path);
+                    let stamp = if tracked { self.stamp(file) } else { None };
+                    // Only a missing source of this project's own modules means the merge is stale.
+                    if tracked && stamp.is_none() && decision.start.is_some() && self.module_src(file)
+                    {
                         return Err(Unavailable::Stale);
                     }
                     newest = newest.max(stamp);
                     let mut source = self.terminal_source(decision, module);
-                    if source.kind != Kind::Generated {
+                    if source.kind != Kind::Generated && decision.action != Action::Other {
                         source.position = Some((1, 1));
                         self.sources
                             .entry((source.kind, source.path.clone()))
@@ -430,13 +451,66 @@ impl Resolver<'_> {
         Ok(newest)
     }
 
+    /// A file below a `build` folder that is not a merged manifest: AGP deletes these temp files.
+    fn build_output(&self, path: &Path) -> bool {
+        let relative = path.strip_prefix(&self.project.root).unwrap_or(path);
+        Build::intermediate(path).is_none()
+            && !gradle_cache(path)
+            && !crate::libs::is_archive_path(path)
+            && relative.components().any(|c| c.as_os_str() == "build")
+    }
+
+    /// A file under `src` of one of the project's modules.
+    fn module_src(&self, path: &Path) -> bool {
+        self.project
+            .module_of(path)
+            .is_some_and(|m| path.strip_prefix(&m.dir).is_ok_and(|rel| rel.starts_with("src")))
+    }
+
+    /// Build caches restore reports written by another checkout. Map such a source path to the
+    /// same module-relative file here, or mark it as outside this project.
+    fn relocate(&self, decision: &mut Decision) {
+        let path: &Path = &decision.path;
+        let root = &self.project.root;
+        if !path.is_absolute()
+            || path.starts_with(root)
+            || gradle_cache(path)
+            || crate::libs::is_archive_path(path)
+            || path.extension().is_some_and(|ext| ext == "aar")
+            || Build::intermediate(path).is_some()
+        {
+            return;
+        }
+        let mut modules: Vec<_> = self
+            .project
+            .modules
+            .iter()
+            .filter_map(|m| m.dir.strip_prefix(root).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .collect();
+        modules.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
+        let found = modules.into_iter().find_map(|rel| {
+            let marker: PathBuf = Path::new("/").join(rel).join("src");
+            let text = path.to_str()?;
+            let marker = marker.to_str()?;
+            let at = text.rfind(&format!("{marker}/"))?;
+            let candidate = root.join(&text[at + 1..]);
+            candidate.exists().then_some(candidate)
+        });
+        match found {
+            Some(candidate) => decision.path = candidate.into(),
+            None => decision.outside = true,
+        }
+    }
+
     fn terminal_source(&self, decision: &Decision, module: &Path) -> Source {
         let library = decision
             .label
             .as_ref()
             .filter(|name| !name.starts_with(':'))
             .cloned();
-        let kind = if decision.action == Action::Injected && decision.start.is_none() {
+        let generated = self.build_output(&decision.path);
+        let kind = if generated || decision.action == Action::Injected && decision.start.is_none() {
             Kind::Generated
         } else if library.is_some() || gradle_cache(&decision.path) {
             Kind::Library
@@ -459,9 +533,10 @@ impl Resolver<'_> {
             };
         Source {
             path,
-            position: decision.start,
+            position: decision.start.filter(|_| !generated),
             kind,
             library,
+            outside: decision.outside,
         }
     }
 
@@ -585,6 +660,7 @@ fn node_record<'a>(
                     .join("+"),
             )
         }
+        "attribution" => android("tag").map(str::to_owned),
         _ => android("name")
             .or_else(|| android("glEsVersion"))
             .or_else(|| android("accessDefaultComponents"))

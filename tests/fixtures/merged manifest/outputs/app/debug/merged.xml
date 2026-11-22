@@ -4,6 +4,7 @@
 
     <uses-sdk android:minSdkVersion="23" />
 
+    <uses-permission android:name="example.permission.NOSRC" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -22,5 +23,7 @@
             android:name="example.fixture.aar.LibraryReceiver"
             android:exported="false" />
     </application>
+
+    <attribution android:tag="x" />
 
 </manifest>

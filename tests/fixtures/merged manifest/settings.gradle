@@ -5,4 +5,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = 'MergedManifestFixture'
-include ':app', ':feature'
+include ':app', ':feature', ':nosrc'

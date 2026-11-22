@@ -5,4 +5,5 @@
         <activity android:name="example.fixture.feature.Shared" android:exported="false" />
         <service android:name="example.fixture.feature.Removed" tools:node="remove" />
     </application>
+    <attribution android:tag="x" />
 </manifest>

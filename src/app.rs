@@ -798,8 +798,12 @@ impl App {
     }
 
     fn save(&mut self) {
+        self.save_tab(self.active);
+    }
+
+    fn save_tab(&mut self, index: usize) {
         self.settle(true);
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         if tab.readonly {
@@ -1484,7 +1488,7 @@ impl App {
     fn run(&mut self, action: Action, ctx: &egui::Context) {
         if self.merged_manifest_selected()
             && matches!(action, Action::Complete | Action::Find | Action::Replace | Action::FindNext
-                | Action::FindPrev | Action::Save)
+                | Action::FindPrev)
         {
             return;
         }
@@ -1542,6 +1546,7 @@ impl App {
             Action::DuplicateLine => self.line_edit(|t, s| Some(edit::duplicate_lines(t, s))),
             Action::MoveLineUp => self.line_edit(|t, s| edit::move_lines(t, s, true)),
             Action::MoveLineDown => self.line_edit(|t, s| edit::move_lines(t, s, false)),
+            Action::Save if self.merged_manifest_selected() => self.save_manifest_inputs(),
             Action::Save => self.save(),
             Action::CloseTab => self.close_tab(self.active),
             Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
