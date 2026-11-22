@@ -6,7 +6,10 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -94,10 +97,22 @@ pub enum Unavailable {
 pub struct Snapshot {
     pub result: Result<Manifest, Unavailable>,
     inputs: Arc<HashMap<PathBuf, Option<SystemTime>>>,
+    /// The merged XML and report of every build the view was resolved through.
+    artifacts: Vec<PathBuf>,
 }
 
 impl Snapshot {
     pub fn load(project: &Project, module: &Path, variant: &str) -> Self {
+        Self::load_unless(project, module, variant, &AtomicBool::new(false))
+    }
+
+    /// Like [`Snapshot::load`], and stops with `Invalid` soon after `cancel` is set.
+    pub fn load_unless(
+        project: &Project,
+        module: &Path,
+        variant: &str,
+        cancel: &AtomicBool,
+    ) -> Self {
         let mut build = Build::new(module, variant);
         let mut resolver = Resolver {
             project,
@@ -107,6 +122,9 @@ impl Snapshot {
             latest_inputs: HashMap::new(),
             sources: BTreeMap::new(),
             depth: 0,
+            too_deep: false,
+            artifacts: Vec::new(),
+            cancel,
         };
         if resolver.stamp(&build.xml).is_none() {
             for xml in build.library_xml_candidates() {
@@ -119,6 +137,9 @@ impl Snapshot {
         let result = resolver
             .load(&build, module, variant)
             .and_then(|_| {
+                if resolver.too_deep || cancel.load(Ordering::Relaxed) {
+                    return Err(Unavailable::Invalid);
+                }
                 resolver
                     .documents
                     .remove(&build.xml)
@@ -131,6 +152,7 @@ impl Snapshot {
         Self {
             result,
             inputs: Arc::new(resolver.inputs),
+            artifacts: resolver.artifacts,
         }
     }
 
@@ -139,9 +161,13 @@ impl Snapshot {
         self.inputs.clone()
     }
 
-    /// Whether one input still has the modified time it had at load time (one `stat`).
+    /// Whether a link into `path` is still valid: the file (an `archive!/entry` is checked as its
+    /// archive) and every build artifact the view was resolved through have their load-time mtime.
     pub fn is_current(&self, path: &Path) -> bool {
-        self.inputs.get(path).is_none_or(|old| modified(path) == *old)
+        let text = path.to_string_lossy();
+        let file = text.split_once("!/").map_or(path, |(archive, _)| Path::new(archive));
+        let same = |path: &Path| self.inputs.get(path).is_none_or(|old| modified(path) == *old);
+        same(file) && self.artifacts.iter().all(|artifact| same(artifact))
     }
 
     pub fn uses(&self, path: &Path) -> bool {
@@ -354,7 +380,11 @@ fn parse_report(text: &str, module: &Path) -> Report {
             continue;
         }
         let indented = line.starts_with(char::is_whitespace);
-        if let Some((action, origin)) = entry.split_once(" from ") {
+        // A decision starts with its action in capitals. A node key may contain " from ".
+        let decision = entry.split_once(" from ").filter(|(action, _)| {
+            !action.is_empty() && action.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        });
+        if let Some((action, origin)) = decision {
             let action = match action {
                 "ADDED" => Action::Added,
                 "MERGED" => Action::Merged,
@@ -392,6 +422,9 @@ struct Resolver<'a> {
     latest_inputs: HashMap<PathBuf, Option<SystemTime>>,
     sources: BTreeMap<(Kind, Arc<Path>), Source>,
     depth: usize,
+    too_deep: bool,
+    artifacts: Vec<PathBuf>,
+    cancel: &'a AtomicBool,
 }
 
 /// Dependency reports nest one level per module. A longer chain is not a real project.
@@ -413,7 +446,11 @@ impl Resolver<'_> {
         module: &Path,
         variant: &str,
     ) -> Result<Option<SystemTime>, Unavailable> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Unavailable::Invalid);
+        }
         if self.depth >= MAX_DEPTH {
+            self.too_deep = true;
             return Err(Unavailable::Invalid);
         }
         self.depth += 1;
@@ -446,6 +483,9 @@ impl Resolver<'_> {
             return Err(Unavailable::Missing);
         };
         let oldest = xml_time.min(report_time);
+        let own = xml_time.max(report_time);
+        self.artifacts.push(build.xml.clone());
+        self.artifacts.push(build.report.clone());
         let src_dir = module.join("src");
         self.stamp(&src_dir);
         for set in fs::read_dir(src_dir).into_iter().flatten().flatten() {
@@ -475,7 +515,16 @@ impl Resolver<'_> {
                 .chain(node.attributes.values().flatten())
             {
                 if let Some((dependency, module, variant)) = Build::intermediate(&decision.path) {
-                    newest = newest.max(self.load(&dependency, module, variant)?);
+                    // A REJECTED or IMPLIED record gives no link, so it needs no report. A
+                    // dependency whose report is missing only loses its own links.
+                    if decision.action == Action::Other {
+                        continue;
+                    }
+                    match self.load(&dependency, module, variant) {
+                        Ok(time) => newest = newest.max(time),
+                        Err(Unavailable::Stale) => return Err(Unavailable::Stale),
+                        Err(_) => {}
+                    }
                 } else {
                     let file = decision
                         .path
@@ -505,6 +554,9 @@ impl Resolver<'_> {
         if newest.is_some_and(|time| time > oldest) {
             return Err(Unavailable::Stale);
         }
+        // A parent merged before this build's outputs were rewritten holds coordinates of the
+        // old files.
+        newest = newest.max(Some(own));
         let xml = fs::read_to_string(&build.xml).map_err(|_| Unavailable::Missing)?;
         let spans = build_spans(&xml, &report, self, module)?;
         let longest_line = xml.lines().map(str::len).max().unwrap_or(0);
@@ -561,14 +613,16 @@ impl Resolver<'_> {
             .modules
             .iter()
             .filter_map(|m| m.dir.strip_prefix(root).ok())
-            .filter(|rel| !rel.as_os_str().is_empty())
             .collect();
+        // The longest module directory first. The root module (empty) is last and, because any
+        // path has a `/src/`, only counts when the file exists here.
         modules.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
         let found = modules.into_iter().find_map(|rel| {
             ["src", "build"].into_iter().find_map(|folder| {
                 let marker = Path::new("/").join(rel).join(folder);
                 let at = text.rfind(&format!("{}/", marker.to_str()?))?;
-                Some(root.join(&text[at + 1..]))
+                let candidate = root.join(&text[at + 1..]);
+                (!rel.as_os_str().is_empty() || candidate.exists()).then_some(candidate)
             })
         });
         match found {

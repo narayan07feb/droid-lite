@@ -369,6 +369,8 @@ pub struct App {
     lsp: Option<Lsp>,
     tabs: Vec<Tab>,
     manifest_view: manifest_ui::View,
+    /// Text a worker already read for the next `show_file` of this path.
+    preloaded: Option<(PathBuf, String)>,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -498,6 +500,7 @@ impl App {
             lsp: None,
             tabs: Vec::new(),
             manifest_view: Default::default(),
+            preloaded: None,
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),
@@ -730,7 +733,10 @@ impl App {
                 self.status = format!("{} has no sources to show (binary only)", path.display());
                 return;
             }
-            let text = if crate::libs::is_archive_path(path) {
+            let preloaded = self.preloaded.take().filter(|(p, _)| p == path);
+            let text = if let Some((_, text)) = preloaded {
+                Some(text)
+            } else if crate::libs::is_archive_path(path) {
                 crate::libs::read_entry(path)
             } else {
                 std::fs::read_to_string(path).ok()
@@ -800,14 +806,25 @@ impl App {
         self.save_tab(self.active);
     }
 
-    fn save_tab(&mut self, index: usize) {
+    /// Whether the editor must not write `path`: see [`crate::manifest::protected`]. Checked at
+    /// every write, because the file can change into a symlink after the tab opened.
+    fn write_protected(&self, path: &Path) -> bool {
+        crate::manifest::protected(self.project.as_ref().map(|p| p.root.as_path()), path)
+    }
+
+    /// Saves one tab. Returns whether the file was written.
+    fn save_tab(&mut self, index: usize) -> bool {
         self.settle(true);
+        let protected = self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| self.write_protected(&tab.path));
         let Some(tab) = self.tabs.get_mut(index) else {
-            return;
+            return false;
         };
-        if tab.readonly {
+        if tab.readonly || protected {
             self.status = "Library sources are read-only".into();
-            return;
+            return false;
         }
         if tab.text != tab.saved || !tab.path.exists() {
             comfort::record_history(&tab.path);
@@ -821,8 +838,14 @@ impl App {
                     l.did_save(&tab.path);
                 }
                 self.status = format!("Saved {}", tab.path.display());
+                // The merged view was resolved from the old file: its links are off until a new load.
+                self.manifest_view.invalidate(&tab.path);
+                true
             }
-            Err(e) => self.status = format!("Save failed: {e}"),
+            Err(e) => {
+                self.status = format!("Save failed: {e}");
+                false
+            }
         }
     }
 
@@ -1522,6 +1545,7 @@ impl App {
             Action::FindNext | Action::FindPrev if self.find.is_none() => self.open_find(),
             Action::FindNext => self.find_step(true),
             Action::FindPrev => self.find_step(false),
+            Action::Build if self.merged_manifest_selected() => self.build_manifest(ctx),
             Action::Build => self.build_module(ctx),
             Action::Settings => self.show_settings = true,
             Action::LocalHistory => {

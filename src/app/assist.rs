@@ -487,7 +487,7 @@ impl App {
     }
 
     /// Declares a new Activity in its module's main manifest.
-    fn add_to_manifest(&mut self, file: &Path, package: &str, class: &str) {
+    pub(super) fn add_to_manifest(&mut self, file: &Path, package: &str, class: &str) {
         let Some(m) = self.project.as_ref().and_then(|p| p.module_of(file)) else {
             return;
         };
@@ -497,6 +497,10 @@ impl App {
         } else {
             format!("{package}.{class}")
         };
+        if self.write_protected(&manifest) {
+            self.status = format!("Created {class}.kt; {} is read-only, add it yourself", manifest.display());
+            return;
+        }
         let added = std::fs::read_to_string(&manifest)
             .ok()
             .and_then(|t| android_kit::add_activity(&t, &fq));

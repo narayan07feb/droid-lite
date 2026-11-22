@@ -36,12 +36,13 @@ impl Fixture {
                 .join(".gradle/caches/transforms/fixture/transformed/library/AndroidManifest.xml"),
             include_str!("../tests/fixtures/merged manifest/aar/AndroidManifest.xml"),
         );
+        // Dependencies first: an app's merge is newer than the outputs it merged.
         for (module, variant) in [
-            ("app", "debug"),
-            ("app", "release"),
+            ("nosrc", "debug"),
             ("feature", "debug"),
             ("feature", "release"),
-            ("nosrc", "debug"),
+            ("app", "debug"),
+            ("app", "release"),
         ] {
             let inputs = Path::new(FIXTURE).join(format!("outputs/{module}/{variant}"));
             let output = Build::new(&fixture.0.join(module), variant);
@@ -99,12 +100,22 @@ impl Fixture {
             .chain(build.library_xml_candidates())
             .find(|xml| xml.exists())
             .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(xml)
-            .unwrap()
-            .set_modified(SystemTime::now())
-            .unwrap();
+        let now = SystemTime::now();
+        fs::File::options().write(true).open(xml).unwrap().set_modified(now).unwrap();
+        if module != "app" {
+            // The app merged this module's outputs after they were written.
+            let app = Build::new(&self.0.join("app"), variant);
+            for path in [app.xml, app.report] {
+                if path.exists() {
+                    fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(now + std::time::Duration::from_millis(5))
+                        .unwrap();
+                }
+            }
+        }
     }
 
     /// `count` decisions from distinct files, as a large app's report has.
@@ -250,11 +261,11 @@ fn missing_and_stale_reports_require_a_build_and_variants_are_independent() {
             .is_ok()
     );
     fs::rename(fallback, &library[0]).unwrap();
+    // A dependency whose report is gone only loses its own links.
     fs::remove_file(feature.report).unwrap();
-    assert_eq!(
-        fixture.load("debug").result.err(),
-        Some(Unavailable::Missing)
-    );
+    let doc = fixture.load("debug").result.expect("the app view stays");
+    assert_eq!(contributors(&doc, "<activity").len(), 1);
+    assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
 }
 
 #[test]
@@ -659,17 +670,116 @@ fn real_app_loads_and_reports_its_time() {
         check.elapsed(),
         snapshot.inputs.len()
     );
-    match &snapshot.result {
-        Ok(doc) => eprintln!(
-            "ok: {} lines, {} spans, {} sources",
-            doc.line_count(),
-            doc.spans.len(),
-            doc.sources.len()
-        ),
-        Err(reason) => eprintln!("unavailable: {reason:?}"),
-    }
+    let doc = snapshot
+        .result
+        .as_ref()
+        .unwrap_or_else(|reason| panic!("the real app did not load: {reason:?}"));
+    eprintln!(
+        "ok: {} lines, {} spans, {} sources",
+        doc.line_count(),
+        doc.spans.len(),
+        doc.sources.len()
+    );
+    assert!(
+        doc.sources
+            .iter()
+            .any(|s| s.kind == Kind::Own && s.path.ends_with("app/src/main/AndroidManifest.xml")),
+        "the app's own manifest contributes"
+    );
+    assert!(doc.sources.iter().any(|s| s.kind == Kind::Module), "a feature module contributes");
+    assert!(doc.sources.iter().any(|s| s.kind == Kind::Library), "a library contributes");
 }
 
 pub(crate) fn report_of(fixture: &Fixture, module: &str, variant: &str) -> PathBuf {
     Build::new(&fixture.0.join(module), variant).report
+}
+
+#[test]
+fn a_rebuilt_dependency_makes_the_app_snapshot_stale() {
+    let fixture = Fixture::new("rebuilt");
+    assert!(fixture.load("debug").result.is_ok());
+    // Only the feature is rebuilt: its outputs are newer than the app's merge of them.
+    let feature = Build::new(&fixture.0.join("feature"), "debug");
+    let later = SystemTime::now() + std::time::Duration::from_secs(30);
+    for path in [feature.report.clone(), feature.library_xml_candidates()[0].clone()] {
+        fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+    }
+    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn a_rejected_record_with_no_dependency_report_keeps_the_view() {
+    let fixture = Fixture::new("rejected missing");
+    let gone = fixture
+        .0
+        .join("gone/build/intermediates/merged_manifest/debug/processDebugManifest/AndroidManifest.xml");
+    fixture.edit_report("app", "debug", |t| {
+        t.replace(
+            "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\n",
+            &format!(
+                "uses-permission#android.permission.WRITE_EXTERNAL_STORAGE\nREJECTED from [:gone] {}:5:5-60\n",
+                gone.display()
+            ),
+        )
+    });
+    let doc = fixture.load("debug").result.expect("a REJECTED record is no input");
+    assert_eq!(contributors(&doc, "<activity")[0].kind, Kind::Own);
+}
+
+#[test]
+fn a_root_module_report_from_another_checkout_is_remapped() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("droid lite rootmod {}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/main")).unwrap();
+    fs::write(root.join("build.gradle"), "plugins { id 'com.android.application' }\n").unwrap();
+    fs::write(root.join("src/main/AndroidManifest.xml"), "<manifest>\n</manifest>\n").unwrap();
+    let build = Build::new(&root, "debug");
+    fs::create_dir_all(build.xml.parent().unwrap()).unwrap();
+    fs::create_dir_all(build.report.parent().unwrap()).unwrap();
+    fs::write(&build.xml, "<manifest>\n</manifest>\n").unwrap();
+    fs::write(
+        &build.report,
+        "-- Merging decision tree log ---\nmanifest\nADDED from /Users/someone/OldCheckout/MyApp/src/main/AndroidManifest.xml:1:1-2:12\n",
+    )
+    .unwrap();
+    let project = Project::open(&root);
+    let doc = Snapshot::load(&project, &root, "debug").result;
+    let doc = doc.unwrap_or_else(|reason| panic!("{reason:?}"));
+    let source = &contributors(&doc, "<manifest")[0];
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(source.path.as_ref(), root.join("src/main/AndroidManifest.xml"));
+    assert!(!source.outside);
+}
+
+#[test]
+fn a_report_key_containing_from_is_not_a_decision() {
+    let fixture = Fixture::new("from key");
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/AndroidManifest.xml");
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        "        <meta-data android:name=\"learn from home\" android:value=\"1\" />\n    </application>\n",
+    );
+    fs::write(&build.xml, xml).unwrap();
+    fixture.edit_report("app", "debug", |t| {
+        format!(
+            "{t}meta-data#learn from home\nADDED from {0}:6:9-70\n\tandroid:name\n\t\tADDED from {0}:6:25-50\n",
+            src.display()
+        )
+    });
+    let doc = fixture.load("debug").result.unwrap();
+    let element = only(&doc, "<meta-data");
+    assert_eq!(element.position, Some((6, 9)));
+    // The earlier node keeps only its own decisions.
+    assert_eq!(contributors(&doc, "<attribution").len(), 1);
+}
+
+#[test]
+fn a_cancelled_load_stops() {
+    let fixture = Fixture::new("cancel");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let project = Project::open(&fixture.0);
+    let snapshot = Snapshot::load_unless(&project, &fixture.0.join("app"), "debug", &cancel);
+    assert_eq!(snapshot.result.err(), Some(Unavailable::Invalid));
+    assert!(snapshot.watch().len() < 3, "no module was read");
 }

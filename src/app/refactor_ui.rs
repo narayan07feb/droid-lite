@@ -293,7 +293,11 @@ impl App {
     }
 
     /// Writes a file and keeps the open tab, the index and kotlin-lsp in step.
-    fn write_file(&mut self, path: &Path, text: &str) -> bool {
+    pub(super) fn write_file(&mut self, path: &Path, text: &str) -> bool {
+        if self.write_protected(path) {
+            self.status = format!("{} is read-only", path.display());
+            return false;
+        }
         super::comfort::record_history(path);
         if let Err(e) = std::fs::write(path, text) {
             self.status = format!("Cannot write {}: {e}", path.display());
