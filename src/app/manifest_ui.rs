@@ -833,4 +833,60 @@ mod tests {
         assert!(h.state().status.contains("outside this project"), "{}", h.state().status);
         let _ = std::fs::remove_dir_all(outside.ancestors().nth(4).unwrap());
     }
+
+    /// One-off measurement on a real project. Run with
+    /// `REAL_APP_ROOT=<project> cargo test real_app_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_app_frame_cost() {
+        let Some(root) = std::env::var_os("REAL_APP_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let _config = super::super::e2e::config_guard();
+        let mut h = Harness::builder()
+            .with_size([1440.0, 900.0])
+            .build_eframe({
+                let root = root.clone();
+                move |cc| App::new(cc, Some(root))
+            });
+        for _ in 0..3000 {
+            h.step();
+            if h.state().project.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.state_mut()
+            .open_file(&root.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        let start = Instant::now();
+        h.get_by_label("Merged Manifest").click();
+        h.step();
+        let first = start.elapsed();
+        for _ in 0..3000 {
+            h.step();
+            let view = &h.state().manifest_view;
+            if view.pending.is_none() && view.loaded.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let t = Instant::now();
+            h.step();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "real app frame: first {first:?}, steady median {:?}, max {:?}",
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+        // Force a refresh frame: the mtime poll runs when the next check is due.
+        std::thread::sleep(Duration::from_millis(1100));
+        let t = Instant::now();
+        h.step();
+        eprintln!("real app refresh frame: {:?}", t.elapsed());
+    }
 }
