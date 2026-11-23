@@ -223,12 +223,13 @@ These are unusual spellings, races that need exact timing, and sizes no normal p
 - A project whose build script moves the manifest (`manifest.srcFile`) is never remapped from another checkout; its contributors open as outside, read-only files.
 - A report restored from another checkout is mapped only when the module's own manifest record proves the old prefix. A dependency record in a report whose own manifest is local is not mapped.
 - The second freshness check after a contributor is read is not covered by a test (the window is a few milliseconds).
-- Whether a module has no source manifest is cached for three seconds, so a manifest created by hand shows its merged button after that time.
+- Whether a module has no source manifest is found on a worker and cached for three seconds, so a manifest created by hand shows its merged button after that time, and a build script's button shows a frame after its tab opens.
 - Dependency chains longer than 128 modules, and loops through other spellings of the same path, end the load with "could not be read".
 - Windows paths are not handled.
 - A superseded load is cancelled between modules, not inside the parse of one very large report.
 - The 400-module scale test runs the loader directly; it does not drive the editor jump through the UI worker.
 - Repeated elements that one report record covers (for example many `<data>` merged into one filter) are linked only when the contributor's source has the same number of such siblings; otherwise they stay unlinked rather than pointing at the first one. On a large app this leaves a few hundred deep-link spans without a link.
-- A build script newer than the merge makes it stale only when its content differs from what an earlier open of the view saw (scripts are hashed, not parsed); the very first look at a project trusts a script that is newer than the merge.
-- Variant discovery reads the module's build script on the UI thread, at most every three seconds.
-- Several superseded loads can briefly overlap (the old one stops at the next module), and the read-only registry is rewritten on a worker without ordering between two quick writes.
+- A build script newer than the merge makes it stale only when its content differs from what an earlier open of the view saw (scripts are hashed, not parsed). On the very first look at a project a newer script is trusted only when it mentions no source set or manifest setting (`srcFile`, `sourceSets`, `manifest { }`); one that does makes the merge stale until a build is newer.
+- A dependency's manifest task run again after the app's merge keeps the app's links only when an earlier open of the view saw the same dependency output (its merged XML and report are hashed); on the first look after such a rerun the view asks for a build.
+- Variant discovery reads the module's build script on a worker, at most every three seconds; until the first reading is in, the view loads the app's variant and starts again when the module does not have it.
+- Several superseded loads can briefly overlap (the old one stops at the next module).

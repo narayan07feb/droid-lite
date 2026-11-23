@@ -562,7 +562,7 @@ impl App {
 
     /// After a checkout: tabs without edits whose file the other branch does not have (renamed or
     /// deleted) close; ⌘S would write the old file back. Tabs with edits keep their bar.
-    fn close_gone_tabs(&mut self) {
+    pub(super) fn close_gone_tabs(&mut self) {
         for i in (0..self.tabs.len()).rev() {
             let t = &self.tabs[i];
             if !t.dirty() && !t.readonly && !t.path.exists() {

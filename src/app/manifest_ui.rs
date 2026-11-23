@@ -47,6 +47,11 @@ struct SaveBatch {
 }
 
 impl View {
+    /// Whether the view is shown for the tab of `path`.
+    pub(super) fn is_selected(&self, path: &Path) -> bool {
+        self.selected.as_deref() == Some(path)
+    }
+
     /// A manifest was written by the editor: every load and navigation in flight is out of date.
     pub(super) fn invalidate(&mut self, path: &Path) {
         let tracked = self.loaded.as_ref().is_some_and(|l| l.snapshot.uses(path));
@@ -100,7 +105,8 @@ struct Pending {
     variant: String,
     generation: u64,
     revision: u64,
-    rx: Receiver<Snapshot>,
+    /// The snapshot and the script hashes it was checked against.
+    rx: Receiver<(Snapshot, crate::manifest::ScriptHashes)>,
     /// Set when this load is dropped (project closed or replaced): the worker stops.
     cancel: Arc<AtomicBool>,
 }
@@ -157,6 +163,71 @@ impl Loaded {
     }
 }
 
+/// How long a module fact read from disk ([`Facts`]) is used before it is read again.
+const FACT_TTL: Duration = Duration::from_secs(3);
+
+/// Facts of modules read from disk on a worker (never on the frame thread) and kept for
+/// [`FACT_TTL`]. Until the first answer for a module comes there is none; an older answer stays
+/// in use while it is read again.
+pub(super) struct Facts<T> {
+    known: HashMap<PathBuf, (Instant, T)>,
+    asked: HashMap<PathBuf, Receiver<T>>,
+}
+
+impl<T> Default for Facts<T> {
+    fn default() -> Self {
+        Facts {
+            known: HashMap::new(),
+            asked: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone + Send + 'static> Facts<T> {
+    /// The fact of `dir`, asking `read` on a worker when none is fresh (`ctx` is woken then).
+    fn get(
+        &mut self,
+        dir: &Path,
+        ctx: Option<&egui::Context>,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if let Some(rx) = self.asked.get(dir) {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.asked.remove(dir);
+                    self.known.insert(dir.to_path_buf(), (Instant::now(), v));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.asked.remove(dir);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let fresh = self
+            .known
+            .get(dir)
+            .is_some_and(|(at, _)| at.elapsed() < FACT_TTL);
+        if !fresh && !self.asked.contains_key(dir) {
+            let (tx, rx) = channel();
+            let ctx = ctx.cloned();
+            std::thread::spawn(move || {
+                let _ = tx.send(read());
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+            self.asked.insert(dir.to_path_buf(), rx);
+        }
+        self.known.get(dir).map(|(_, v)| v.clone())
+    }
+}
+
+/// A Gradle build script (`build.gradle`, `build.gradle.kts`): never written by the merged view.
+fn is_build_script(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == "build.gradle" || n == "build.gradle.kts")
+}
+
 impl App {
     pub(super) fn manifest_tab_available(&self, path: &Path) -> bool {
         let Some(name) = path.file_name() else {
@@ -173,32 +244,31 @@ impl App {
         } else {
             // A module with no manifest of its own (the build script makes it) is reached from
             // its build script.
-            (name == "build.gradle" || name == "build.gradle.kts")
+            is_build_script(path)
                 && path.parent() == Some(module.dir.as_path())
                 && self.no_source_manifest(&module.dir)
         }
     }
 
-    /// The build variants of the module the active tab belongs to (kept a few seconds).
+    /// The build variants of the module the active tab belongs to, read from its build script on
+    /// a worker and kept a few seconds; empty until the first reading is in.
     pub(super) fn selected_module_variants(&self) -> Vec<String> {
         let Some(module) = self
             .project
             .as_ref()
             .zip(self.tabs.get(self.active))
             .and_then(|(p, tab)| p.module_of(&tab.path))
+            .cloned()
         else {
             return Vec::new();
         };
-        let now = Instant::now();
-        let mut cache = self.variants_cache.borrow_mut();
-        if let Some((at, variants)) = cache.get(&module.dir)
-            && now.duration_since(*at) < Duration::from_secs(3)
-        {
-            return variants.clone();
-        }
-        let variants = crate::android_kit::variants(&assist::build_text(module));
-        cache.insert(module.dir.clone(), (now, variants.clone()));
-        variants
+        let dir = module.dir.clone();
+        self.variants_cache
+            .borrow_mut()
+            .get(&dir, self.ctx.as_ref(), move || {
+                crate::android_kit::variants(&assist::build_text(&module))
+            })
+            .unwrap_or_default()
     }
 
     /// The variant the merged view shows: the picked one if the selected module has it, else the
@@ -232,19 +302,14 @@ impl App {
         }
     }
 
-    /// Whether a module has no `src/main/AndroidManifest.xml`. The answer is kept for a few
-    /// seconds: tab drawing asks every frame.
+    /// Whether a module has no `src/main/AndroidManifest.xml` (false until a worker found out).
+    /// The answer is kept for a few seconds: tab drawing asks every frame.
     fn no_source_manifest(&self, dir: &Path) -> bool {
-        let now = Instant::now();
-        let mut cache = self.nosrc_cache.borrow_mut();
-        if let Some((at, known)) = cache.get(dir)
-            && now.duration_since(*at) < Duration::from_secs(3)
-        {
-            return *known;
-        }
-        let missing = !dir.join("src/main/AndroidManifest.xml").exists();
-        cache.insert(dir.to_path_buf(), (now, missing));
-        missing
+        let manifest = dir.join("src/main/AndroidManifest.xml");
+        self.nosrc_cache
+            .borrow_mut()
+            .get(dir, self.ctx.as_ref(), move || !manifest.exists())
+            .unwrap_or(false)
     }
 
     pub(super) fn merged_manifest_selected(&self) -> bool {
@@ -515,18 +580,28 @@ impl App {
             .filter(|l| l.snapshot.complete());
         // Any XML buffer may be a configured manifest source.
         let is_manifest = |tab: &Tab| tab.path.extension().is_some_and(|ext| ext == "xml");
+        // A build script is never part of the batch, not even as the active tab (a module with
+        // no source manifest opens this view from its script): its edits stay unsaved.
+        let script = |i: usize| is_build_script(&self.tabs[i].path);
+        let active = |i: usize| i == self.active && !script(i);
         // The batch is what the snapshot was resolved from (any file name), plus the active tab.
         let (save, left): (Vec<usize>, Vec<usize>) = (0..self.tabs.len())
             .filter(|&i| {
                 let tab = &self.tabs[i];
                 tab.dirty()
-                    && (i == self.active
+                    && !script(i)
+                    && (active(i)
                         || live.is_some_and(|l| l.snapshot.writes(&tab.path))
                         || is_manifest(tab))
             })
             .partition(|&i| {
-                i == self.active || live.is_some_and(|l| l.snapshot.writes(&self.tabs[i].path))
+                active(i) || live.is_some_and(|l| l.snapshot.writes(&self.tabs[i].path))
             });
+        let script_left = self
+            .tabs
+            .get(self.active)
+            .filter(|t| t.dirty() && is_build_script(&t.path))
+            .map(|t| t.path.display().to_string());
         let unknown = live.is_none();
         let names: Vec<String> = left
             .iter()
@@ -560,6 +635,11 @@ impl App {
             batch.notes.push_str(&format!(
                 " Not saved, the merged manifest is not loaded: {}",
                 names.join(", ")
+            ));
+        }
+        if let Some(name) = script_left {
+            batch.notes.push_str(&format!(
+                " Not saved, a build script (save it with ⌘S): {name}"
             ));
         }
         self.manifest_view.save_batch = Some(batch);
@@ -616,6 +696,8 @@ impl App {
     /// Picks up a finished load and starts a new one when the module, variant or build outputs
     /// changed. The previous snapshot stays visible until the new one arrives.
     fn refresh_manifest(&mut self, ctx: &egui::Context) {
+        // (until the module's variants are read on their worker this is the app's variant; a
+        // load for a variant the module turns out not to have is dropped below)
         let picked = self.merged_variant();
         let Some(project) = &self.project else { return };
         let Some(module) = project.module_of(&self.tabs[self.active].path) else {
@@ -636,23 +718,21 @@ impl App {
         }
         if let Some(pending) = &view.pending {
             match pending.rx.try_recv() {
-                Ok(snapshot) => {
+                Ok((snapshot, baseline)) => {
                     let pending = view.pending.take().unwrap();
                     if matches(&pending) {
                         // Remember the scripts as this load saw them (a changed one is left out).
-                        if let Some(known) = view.script_hashes.as_mut() {
-                            let mut changed = false;
-                            for (path, hash) in snapshot.script_hashes() {
-                                changed |= known.insert(path.clone(), *hash) != Some(*hash);
-                            }
-                            if changed {
-                                let text: String = known
-                                    .iter()
-                                    .map(|(p, h)| format!("{}\t{h}\n", p.display()))
-                                    .collect();
-                                let name = project_setting("script-hashes", &project.root);
-                                std::thread::spawn(move || save_setting(&name, &text));
-                            }
+                        let known = view.script_hashes.get_or_insert(baseline);
+                        let mut changed = false;
+                        for (path, hash) in snapshot.script_hashes() {
+                            changed |= known.insert(path.clone(), *hash) != Some(*hash);
+                        }
+                        if changed {
+                            let text: String = known
+                                .iter()
+                                .map(|(p, h)| format!("{}\t{h}\n", p.display()))
+                                .collect();
+                            persist_setting(project_setting("script-hashes", &project.root), text);
                         }
                         view.next_id += 1;
                         view.loaded = Some(Loaded::new(&pending, snapshot, view.next_id));
@@ -711,10 +791,11 @@ impl App {
             };
             let (module, variant) = (pending.module.clone(), pending.variant.clone());
             let cancel = pending.cancel.clone();
+            // the hashes earlier loads saw: read from the settings on the worker the first time
+            let known = view.script_hashes.clone();
             let setting = project_setting("script-hashes", &project.root);
-            let baseline = view
-                .script_hashes
-                .get_or_insert_with(|| {
+            std::thread::spawn(move || {
+                let baseline = known.unwrap_or_else(|| {
                     load_setting(&setting)
                         .map(|t| {
                             t.lines()
@@ -725,12 +806,9 @@ impl App {
                                 .collect()
                         })
                         .unwrap_or_default()
-                })
-                .clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Snapshot::load_with(
-                    &project, &module, &variant, &cancel, &baseline,
-                ));
+                });
+                let snapshot = Snapshot::load_with(&project, &module, &variant, &cancel, &baseline);
+                let _ = tx.send((snapshot, baseline));
                 ctx.request_repaint();
             });
             view.pending = Some(pending);
@@ -1141,6 +1219,14 @@ mod tests {
     }
 
     fn show_merged(h: &mut Harness<'static, App>) {
+        // the button of a build script shows once a worker found the module has no manifest
+        for _ in 0..500 {
+            if h.query_by_label("Merged Manifest").is_some() {
+                break;
+            }
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         h.get_by_label("Merged Manifest").click();
         wait_loaded(h);
     }
@@ -3183,6 +3269,113 @@ mod tests {
             disk,
             "a script is not part of the manifest batch"
         );
+    }
+
+    #[test]
+    fn merged_save_from_a_nosrc_build_tab_keeps_the_script_unsaved() {
+        // mm9 #4: the active tab is the script the view was opened from
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor nosrc script save");
+        let script = fixture.0.join("nosrc/build.gradle");
+        let mut h = harness(&fixture);
+        dirty_text(&mut h, &script, "// edit\n");
+        show_merged(&mut h);
+        let disk = std::fs::read(&script).unwrap();
+        h.state_mut().save_manifest_inputs();
+        h.state_mut().wait_saves();
+        assert_eq!(std::fs::read(&script).unwrap(), disk, "the script is not written");
+        assert!(is_dirty(&h, &script), "its edits stay");
+        assert!(
+            h.state().status.contains("Not saved, a build script"),
+            "{}",
+            h.state().status
+        );
+    }
+
+    #[test]
+    fn closing_the_source_tab_clears_the_merged_view_and_drops_its_load() {
+        // mm9 #6: both exits that drop a tab (⌘W, and a checkout closing a tab whose file left)
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor close load");
+        let manifest = fixture.0.join("app/src/main/AndroidManifest.xml");
+        let mut h = harness(&fixture);
+        for close in [0, 1] {
+            h.state_mut().open_file(&manifest, None);
+            h.step();
+            h.get_by_label("Merged Manifest").click();
+            h.step();
+            let cancel = h
+                .state()
+                .manifest_view
+                .pending
+                .as_ref()
+                .expect("a load runs")
+                .cancel
+                .clone();
+            if close == 0 {
+                let i = h.state().active;
+                h.state_mut().close_tab(i);
+            } else {
+                let kept = std::fs::read(&manifest).unwrap();
+                std::fs::remove_file(&manifest).unwrap();
+                h.state_mut().close_gone_tabs();
+                std::fs::write(&manifest, kept).unwrap();
+            }
+            assert!(
+                h.state().tabs.iter().all(|t| t.path != manifest),
+                "exit {close}: the tab closed"
+            );
+            assert!(cancel.load(Ordering::Relaxed), "exit {close}: the load is cancelled");
+            let view = &h.state().manifest_view;
+            assert!(view.pending.is_none() && view.selected.is_none(), "exit {close}");
+        }
+    }
+
+    #[test]
+    fn opening_the_merged_view_reads_no_setting_on_the_frame_thread() {
+        // mm9 #5: the script hashes come with the load's worker
+        let _config = super::super::e2e::config_guard();
+        let fixture = Fixture::new("editor first open");
+        let mut h = harness(&fixture);
+        h.state_mut()
+            .open_file(&fixture.0.join("app/src/main/AndroidManifest.xml"), None);
+        h.step();
+        h.get_by_label("Merged Manifest").click();
+        h.step();
+        assert!(h.state().manifest_view.pending.is_some(), "the load started");
+        assert!(
+            h.state().manifest_view.script_hashes.is_none(),
+            "the saved hashes are not read on the frame thread"
+        );
+        wait_loaded(&mut h);
+        assert!(h.state().manifest_view.script_hashes.is_some(), "they came with the load");
+    }
+
+    #[test]
+    fn module_facts_are_read_on_a_worker_and_kept() {
+        // mm9 #5: variants and the no-manifest check never read the disk on the frame thread
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut facts: Facts<std::thread::ThreadId> = Facts::default();
+        let dir = Path::new("/m");
+        let read = |r: Arc<std::sync::atomic::AtomicUsize>| {
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                std::thread::current().id()
+            }
+        };
+        assert_eq!(facts.get(dir, None, read(reads.clone())), None, "none before it is read");
+        let mut got = None;
+        for _ in 0..500 {
+            got = facts.get(dir, None, read(reads.clone()));
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = got.expect("the worker answered");
+        assert_ne!(got, std::thread::current().id(), "read on another thread");
+        assert_eq!(facts.get(dir, None, read(reads.clone())), Some(got), "kept");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read once while fresh");
     }
 
     #[test]

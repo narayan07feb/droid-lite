@@ -564,11 +564,11 @@ pub struct App {
     readonly_paths: std::collections::HashSet<PathBuf>,
     /// Bumped when a Gradle run finishes: the generation of the merged manifest artifacts.
     manifest_gen: u64,
-    /// Whether a module's build script is a merged-view entry point (no source manifest), cached
-    /// so tab drawing does not stat a file every frame.
-    nosrc_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, bool)>>,
-    /// A module's build variants, read from its build script and kept for a few seconds.
-    variants_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, Vec<String>)>>,
+    /// Whether a module's build script is a merged-view entry point (no source manifest), found
+    /// on a worker and kept for a few seconds, so tab drawing never stats a file.
+    nosrc_cache: std::cell::RefCell<manifest_ui::Facts<bool>>,
+    /// A module's build variants, read from its build script on a worker and kept a few seconds.
+    variants_cache: std::cell::RefCell<manifest_ui::Facts<Vec<String>>>,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -1473,8 +1473,12 @@ impl App {
         }
     }
 
-    /// Frees what a closed tab left behind: the editor's undo history in egui memory and the LSP document.
+    /// Frees what a closed tab left behind: the editor's undo history in egui memory, the LSP
+    /// document, and a merged manifest view opened from it (its load is dropped, which cancels it).
     fn forget_tab(&mut self, t: &Tab) {
+        if self.manifest_view.is_selected(&t.path) {
+            self.select_merged_manifest(None);
+        }
         // must match the editor's TextEdit id
         let id = egui::Id::unique(("editor", &t.path));
         if let Some(ctx) = &self.ctx {
@@ -6037,23 +6041,36 @@ fn setting_file(name: &str) -> Option<PathBuf> {
     config_dir().map(|d| d.join(name))
 }
 
-/// Writes a project's read-only registry on a worker. Writes are numbered: a slower older one
-/// never replaces a newer one.
+/// Writes a project's read-only registry on a worker ([`persist_setting`]).
 fn persist_readonly(root: PathBuf, paths: Vec<String>) {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    };
+    persist_setting(readonly_setting(&root), paths.join("\n"));
+}
+
+/// Writes setting `name` on a worker. Writes are numbered per setting (a per-project setting has
+/// the project in its name): a slower older one never replaces a newer one of the same setting,
+/// and never stops another project's.
+fn persist_setting(name: String, value: String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    static WRITTEN: Mutex<u64> = Mutex::new(0);
     let seq = NEXT.fetch_add(1, Ordering::SeqCst);
-    std::thread::spawn(move || {
-        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seq > *written {
-            *written = seq;
-            save_setting(&readonly_setting(&root), &paths.join("\n"));
-        }
-    });
+    std::thread::spawn(move || write_newest(&SETTINGS_WRITTEN, &name, seq, &value));
+}
+
+/// The newest write of each setting written by [`persist_setting`].
+type Written = std::sync::Mutex<Option<HashMap<String, u64>>>;
+static SETTINGS_WRITTEN: Written = std::sync::Mutex::new(None);
+
+/// Writes write `seq` of setting `name` unless a newer one of that setting was written.
+fn write_newest(written: &Written, name: &str, seq: u64, value: &str) {
+    let mut written = written.lock().unwrap_or_else(|e| e.into_inner());
+    let last = written
+        .get_or_insert_with(HashMap::new)
+        .entry(name.to_string())
+        .or_default();
+    if seq > *last {
+        *last = seq;
+        save_setting(name, value);
+    }
 }
 
 /// The name of a per-project setting: `prefix` plus a hash of the project root.
@@ -6073,10 +6090,20 @@ fn load_setting(name: &str) -> Option<String> {
     std::fs::read_to_string(setting_file(name)?).ok()
 }
 
+/// Writes a setting aside, then moves it over the old one: a crash or a full disk never leaves
+/// half a file, and two writers each write their own temp file.
 fn save_setting(name: &str, value: &str) {
-    if let Some(f) = setting_file(name) {
-        let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
-        let _ = std::fs::write(f, value);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(f) = setting_file(name) else { return };
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = f.with_file_name(format!("{name}.tmp{}-{n}", std::process::id()));
+    if std::fs::write(&tmp, value)
+        .and_then(|_| std::fs::rename(&tmp, &f))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -6122,6 +6149,30 @@ fn with_recent(mut list: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_registry_persists_two_projects_out_of_order() {
+        // mm9 #7: project B's newer write lands before project A's older one
+        let _config = e2e::config_guard();
+        let written = Written::new(None);
+        let (a, b) = (Path::new("/proj/a"), Path::new("/proj/b"));
+        write_newest(&written, &readonly_setting(b), 2, "b.xml");
+        write_newest(&written, &readonly_setting(a), 1, "a.xml");
+        assert_eq!(load_setting(&readonly_setting(a)).as_deref(), Some("a.xml"));
+        assert_eq!(load_setting(&readonly_setting(b)).as_deref(), Some("b.xml"));
+        // within one project the older write still loses
+        write_newest(&written, &readonly_setting(a), 4, "a2.xml");
+        write_newest(&written, &readonly_setting(a), 3, "a-old.xml");
+        assert_eq!(load_setting(&readonly_setting(a)).as_deref(), Some("a2.xml"));
+        // written aside and moved over: no temp file is left
+        let dir = setting_file("x").unwrap().parent().unwrap().to_path_buf();
+        let tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(tmp, 0);
+    }
 
     /// The child half of the full-disk test: runs only in the process it starts.
     #[test]
