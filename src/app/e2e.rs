@@ -9623,3 +9623,40 @@ fn e2e_goto_on_an_imported_library_class_not_indexed_yet_never_opens_a_project_f
     let t = tab(&h);
     assert!(!t.text[t.cursor..].starts_with("create(n: Int) {}"), "not Mine.create: {}", h.state().status);
 }
+
+/// The opening worker reports each step and the project's name, and ends on the last step.
+#[test]
+fn e2e_opening_reports_its_name_and_ends_on_the_last_step() {
+    let f = Fixture::new("openprogress");
+    let h = f.harness();
+    let p = h.state().open_progress.lock().unwrap();
+    assert_eq!(p.step, super::OPEN_STEPS.len(), "every step ran");
+    assert_eq!(
+        p.name,
+        f.root.file_name().unwrap().to_string_lossy().into_owned()
+    );
+    assert!(p.files > 0, "the file count is known after the listing");
+}
+
+/// Screenshot of the window while a project opens (`DROID_LITE_LOADER_SHOT=<png>`): the loader
+/// the owner sees between launch and the first tree.
+#[test]
+fn e2e_loader_snapshot() {
+    let Ok(out) = std::env::var("DROID_LITE_LOADER_SHOT") else {
+        return;
+    };
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .build_eframe(|cc| App::new(cc, None));
+    let (_tx, rx) = std::sync::mpsc::channel::<super::Opened>();
+    h.state_mut().indexing = Some(rx);
+    *h.state_mut().open_progress.lock().unwrap() = super::OpenProgress {
+        name: "BranchFoundationSdks".into(),
+        step: 2,
+        files: 1905,
+        started: Some(std::time::Instant::now() - Duration::from_millis(1400)),
+    };
+    steps(&mut h, 3);
+    let img = h.render().expect("render needs the wgpu feature");
+    img.save(&out).unwrap();
+}

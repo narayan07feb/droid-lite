@@ -44,8 +44,8 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{Align, Align2, Color32, FontId, Key, Modifiers, RichText, TextEdit, Ui};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 /// Back/forward and recent-file lists are capped so a long session does not grow them forever.
@@ -537,6 +537,41 @@ type Opened = (
     crate::resources::Resources,
 );
 
+/// Grey bars where lines of code or tree rows will be, with lengths and indents that vary a
+/// little. Still: the loader needs no animation to read as loading.
+fn skeleton_lines(painter: &egui::Painter, rect: egui::Rect, rows: usize) {
+    let fill = Color32::from_white_alpha(14);
+    for i in 0..rows {
+        let y = rect.top() + i as f32 * 22.0;
+        if y + 10.0 > rect.bottom() {
+            break;
+        }
+        let indent = [0.0, 24.0, 24.0, 48.0][i % 4];
+        let len = [0.55, 0.8, 0.35, 0.7, 0.9, 0.45][i % 6] * rect.width().min(560.0);
+        let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + indent, y), egui::vec2(len, 10.0));
+        painter.rect_filled(bar, 3.0, fill);
+    }
+}
+
+/// The steps of opening a project, in order. The loader lists them and marks the one under way.
+const OPEN_STEPS: [&str; 5] = [
+    "Listing files",
+    "Building the symbol index",
+    "Reading the git branch",
+    "Building the file tree",
+    "Scanning resources",
+];
+
+/// What the opening worker reports to the loader: the project's name, the step under way (an index
+/// into [`OPEN_STEPS`], `OPEN_STEPS.len()` when all are done), the files found, and when it began.
+#[derive(Default)]
+struct OpenProgress {
+    name: String,
+    step: usize,
+    files: usize,
+    started: Option<Instant>,
+}
+
 /// A ⌘-hover usage count: key, index generation asked at, the usages.
 type UsageCount = (String, u64, Vec<FoundLine>);
 
@@ -552,6 +587,8 @@ pub struct App {
     /// The one background worker for what names mean, usages and Hilt links.
     xref: xref::Xref,
     indexing: Option<Receiver<Opened>>,
+    /// The opening worker's step and counts, read by the loader each frame.
+    open_progress: Arc<Mutex<OpenProgress>>,
     /// kotlin-lsp was started (or found missing) for this project.
     lsp_tried: bool,
     stability: HashMap<String, Stability>,
@@ -746,6 +783,7 @@ impl App {
             locate: None,
             index,
             indexing: None,
+            open_progress: Default::default(),
             lsp_tried: false,
             stability: HashMap::new(),
             stability_rx: None,
@@ -947,12 +985,31 @@ impl App {
         self.perf.opening = Some(Instant::now());
         self.status = format!("Opening {}…", dir.display());
         let (dir, c, view) = (dir.to_path_buf(), ctx.clone(), self.tree_view);
+        let progress = self.open_progress.clone();
+        *progress.lock().unwrap_or_else(|e| e.into_inner()) = OpenProgress {
+            name: dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            step: 0,
+            files: 0,
+            started: Some(Instant::now()),
+        };
+        let set = move |step: usize, files: Option<usize>| {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.step = step;
+            if let Some(n) = files {
+                p.files = n;
+            }
+        };
         std::thread::spawn(move || {
             let project = Project::open(&dir);
+            set(1, Some(project.files.len()));
             let index = Index::build(&project.files);
+            set(2, None);
             let branch = crate::git::branch(&project.root);
+            set(3, None);
             let tree = tree::build(&project, view);
+            set(4, None);
             let res = crate::resources::Resources::scan(&project.root);
+            set(OPEN_STEPS.len(), None);
             let _ = tx.send((project, index, branch, tree, res));
             c.request_repaint();
         });
@@ -3190,8 +3247,12 @@ impl App {
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.x = 8.0;
             if self.indexing.is_some() {
-                ui.spinner();
-                ui.label(RichText::new("Indexing…").color(weak));
+                let p = self.open_progress.lock().unwrap_or_else(|e| e.into_inner());
+                let step = OPEN_STEPS.get(p.step).copied().unwrap_or("Done");
+                let secs = p.started.map_or(0.0, |s| s.elapsed().as_secs_f32());
+                drop(p);
+                ui.label(RichText::new(format!("Opening · {step} · {secs:.1} s")).color(weak));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             }
             if let Some((report, at)) = &self.slow
                 && at.elapsed().as_secs() < 15
@@ -3340,7 +3401,11 @@ impl App {
             });
         });
         if self.project.is_none() {
-            ui.label("Open an Android project folder (the one with settings.gradle).");
+            if self.indexing.is_some() {
+                skeleton_lines(ui.painter(), ui.available_rect_before_wrap().shrink2(egui::vec2(10.0, 6.0)), 12);
+            } else {
+                ui.label("Open an Android project folder (the one with settings.gradle).");
+            }
             return;
         }
         let status: tree::StatusMap = self
@@ -3497,12 +3562,67 @@ impl App {
         }
     }
 
+    /// The window while a project opens: a card with the project's name, each step (done, under
+    /// way, to come), a bar with the step count and the files found, and the elapsed time, over
+    /// a still skeleton of the code. Nothing moves, so reduced motion changes nothing here.
+    fn opening_view(&self, ui: &mut Ui) {
+        let t = theme::t();
+        let (name, step, files, started) = {
+            let p = self.open_progress.lock().unwrap_or_else(|e| e.into_inner());
+            (p.name.clone(), p.step, p.files, p.started)
+        };
+        let n = OPEN_STEPS.len();
+        skeleton_lines(ui.painter(), ui.available_rect_before_wrap().shrink2(egui::vec2(24.0, 20.0)), 16);
+        let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f32());
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        egui::Area::new(egui::Id::new("opening_card"))
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(RichText::new(&name).size(18.0).strong().color(t.text));
+                    ui.label(RichText::new(format!("Opening · {secs:.1} s")).color(t.weak));
+                    ui.add_space(10.0);
+                    for (i, label) in OPEN_STEPS.iter().enumerate() {
+                        let (mark, color) = if i < step {
+                            (ic::CHECK_CIRCLE, RUN_GREEN)
+                        } else if i == step {
+                            ("●", t.accent)
+                        } else {
+                            ("○", t.weak)
+                        };
+                        let text = if i <= 1 && files > 0 {
+                            format!("{label} · {files} files")
+                        } else {
+                            label.to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(mark).color(color));
+                            ui.label(RichText::new(text).color(if i <= step { t.text } else { t.weak }));
+                        });
+                    }
+                    ui.add_space(10.0);
+                    let shown = step.min(n - 1) + 1;
+                    ui.add(
+                        egui::ProgressBar::new(step as f32 / n as f32)
+                            .text(format!("Step {shown} of {n}"))
+                            .desired_width(380.0),
+                    );
+                });
+            });
+    }
+
     fn editor(&mut self, ui: &mut Ui) {
         self.refresh_annotations();
         let mut request: Option<gutter::Request> = None;
         let km = self.keymap;
         if self.project.is_none() && self.indexing.is_none() {
             self.welcome(ui);
+            return;
+        }
+        if self.project.is_none() {
+            self.opening_view(ui);
             return;
         }
         if self.tabs.is_empty() {
