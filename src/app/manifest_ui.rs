@@ -583,7 +583,7 @@ impl App {
         // A build script is never part of the batch, not even as the active tab (a module with
         // no source manifest opens this view from its script): its edits stay unsaved.
         let script = |i: usize| is_build_script(&self.tabs[i].path);
-        let active = |i: usize| i == self.active && !script(i);
+        let active = |i: usize| i == self.active;
         // The batch is what the snapshot was resolved from (any file name), plus the active tab.
         let (save, left): (Vec<usize>, Vec<usize>) = (0..self.tabs.len())
             .filter(|&i| {
