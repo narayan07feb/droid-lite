@@ -752,13 +752,13 @@ fn real_app_loads_and_reports_its_time() {
     // Every element and attribute whose first contributor is a local source must stand at that
     // position: same tag, same android:name, same parent tag; same attribute name.
     type Elements = HashMap<(usize, usize), (String, Option<String>, Option<String>)>;
+    type Indexed = Option<(Elements, HashMap<(usize, usize), String>)>;
     let canonical = |a: &roxmltree::Attribute| match a.namespace() {
         Some(ANDROID) => format!("android:{}", a.name()),
         Some(TOOLS) => format!("tools:{}", a.name()),
         _ => a.name().to_string(),
     };
-    let mut indexed: HashMap<PathBuf, Option<(Elements, HashMap<(usize, usize), String>)>> =
-        HashMap::new();
+    let mut indexed: HashMap<PathBuf, Indexed> = HashMap::new();
     let merged = roxmltree::Document::parse(&doc.xml).unwrap();
     let (mut elements, mut attributes) = (0, 0);
     for node in merged.descendants().filter(roxmltree::Node::is_element) {

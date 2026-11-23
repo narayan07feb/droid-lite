@@ -106,6 +106,9 @@ pub struct Snapshot {
     scripts: ScriptHashes,
 }
 
+/// For one contributor file: the parent tag of the element that starts at a position.
+type ParentTags = Arc<HashMap<Position, Arc<str>>>;
+
 /// Content hashes of module build scripts, by path.
 pub type ScriptHashes = HashMap<PathBuf, u64>;
 
@@ -146,6 +149,7 @@ impl Snapshot {
     }
 
     /// Like [`Snapshot::load`], and stops with `Invalid` soon after `cancel` is set.
+    #[cfg(test)]
     pub fn load_unless(
         project: &Project,
         module: &Path,
@@ -559,7 +563,7 @@ struct Resolver<'a> {
     /// Text of contributor manifests read to tell apart repeated elements (cached per load).
     source_texts: std::cell::RefCell<HashMap<PathBuf, Option<Arc<str>>>>,
     /// For each contributor file: the parent tag of the element that starts at a position.
-    parent_tags: std::cell::RefCell<HashMap<PathBuf, Option<Arc<HashMap<Position, Arc<str>>>>>>,
+    parent_tags: std::cell::RefCell<HashMap<PathBuf, Option<ParentTags>>>,
     artifacts: Vec<PathBuf>,
     cancel: &'a AtomicBool,
     baseline: &'a ScriptHashes,
