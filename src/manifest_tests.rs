@@ -749,114 +749,7 @@ fn real_app_loads_and_reports_its_time() {
         "spans without a contributor, top: {:?}",
         &bare[..bare.len().min(12)]
     );
-    // Every element and attribute whose first contributor is a local source must stand at that
-    // position: same tag, same android:name, same parent tag; same attribute name.
-    type Elements = HashMap<(usize, usize), (String, Option<String>, Option<String>)>;
-    type Indexed = Option<(Elements, HashMap<(usize, usize), String>)>;
-    let canonical = |a: &roxmltree::Attribute| match a.namespace() {
-        Some(ANDROID) => format!("android:{}", a.name()),
-        Some(TOOLS) => format!("tools:{}", a.name()),
-        _ => a.name().to_string(),
-    };
-    let mut indexed: HashMap<PathBuf, Indexed> = HashMap::new();
-    let merged = roxmltree::Document::parse(&doc.xml).unwrap();
-    let (mut elements, mut attributes) = (0, 0);
-    for node in merged.descendants().filter(roxmltree::Node::is_element) {
-        let Some(span) = doc.link_at(node.range().start) else {
-            continue;
-        };
-        let Some(source) = span.sources.first() else {
-            continue;
-        };
-        let (Some((line, col)), false) = (
-            source.position,
-            source.outside || !matches!(source.kind, Kind::Own | Kind::Module),
-        ) else {
-            continue;
-        };
-        indexed.entry(source.path.to_path_buf()).or_insert_with(|| {
-            let text = fs::read_to_string(&source.path).ok()?;
-            let sdoc = roxmltree::Document::parse(&text).ok()?;
-            let pos = |at: usize| {
-                let p = sdoc.text_pos_at(at);
-                (p.row as usize, p.col as usize)
-            };
-            let mut els = Elements::new();
-            let mut attrs = HashMap::new();
-            for n in sdoc.descendants().filter(roxmltree::Node::is_element) {
-                els.insert(
-                    pos(n.range().start),
-                    (
-                        n.tag_name().name().to_string(),
-                        n.attribute((ANDROID, "name")).map(str::to_owned),
-                        n.parent_element().map(|p| p.tag_name().name().to_string()),
-                    ),
-                );
-                for a in n.attributes() {
-                    attrs.insert(pos(a.range().start), canonical(&a));
-                }
-            }
-            Some((els, attrs))
-        });
-        let Some(Some((els, _))) = indexed.get(source.path.as_ref()) else {
-            continue;
-        };
-        let at = (line as usize, col as usize);
-        let want = (
-            node.tag_name().name().to_string(),
-            node.attribute((ANDROID, "name")).map(str::to_owned),
-            node.parent_element()
-                .map(|p| p.tag_name().name().to_string()),
-        );
-        // The merged name is the source's with the package added to a leading-dot name.
-        let found = els.get(&at).map(|(tag, name, parent)| {
-            let name = match (name, &want.1) {
-                (Some(n), Some(m))
-                    if (n.starts_with('.') || !n.contains('.'))
-                        && m.ends_with(n.trim_start_matches('.')) =>
-                {
-                    Some(m.clone())
-                }
-                (n, _) => n.clone(),
-            };
-            (tag.clone(), name, parent.clone())
-        });
-        assert_eq!(
-            found.as_ref(),
-            Some(&want),
-            "<{}> ({:?}) -> {}:{line}:{col}",
-            want.0,
-            want.1,
-            source.path.display()
-        );
-        elements += 1;
-        for a in node.attributes() {
-            let Some(span) = doc.link_at(a.range().start) else {
-                continue;
-            };
-            let Some(source) = span.sources.first() else {
-                continue;
-            };
-            let (Some((l, c)), false) = (
-                source.position,
-                source.outside || !matches!(source.kind, Kind::Own | Kind::Module),
-            ) else {
-                continue;
-            };
-            if let Some(Some((_, attrs))) = indexed.get(source.path.as_ref()) {
-                assert_eq!(
-                    attrs.get(&(l as usize, c as usize)),
-                    Some(&canonical(&a)),
-                    "{} of <{} {:?}> -> {}:{l}:{c}",
-                    canonical(&a),
-                    node.tag_name().name(),
-                    node.attribute((ANDROID, "name")),
-                    source.path.display()
-                );
-                attributes += 1;
-            }
-        }
-    }
+    let (elements, attributes) = assert_exact_links(doc);
     assert!(
         elements > 100,
         "only {elements} element links could be checked"
@@ -880,6 +773,213 @@ fn real_app_loads_and_reports_its_time() {
         doc.sources.iter().any(|s| s.kind == Kind::Library),
         "a library contributes"
     );
+}
+
+/// Checks that every link into a local source stands at its own source, and returns how many
+/// element and attribute links were checked. An element link must land on an element with the
+/// same tag, `android:name` (a leading-dot or bare class name gains the package) and parent tag,
+/// whose own attributes the merged element has. Each attribute is checked on its own, whatever
+/// its element's links: the same attribute name, on such an element, and the merged value (or a
+/// `${placeholder}`, or the class name the package expands) in at least one local source.
+fn assert_exact_links(doc: &Manifest) -> (usize, usize) {
+    type Pos = (usize, usize);
+    struct Element {
+        tag: String,
+        name: Option<String>,
+        parent: Option<String>,
+        /// Where the parent element starts.
+        parent_at: Option<Pos>,
+        attrs: Vec<(String, String)>,
+        /// Other elements of the file with the same tag, name and parent tag.
+        twins: usize,
+    }
+    struct Index {
+        elements: HashMap<Pos, Element>,
+        /// Attribute name and value, and where its element starts.
+        attrs: HashMap<Pos, (String, String, Pos)>,
+    }
+    fn canonical(a: &roxmltree::Attribute) -> String {
+        match a.namespace() {
+            Some(ANDROID) => format!("android:{}", a.name()),
+            Some(TOOLS) => format!("tools:{}", a.name()),
+            _ => a.name().to_string(),
+        }
+    }
+    fn index(path: &Path) -> Option<Index> {
+        let text = fs::read_to_string(path).ok()?;
+        let sdoc = roxmltree::Document::parse(&text).ok()?;
+        let pos = |at: usize| {
+            let p = sdoc.text_pos_at(at);
+            (p.row as usize, p.col as usize)
+        };
+        let mut elements = HashMap::new();
+        let mut attrs = HashMap::new();
+        let key = |n: roxmltree::Node| {
+            (
+                n.tag_name().name().to_string(),
+                n.attribute((ANDROID, "name")).map(str::to_owned),
+                n.parent_element().map(|p| p.tag_name().name().to_string()),
+            )
+        };
+        let mut keys: HashMap<_, usize> = HashMap::new();
+        for n in sdoc.descendants().filter(roxmltree::Node::is_element) {
+            *keys.entry(key(n)).or_default() += 1;
+        }
+        for n in sdoc.descendants().filter(roxmltree::Node::is_element) {
+            let at = pos(n.range().start);
+            let (tag, name, parent) = key(n);
+            let twins = keys[&(tag.clone(), name.clone(), parent.clone())] - 1;
+            elements.insert(
+                at,
+                Element {
+                    tag,
+                    name,
+                    parent,
+                    parent_at: n.parent_element().map(|p| pos(p.range().start)),
+                    attrs: n
+                        .attributes()
+                        .map(|a| (canonical(&a), a.value().to_string()))
+                        .collect(),
+                    twins,
+                },
+            );
+            for a in n.attributes() {
+                attrs.insert(
+                    pos(a.range().start),
+                    (canonical(&a), a.value().to_string(), at),
+                );
+            }
+        }
+        Some(Index { elements, attrs })
+    }
+    fn value_matches(source: &str, merged: &str) -> bool {
+        source == merged
+            || source.contains("${")
+            || ((source.starts_with('.') || !source.contains('.'))
+                && merged.ends_with(&format!(".{}", source.trim_start_matches('.'))))
+    }
+    fn local(sources: &[Source]) -> Vec<(PathBuf, Pos)> {
+        sources
+            .iter()
+            .filter(|s| !s.outside && matches!(s.kind, Kind::Own | Kind::Module))
+            .filter_map(|s| {
+                let (l, c) = s.position?;
+                Some((s.path.to_path_buf(), (l as usize, c as usize)))
+            })
+            .collect()
+    }
+    let mut indexed: HashMap<PathBuf, Option<Index>> = HashMap::new();
+    let merged = roxmltree::Document::parse(&doc.xml).unwrap();
+    let (mut elements, mut attributes) = (0, 0);
+    for node in merged.descendants().filter(roxmltree::Node::is_element) {
+        let tag = node.tag_name().name();
+        let name = node.attribute((ANDROID, "name"));
+        let parent = node.parent_element().map(|p| p.tag_name().name());
+        let merged_attrs: HashMap<String, &str> = node
+            .attributes()
+            .map(|a| (canonical(&a), a.value()))
+            .collect();
+        // The element a link lands on is this one: same tag, name and parent tag.
+        let same_element = |e: &Element| {
+            e.tag == tag
+                && e.parent.as_deref() == parent
+                && match (&e.name, name) {
+                    (Some(n), Some(m)) => value_matches(n, m),
+                    (n, m) => n.as_deref() == m,
+                }
+        };
+        let links_of = |at: usize| {
+            doc.link_at(at)
+                .map(|span| local(&span.sources))
+                .unwrap_or_default()
+        };
+        let element_links = links_of(node.range().start);
+        let parent_links = node
+            .parent_element()
+            .map(|p| links_of(p.range().start))
+            .unwrap_or_default();
+        for (path, at) in &element_links {
+            let Some(file) = indexed
+                .entry(path.clone())
+                .or_insert_with(|| index(path))
+                .as_ref()
+            else {
+                continue;
+            };
+            let found = file.elements.get(at);
+            // The element: same tag, name and parent tag; when the file has others like it
+            // (`<data>` siblings), every attribute it has is in the merged one with its value
+            // (a single one may have lost attributes to `tools:replace` / `tools:remove`).
+            // Its parent: the one the merged parent links to in that file, when it links there.
+            let parent_ok = |e: &Element| {
+                let in_file: Vec<&Pos> = parent_links
+                    .iter()
+                    .filter(|(p, _)| p == path)
+                    .map(|(_, at)| at)
+                    .collect();
+                in_file.is_empty() || e.parent_at.is_some_and(|p| in_file.contains(&&p))
+            };
+            assert!(
+                found.is_some_and(|e| same_element(e)
+                    && parent_ok(e)
+                    && (e.twins == 0
+                        || e.attrs.iter().all(|(n, v)| n.starts_with("tools:")
+                            || n == "package"
+                            || merged_attrs.get(n).is_some_and(|m| value_matches(v, m))))),
+                "<{tag}> ({name:?}) -> {}:{}:{}",
+                path.display(),
+                at.0,
+                at.1
+            );
+            elements += 1;
+        }
+        for a in node.attributes() {
+            let attr = canonical(&a);
+            let links = doc
+                .link_at(a.range().start)
+                .map(|span| local(&span.sources))
+                .unwrap_or_default();
+            let mut value_seen = links.is_empty();
+            for (path, at) in links {
+                let Some(file) = indexed
+                    .entry(path.clone())
+                    .or_insert_with(|| index(&path))
+                    .as_ref()
+                else {
+                    value_seen = true;
+                    continue;
+                };
+                let found = file.attrs.get(&at);
+                let owner = found.and_then(|(_, _, owner)| file.elements.get(owner));
+                // its element is the one the merged element links to in that file, if any
+                let element_ok = found.is_some_and(|(_, _, owner)| {
+                    let in_file: Vec<&Pos> = element_links
+                        .iter()
+                        .filter(|(p, _)| *p == path)
+                        .map(|(_, at)| at)
+                        .collect();
+                    in_file.is_empty() || in_file.contains(&owner)
+                });
+                assert!(
+                    found.is_some_and(|(n, _, _)| *n == attr)
+                        && owner.is_some_and(same_element)
+                        && element_ok,
+                    "{attr} of <{tag} {name:?}> -> {}:{}:{}",
+                    path.display(),
+                    at.0,
+                    at.1
+                );
+                value_seen |= found.is_some_and(|(_, v, _)| value_matches(v, a.value()));
+                attributes += 1;
+            }
+            assert!(
+                value_seen,
+                "{attr}=\"{}\" of <{tag} {name:?}> links to no source with its value",
+                a.value()
+            );
+        }
+    }
+    (elements, attributes)
 }
 
 pub(crate) fn report_of(fixture: &Fixture, module: &str, variant: &str) -> PathBuf {
@@ -1526,9 +1626,8 @@ fn an_outside_file_edited_before_the_view_opens_keeps_its_jump_off() {
     let _ = fs::remove_dir_all(&outside);
 }
 
-#[test]
-fn repeated_data_elements_each_link_to_their_own_source_line() {
-    let fixture = Fixture::new("two data");
+/// One filter with two `data` that AGP records once, at the first.
+fn two_data(fixture: &Fixture) -> Manifest {
     let build = Build::new(&fixture.0.join("app"), "debug");
     let src = fixture.0.join("app/src/main/DataManifest.xml");
     let text = "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n  <application>\n    <activity android:name=\"example.fixture.app.D\">\n      <intent-filter>\n        <data android:scheme=\"https\" android:host=\"one.example\"/>\n        <data android:scheme=\"https\" android:host=\"two.example\"/>\n      </intent-filter>\n    </activity>\n  </application>\n</manifest>\n";
@@ -1544,7 +1643,13 @@ fn repeated_data_elements_each_link_to_their_own_source_line() {
     fixture.edit_report("app", "debug", |t| {
         format!("{t}activity#example.fixture.app.D\nADDED from {s}:3:5-8:16\n\tandroid:name\n\t\tADDED from {s}:3:15-50\nintent-filter#data:host:one.example+data:host:two.example+data:scheme:https+data:scheme:https\nADDED from {s}:4:7-7:22\ndata\nADDED from {s}:5:9-67\n\tandroid:host\n\t\tADDED from {s}:5:38-62\n\tandroid:scheme\n\t\tADDED from {s}:5:15-36\n")
     });
-    let doc = fixture.load("debug").result.unwrap();
+    fixture.load("debug").result.unwrap()
+}
+
+#[test]
+fn repeated_data_elements_each_link_to_their_own_source_line() {
+    let fixture = Fixture::new("two data");
+    let doc = two_data(&fixture);
     let first = doc.xml.find("<data").unwrap();
     let second = doc.xml.rfind("<data").unwrap();
     assert_eq!(
@@ -1757,4 +1862,224 @@ fn a_shared_key_record_must_come_from_an_element_with_the_same_parent_tag() {
         doc.link_at(second).unwrap().sources[0].position,
         Some((3, 5))
     );
+}
+
+/// Two activities with the same deep-link filter. AGP records the filter, its `action` and its
+/// `data` once, under the first activity. `two_source` is the file the report names for the
+/// second activity.
+fn identical_filters(fixture: &Fixture, two_source: Option<&str>) -> Manifest {
+    let build = Build::new(&fixture.0.join("app"), "debug");
+    let src = fixture.0.join("app/src/main/DataManifest.xml");
+    let ns = "xmlns:android=\"http://schemas.android.com/apk/res/android\"";
+    let filter = "      <intent-filter>\n        <action android:name=\"android.intent.action.VIEW\"/>\n        <data android:host=\"same.example\"/>\n      </intent-filter>\n";
+    let activity = |name: &str| {
+        format!("    <activity android:name=\"example.fixture.app.{name}\">\n{filter}    </activity>\n")
+    };
+    let both = format!("{}{}", activity("One"), activity("Two"));
+    fs::write(
+        &src,
+        format!("<manifest {ns}>\n  <application>\n{both}  </application>\n</manifest>\n"),
+    )
+    .unwrap();
+    let xml = fs::read_to_string(&build.xml).unwrap().replace(
+        "    </application>\n",
+        &format!("{both}    </application>\n"),
+    );
+    fs::write(&build.xml, xml).unwrap();
+    let s = src.display().to_string();
+    let two = two_source.map_or(s.clone(), |name| {
+        let other = fixture.0.join("app/src/main").join(name);
+        fs::write(&other, format!("<manifest {ns}>\n  <application>\n    <activity android:name=\"example.fixture.app.Two\">\n    </activity>\n  </application>\n</manifest>\n")).unwrap();
+        other.display().to_string()
+    });
+    let two_range = if two_source.is_some() {
+        "3:5-4:16"
+    } else {
+        "9:5-14:16"
+    };
+    fixture.edit_report("app", "debug", |t| {
+        format!("{t}activity#example.fixture.app.One\nADDED from {s}:3:5-8:16\nactivity#example.fixture.app.Two\nADDED from {two}:{two_range}\nintent-filter#action:name:android.intent.action.VIEW+data:host:same.example\nADDED from {s}:4:7-7:22\naction#android.intent.action.VIEW\nADDED from {s}:5:9-60\n\tandroid:name\n\t\tADDED from {s}:5:17-58\ndata\nADDED from {s}:6:9-45\n\tandroid:host\n\t\tADDED from {s}:6:15-42\n")
+    });
+    fixture.load("debug").result.unwrap()
+}
+
+#[test]
+fn identical_filters_jump_to_their_own_action_and_data() {
+    let fixture = Fixture::new("identical filters");
+    let doc = identical_filters(&fixture, None);
+    let two = doc.xml.find("example.fixture.app.Two").unwrap();
+    let at = |token: &str, from: usize| {
+        let i = doc.xml[from..].find(token).unwrap() + from;
+        doc.link_at(i).unwrap().sources.first().map(|s| s.position)
+    };
+    // The first activity's links are the recorded ones.
+    let one = doc.xml.find("example.fixture.app.One").unwrap();
+    assert_eq!(at("<action", one), Some(Some((5, 9))));
+    assert_eq!(at("android:host", one), Some(Some((6, 15))));
+    // The second activity's filter, action, data and host are found in its own source element.
+    assert_eq!(at("<intent-filter", two), Some(Some((10, 7))));
+    assert_eq!(at("<action", two), Some(Some((11, 9))));
+    let action = doc.xml[two..].find("<action").unwrap() + two;
+    assert_eq!(at("android:name", action), Some(Some((11, 17))));
+    assert_eq!(at("<data", two), Some(Some((12, 9))));
+    assert_eq!(at("android:host", two), Some(Some((12, 15))));
+}
+
+#[test]
+fn an_unplaced_filter_never_hands_its_children_another_activitys_record() {
+    let fixture = Fixture::new("unplaced filter");
+    // The second activity comes from a file without the filter: nothing proves where its filter
+    // is, so neither it nor its children may jump into the first activity.
+    let doc = identical_filters(&fixture, Some("TwoManifest.xml"));
+    let two = doc.xml.find("example.fixture.app.Two").unwrap();
+    for token in ["<intent-filter", "<action", "android:name=\"android.intent", "<data", "android:host"] {
+        let i = doc.xml[two..].find(token).unwrap() + two;
+        assert!(
+            doc.link_at(i).unwrap().sources.is_empty(),
+            "{token} of the second activity: {:?}",
+            doc.link_at(i).unwrap().sources
+        );
+    }
+}
+
+#[test]
+fn manifest_freshness_after_agp_rebuild_and_source_set_change() {
+    let fixture = Fixture::new("rerun");
+    let project = Project::open(&fixture.0);
+    let load = |baseline: &ScriptHashes| {
+        Snapshot::load_with(
+            &project,
+            &fixture.0.join("app"),
+            "debug",
+            &AtomicBool::new(false),
+            baseline,
+        )
+    };
+    let first = load(&ScriptHashes::new());
+    assert!(first.result.is_ok());
+    let baseline = first.script_hashes().clone();
+    let later = SystemTime::now() + std::time::Duration::from_secs(30);
+    let rewrite = |path: &Path, text: &str| {
+        fs::write(path, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    };
+    // The feature's manifest task ran again with unchanged inputs: same bytes, newer times.
+    let feature = Build::new(&fixture.0.join("feature"), "debug");
+    let xml = feature.library_xml_candidates()[0].clone();
+    let merged = fs::read_to_string(&xml).unwrap();
+    for path in [&feature.report, &xml] {
+        rewrite(path, &fs::read_to_string(path).unwrap());
+    }
+    assert!(
+        load(&baseline).result.is_ok(),
+        "the same outputs keep the app's merge"
+    );
+    assert_eq!(
+        load(&ScriptHashes::new()).result.err(),
+        Some(Unavailable::Stale),
+        "with no earlier load the rewrite cannot be told from a change"
+    );
+    // A real change of the feature's merged XML makes the app's merge stale.
+    rewrite(&xml, &merged.replace("</manifest>", "<!-- changed --></manifest>"));
+    assert_eq!(load(&baseline).result.err(), Some(Unavailable::Stale));
+
+    // Before the first open, the app's script moved its manifest: the old merge is not trusted.
+    let fixture = Fixture::new("moved source set");
+    let script = fixture.0.join("app/build.gradle");
+    let text = fs::read_to_string(&script).unwrap().replace(
+        "    defaultConfig { minSdk 23 }\n",
+        "    defaultConfig { minSdk 23 }\n    sourceSets { main { manifest.srcFile 'src/custom/AndroidManifest.xml' } }\n",
+    );
+    rewrite(&script, &text);
+    assert_eq!(fixture.load("debug").result.err(), Some(Unavailable::Stale));
+}
+
+#[test]
+fn the_exact_link_check_passes_the_fixtures() {
+    let fixture = Fixture::new("exact check");
+    let (elements, attributes) = assert_exact_links(&fixture.load("debug").result.unwrap());
+    assert!(elements > 5 && attributes > 5, "{elements} {attributes}");
+    let fixture = Fixture::new("exact two data");
+    assert!(assert_exact_links(&two_data(&fixture)).1 > 0);
+    let fixture = Fixture::new("exact filters");
+    assert!(assert_exact_links(&identical_filters(&fixture, None)).1 > 0);
+}
+
+#[test]
+fn the_exact_link_check_rejects_a_sibling_attribute_link() {
+    let fixture = Fixture::new("exact sibling");
+    let mut doc = two_data(&fixture);
+    // Point the second `android:host` at the first one: same name, same tag, other value.
+    let second = doc.xml.rfind("<data").unwrap();
+    let host = doc.xml[second..].find("android:host").unwrap() + second;
+    let span = doc
+        .spans
+        .iter_mut()
+        .find(|span| span.range.contains(&host))
+        .unwrap();
+    let mut sources = span.sources.to_vec();
+    assert_eq!(sources[0].position, Some((6, 38)));
+    sources[0].position = Some((5, 38));
+    span.sources = sources.into();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_exact_links(&doc);
+    }));
+    assert!(caught.is_err(), "a link to the sibling's host must fail the check");
+}
+
+/// Moves the first link of the span at `token` (searched from `from`) to `position`.
+fn relink(doc: &mut Manifest, token: &str, from: usize, position: (u32, u32)) {
+    let at = doc.xml[from..].find(token).unwrap() + from;
+    let span = doc
+        .spans
+        .iter_mut()
+        .find(|span| span.range.contains(&at))
+        .unwrap();
+    let mut sources = span.sources.to_vec();
+    sources[0].position = Some(position);
+    span.sources = sources.into();
+}
+
+fn check_fails(doc: &Manifest) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_exact_links(doc);
+    }))
+    .is_err()
+}
+
+/// Takes every link off the attributes of the element at `token` (searched from `from`), so only
+/// the element's own link is checked.
+fn unlink_attributes(doc: &mut Manifest, token: &str, from: usize) {
+    let start = doc.xml[from..].find(token).unwrap() + from;
+    let end = doc.xml[start..].find('>').unwrap() + start;
+    for span in doc.spans.iter_mut() {
+        if span.range.start > start + token.len() && span.range.start < end {
+            span.sources = Arc::from([]);
+        }
+    }
+}
+
+#[test]
+fn the_exact_link_check_rejects_a_sibling_element_or_another_parents_child() {
+    // mm9 #8: element identity (a `<data>` sibling) and parent identity (another filter's
+    // action), each with the attribute links off so the element rule alone must catch it
+    let fixture = Fixture::new("exact sibling element");
+    let mut doc = two_data(&fixture);
+    let second = doc.xml.rfind("<data").unwrap();
+    assert!(!check_fails(&doc), "the control passes");
+    relink(&mut doc, "<data", second, (5, 9));
+    unlink_attributes(&mut doc, "<data", second);
+    assert!(check_fails(&doc), "the second <data> linked to the first");
+    let fixture = Fixture::new("exact other parent");
+    let mut doc = identical_filters(&fixture, None);
+    let two = doc.xml.find("example.fixture.app.Two").unwrap();
+    assert!(!check_fails(&doc), "the control passes");
+    relink(&mut doc, "<action", two, (5, 9));
+    unlink_attributes(&mut doc, "<action", two);
+    assert!(check_fails(&doc), "the second filter's action linked to the first filter's");
 }

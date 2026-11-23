@@ -109,7 +109,7 @@ pub struct Snapshot {
 /// For one contributor file: the parent tag of the element that starts at a position.
 type ParentTags = Arc<HashMap<Position, Arc<str>>>;
 
-/// Content hashes of module build scripts, by path.
+/// Content hashes, by path, of module build scripts and of dependency outputs (by merged XML).
 pub type ScriptHashes = HashMap<PathBuf, u64>;
 
 /// The freshness data of a snapshot, cheap to move to a worker thread.
@@ -159,9 +159,11 @@ impl Snapshot {
         Self::load_with(project, module, variant, cancel, &ScriptHashes::new())
     }
 
-    /// Like [`Snapshot::load_unless`]. `baseline` holds the build-script hashes seen by earlier
-    /// loads: a script newer than the merge whose content differs from its baseline makes the
-    /// merge stale; one with no baseline, or the same content, is only a touched file.
+    /// Like [`Snapshot::load_unless`]. `baseline` holds the hashes seen by earlier loads: a
+    /// script newer than the merge whose content differs from its baseline makes the merge
+    /// stale, as does a newer script with no baseline that may set the manifest source; one with
+    /// the same content is only a touched file. A dependency's outputs newer than the merge are
+    /// only a rerun task when their content matches their baseline.
     pub fn load_with(
         project: &Project,
         module: &Path,
@@ -188,6 +190,7 @@ impl Snapshot {
             artifacts: Vec::new(),
             baseline,
             script_hashes: ScriptHashes::new(),
+            outputs: HashMap::new(),
             cancel,
         };
         if resolver.stamp(&build.xml).is_none() {
@@ -568,6 +571,30 @@ struct Resolver<'a> {
     cancel: &'a AtomicBool,
     baseline: &'a ScriptHashes,
     script_hashes: ScriptHashes,
+    /// For each loaded build (by its merged XML): the time and content hash of its outputs.
+    outputs: HashMap<PathBuf, (SystemTime, u64)>,
+}
+
+/// Whether a build script may set where the manifest comes from: it mentions source sets or a
+/// manifest setting in any spelling (`srcFile`, `manifest { }`, ...).
+fn configures_manifest(script: &str) -> bool {
+    [
+        "srcFile",
+        "sourceSets",
+        "manifest.",
+        "manifest {",
+        "manifest(",
+    ]
+    .iter()
+    .any(|needle| script.contains(needle))
+}
+
+/// A content hash of a text, stable across runs (stored in the project's settings).
+fn content_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Dependency reports nest one level per module. A longer chain is not a real project.
@@ -651,10 +678,7 @@ impl Resolver<'_> {
             let script = module.join(name);
             let time = self.stamp(&script);
             if let Ok(text) = fs::read_to_string(&script) {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                text.hash(&mut hasher);
-                scripts.push((script, time, hasher.finish()));
+                scripts.push((script, time, content_hash(&text), configures_manifest(&text)));
             }
         }
         let (Some(xml_time), Some(report_time)) = (xml_time, report_time) else {
@@ -663,11 +687,14 @@ impl Resolver<'_> {
         };
         let oldest = xml_time.min(report_time);
         let own = xml_time.max(report_time);
-        for (script, time, hash) in scripts {
+        for (script, time, hash, configures) in scripts {
             let newer = time.is_some_and(|t| t > oldest);
             match self.baseline.get(&script) {
                 // Edited since a load that saw the build as it was: the merge is out of date.
                 Some(old) if newer && *old != hash => newest = newest.max(time),
+                // No load saw it before, and it may have moved the manifest (`srcFile`): the
+                // merge cannot be trusted until a build is newer than it.
+                None if newer && configures => newest = newest.max(time),
                 _ => {
                     self.script_hashes.insert(script, hash);
                 }
@@ -696,7 +723,10 @@ impl Resolver<'_> {
                 if let Some((dependency, module, variant)) = Build::intermediate(&decision.path) {
                     // A dependency whose report is missing only loses its own links.
                     match self.load(&dependency, module, variant) {
-                        Ok(time) => newest = newest.max(time),
+                        Ok(time) => {
+                            newest = newest.max(time);
+                            newest = newest.max(self.rewritten(&dependency.xml, oldest));
+                        }
                         Err(Unavailable::Stale) => {
                             self.partial = true;
                             return Err(Unavailable::Stale);
@@ -747,10 +777,9 @@ impl Resolver<'_> {
         if newest.is_some_and(|time| time > oldest) {
             return Err(Unavailable::Stale);
         }
-        // A parent merged before this build's outputs were rewritten holds coordinates of the
-        // old files.
-        newest = newest.max(Some(own));
         let xml = fs::read_to_string(&build.xml).map_err(|_| Unavailable::Missing)?;
+        self.outputs
+            .insert(key.clone(), (own, content_hash(&xml) ^ content_hash(&text).rotate_left(1)));
         let spans = build_spans(&xml, &report, self, module)?;
         let longest_line = xml.lines().map(str::len).max().unwrap_or(0);
         let lines = std::iter::once(0)
@@ -769,6 +798,21 @@ impl Resolver<'_> {
         );
         self.latest_inputs.insert(key, newest);
         Ok(newest)
+    }
+
+    /// When a dependency's outputs are newer than the parent's merge of them (`oldest`): their
+    /// time, unless an earlier load saw the same content (the task ran again with the same
+    /// inputs, so the parent's coordinates still hold). The content is recorded as the baseline
+    /// while the parent's merge is the newer one.
+    fn rewritten(&mut self, xml: &Path, oldest: SystemTime) -> Option<SystemTime> {
+        let key = self.identity(xml);
+        let &(own, hash) = self.outputs.get(&key)?;
+        let same = self.baseline.get(&key) == Some(&hash);
+        if own <= oldest || same {
+            self.script_hashes.insert(key, hash);
+            return None;
+        }
+        Some(own)
     }
 
     /// A file below a `build` folder that is not a merged manifest: AGP deletes these temp files.
@@ -846,19 +890,9 @@ impl Resolver<'_> {
     /// Whether the module's source set cannot be proven to be the default: its script mentions
     /// source sets or a manifest setting in any spelling (`srcFile`, `manifest { }`, ...).
     fn custom_manifest(&self, dir: &Path) -> bool {
-        ["build.gradle", "build.gradle.kts"].iter().any(|name| {
-            fs::read_to_string(dir.join(name)).is_ok_and(|t| {
-                [
-                    "srcFile",
-                    "sourceSets",
-                    "manifest.",
-                    "manifest {",
-                    "manifest(",
-                ]
-                .iter()
-                .any(|needle| t.contains(needle))
-            })
-        })
+        ["build.gradle", "build.gradle.kts"]
+            .iter()
+            .any(|name| fs::read_to_string(dir.join(name)).is_ok_and(|t| configures_manifest(&t)))
     }
 
     fn relocation(
@@ -1060,7 +1094,7 @@ impl Resolver<'_> {
         })
     }
 
-    /// The `index`-th of the `count` same-tag children (named `name` when given) that the parent's
+    /// The `index`-th of the `count` same-tag children (those `same` accepts) that the parent's
     /// own source element has. `None` unless the parent's source has exactly `count` of them: the
     /// report's record for a repeated key may belong to another parent, so a child is only
     /// trusted where it is found inside this parent.
@@ -1068,7 +1102,7 @@ impl Resolver<'_> {
         &self,
         parent: &Decision,
         tag: &str,
-        name: Option<&str>,
+        same: &dyn Fn(roxmltree::Node<'_, '_>) -> bool,
         index: usize,
         count: usize,
     ) -> Option<Occurrence> {
@@ -1086,9 +1120,7 @@ impl Resolver<'_> {
         let kids: Vec<_> = element
             .children()
             .filter(|n| {
-                n.is_element()
-                    && n.tag_name().name() == tag
-                    && name.is_none_or(|v| n.attribute((ANDROID, "name")) == Some(v))
+                n.is_element() && n.tag_name().name() == tag && same(*n)
             })
             .collect();
         if kids.len() != count {
@@ -1174,6 +1206,34 @@ pub fn gradle_cache(path: &Path) -> bool {
     })
 }
 
+/// AGP's key of an `intent` or `intent-filter`: its children's identifying attributes, sorted.
+fn filter_key(node: roxmltree::Node<'_, '_>) -> String {
+    let mut parts = Vec::new();
+    for child in node.children().filter(roxmltree::Node::is_element) {
+        let tag = child.tag_name().name();
+        let names: &[&str] = match tag {
+            "action" | "category" => &["name"],
+            "data" => &[
+                "scheme",
+                "host",
+                "mimeType",
+                "port",
+                "path",
+                "pathPattern",
+                "pathPrefix",
+            ],
+            _ => &[],
+        };
+        parts.extend(names.iter().filter_map(|name| {
+            child
+                .attribute((ANDROID, *name))
+                .map(|value| format!("{tag}:{name}:{value}"))
+        }));
+    }
+    parts.sort_unstable();
+    parts.join("+")
+}
+
 fn node_record<'a>(
     report: &'a Report,
     node: roxmltree::Node<'_, '_>,
@@ -1182,32 +1242,7 @@ fn node_record<'a>(
     let tag = node.tag_name().name();
     let android = |name| node.attribute((ANDROID, name));
     let key = match tag {
-        "intent" | "intent-filter" => {
-            let mut parts = Vec::new();
-            for child in node.children().filter(roxmltree::Node::is_element) {
-                let tag = child.tag_name().name();
-                let names: &[&str] = match tag {
-                    "action" | "category" => &["name"],
-                    "data" => &[
-                        "scheme",
-                        "host",
-                        "mimeType",
-                        "port",
-                        "path",
-                        "pathPattern",
-                        "pathPrefix",
-                    ],
-                    _ => &[],
-                };
-                parts.extend(names.iter().filter_map(|name| {
-                    child
-                        .attribute((ANDROID, *name))
-                        .map(|value| format!("{tag}:{name}:{value}"))
-                }));
-            }
-            parts.sort_unstable();
-            Some(parts.join("+"))
-        }
+        "intent" | "intent-filter" => Some(filter_key(node)),
         "provider"
             if node
                 .parent_element()
@@ -1300,7 +1335,10 @@ fn build_spans(
         return Err(Unavailable::Invalid);
     }
     let package = root.attribute("package").unwrap_or_default();
-    let mut records = HashMap::new();
+    // For each element: the records its children are scoped by, and whether they are its own.
+    // An element whose record could not be placed hands down its nearest placed ancestor's
+    // records, so a child never falls back to a record of another parent.
+    let mut records: HashMap<roxmltree::NodeId, (Vec<Decision>, bool)> = HashMap::new();
     let elements: Vec<_> = root
         .descendants()
         .filter(roxmltree::Node::is_element)
@@ -1330,16 +1368,23 @@ fn build_spans(
     for (node, record) in elements {
         let (key, decision) = record.map_or(("", None), |(key, decision)| (key, Some(decision)));
         let parent = node.parent_element();
-        let parents: &[&Decision] = parent
+        let (scope, parent_placed) = parent
             .and_then(|n| records.get(&n.id()))
-            .map_or(&[], Vec::as_slice);
+            .cloned()
+            .unwrap_or((Vec::new(), true));
+        let parents: Vec<&Decision> = scope.iter().collect();
+        let parents = parents.as_slice();
         // Intent-filter children repeat under many filters and share the filter's record, so
         // they keep the range-or-all rule; other shared keys (`meta-data`) need the evidence.
         let key_shared = parents_of.get(key).is_some_and(|set| set.len() > 1);
         let shared =
             key_shared && !matches!(node.tag_name().name(), "action" | "category" | "data");
         let mut origins = decision.map_or_else(Vec::new, |d| {
-            scoped(&d.element, parents, shared && !parents.is_empty())
+            scoped(
+                &d.element,
+                parents,
+                !parent_placed || (shared && !parents.is_empty()),
+            )
         });
         // A record for a key that elements under different parents share must come from an
         // element with this element's parent tag (a `meta-data` under `manifest` is not the
@@ -1356,9 +1401,11 @@ fn build_spans(
         let mut remapped: Option<Decision> = None;
         let mut attr_positions: Option<HashMap<String, Position>> = None;
         let mut unlinked = false;
-        // Deep-link filters repeat `action`, `category` and `data` under many parents but the
-        // report may record a key once. A record that is not inside this parent's range is only
-        // evidence about another parent: look for the child in this parent's own source.
+        // Deep-link filters (two activities may declare the same one) and their `action`,
+        // `category` and `data` repeat under many parents but the report may record a key once.
+        // A record that is not inside this parent's range is only evidence about another
+        // parent: look for the child in this parent's own source (under an unplaced parent the
+        // scope is an ancestor's, whose own children never have these tags: no link).
         let tag = node.tag_name().name();
         let count = occurrences.get(&occurrence).copied().unwrap_or(1);
         let fell_back = !parents.is_empty()
@@ -1370,7 +1417,7 @@ fn build_spans(
                         .any(|r| parents.iter().any(|p| p.contains(r)))
             });
         let mut recovered = false;
-        if fell_back && matches!(tag, "action" | "category" | "data") {
+        if fell_back && matches!(tag, "action" | "category" | "data" | "intent-filter") {
             recovered = true;
             let at = if count > 1 {
                 let index = seen.entry(occurrence).or_insert(0);
@@ -1384,9 +1431,15 @@ fn build_spans(
                 .copied()
                 .find(|p| p.start.is_some() && p.action != Action::Other);
             let name = node.attribute((ANDROID, "name"));
+            // A filter is the one with the same key; a child the one with the same name.
+            let filter = (tag == "intent-filter").then(|| filter_key(node));
+            let same = |kid: roxmltree::Node<'_, '_>| match &filter {
+                Some(key) => filter_key(kid) == *key,
+                None => name.is_none_or(|v| kid.attribute((ANDROID, "name")) == Some(v)),
+            };
             match parent_record.and_then(|p| {
                 resolver
-                    .recover_child(p, tag, name, at, count)
+                    .recover_child(p, tag, &same, at, count)
                     .map(|o| (p, o))
             }) {
                 Some((p, occ)) => {
@@ -1432,6 +1485,11 @@ fn build_spans(
                     }
                 }
             }
+        }
+        // An element none of whose records could be placed has no link, nor have its attributes.
+        if remapped.is_none() && origins.is_empty() && decision.is_some_and(|d| !d.element.is_empty())
+        {
+            unlinked = true;
         }
         let source = if unlinked {
             Arc::from([])
@@ -1524,7 +1582,14 @@ fn build_spans(
             });
             pos = end;
         }
-        records.insert(node.id(), origins);
+        let own = if unlinked {
+            scope
+        } else if let Some(own) = remapped {
+            vec![own]
+        } else {
+            origins.into_iter().cloned().collect()
+        };
+        records.insert(node.id(), (own, !unlinked));
     }
     spans.sort_unstable_by_key(|span| span.range.start);
     Ok(spans)
