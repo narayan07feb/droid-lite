@@ -579,6 +579,10 @@ pub struct App {
     gradle_task: String,
     console: Vec<String>,
     found: Vec<FoundLine>,
+    /// Goes up each time `found` is replaced or added to (the Find panel's rows follow it).
+    found_gen: u64,
+    /// The Find panel's filtered rows, kept between redraws.
+    find_shown: usage_filter::Shown,
     find_rx: Option<Receiver<Vec<FoundLine>>>,
     /// kotlin-lsp references that came back before the project search ended.
     lsp_found: Option<Vec<FoundLine>>,
@@ -762,6 +766,8 @@ impl App {
             gradle_task: "assembleDebug".into(),
             console: Vec::new(),
             found: Vec::new(),
+            found_gen: 0,
+            find_shown: Default::default(),
             find_rx: None,
             lsp_found: None,
             usages_popup: None,
@@ -925,6 +931,7 @@ impl App {
         self.compose_view = None;
         self.textures.clear();
         self.found.clear();
+        self.found_gen += 1;
         self.console.clear();
         self.git = Default::default();
         self.prs.reset(); // a list or a checkout reply of the old project never shows here
@@ -2021,6 +2028,7 @@ impl App {
         );
         self.found
             .sort_by(|a, b| a.path.cmp(&b.path).then(a.offset.cmp(&b.offset)));
+        self.found_gen += 1;
         self.status = format!(
             "{} references ({} more from kotlin-lsp)",
             self.found.len(),
@@ -2158,6 +2166,7 @@ impl App {
                 Ok(f) => {
                     self.status = format!("{} matches", f.len());
                     self.found = f;
+                    self.found_gen += 1;
                     self.find_rx = None;
                     if let Some(l) = self.lsp_found.take() {
                         self.merge_found(l);
@@ -5024,13 +5033,10 @@ impl App {
                     .as_ref()
                     .map(|p| p.root.clone())
                     .unwrap_or_default();
-                let shown = usage_filter::apply(&self.settings, &root, &self.found);
+                self.find_shown
+                    .update(&self.settings, &root, &self.found, self.found_gen);
+                let shown = &self.find_shown;
                 if !self.found_title.is_empty() {
-                    let mut files: Vec<&Path> = shown
-                        .iter()
-                        .map(|&i| self.found[i].path.as_path())
-                        .collect();
-                    files.dedup();
                     let busy = if self.find_rx.is_some() {
                         "  searching…"
                     } else {
@@ -5039,16 +5045,20 @@ impl App {
                     let title = format!(
                         "{}: {} in {} files{busy}",
                         self.found_title,
-                        shown.len(),
-                        files.len()
+                        shown.lines.len(),
+                        shown.files
                     );
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).strong());
                         ui.separator();
-                        usage_filter::bar(ui, &mut self.settings, self.found.len() - shown.len());
+                        usage_filter::bar(
+                            ui,
+                            &mut self.settings,
+                            self.found.len() - shown.lines.len(),
+                        );
                     });
                 }
-                let rows = usage_filter::rows(&self.found, &shown);
+                let rows = &shown.rows;
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, rows.len(), |ui, range| {

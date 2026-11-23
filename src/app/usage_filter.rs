@@ -36,31 +36,90 @@ pub(super) enum Row {
 
 /// The rows for the `shown` lines of `found`: when some are tagged read or write (uses of a
 /// property or accessor), grouped like Android Studio: writes, then read-and-writes (`+=`,
-/// `++`), then reads, then the rest (the declaration, XML); else the lines as they are.
+/// `++`), then reads, then the rest (the declaration, XML); else the lines as they are. One
+/// pass over `shown`.
 pub(super) fn rows(found: &[FoundLine], shown: &[usize]) -> Vec<Row> {
     use crate::accessors::Access;
-    if shown.iter().all(|&i| found[i].access.is_none()) {
+    let mut groups: [(&'static str, Vec<usize>); 4] = [
+        ("Write", Vec::new()),
+        ("Read and write", Vec::new()),
+        ("Read", Vec::new()),
+        ("Other", Vec::new()),
+    ];
+    for &i in shown {
+        let g = match found[i].access {
+            Some(Access::Write) => 0,
+            Some(Access::Both) => 1,
+            Some(Access::Read) => 2,
+            None => 3,
+        };
+        groups[g].1.push(i);
+    }
+    if groups[3].1.len() == shown.len() {
         return shown.iter().map(|&i| Row::Line(i)).collect();
     }
-    let groups = [
-        ("Write", Some(Access::Write)),
-        ("Read and write", Some(Access::Both)),
-        ("Read", Some(Access::Read)),
-        ("Other", None),
-    ];
-    let mut out = Vec::new();
-    for (title, access) in groups {
-        let lines: Vec<usize> = shown
-            .iter()
-            .copied()
-            .filter(|&i| found[i].access == access)
-            .collect();
+    let mut out = Vec::with_capacity(shown.len() + 4);
+    for (title, lines) in groups {
         if !lines.is_empty() {
             out.push(Row::Group(title, lines.len()));
             out.extend(lines.into_iter().map(Row::Line));
         }
     }
     out
+}
+
+/// The Find panel's filtered lines, their file count and rows: made again only when the found
+/// lines (their generation or count), the filters or the root change, not on each redraw.
+#[derive(Default)]
+pub(super) struct Shown {
+    key: Option<Key>,
+    pub lines: Vec<usize>,
+    pub files: usize,
+    pub rows: Vec<Row>,
+    /// How many times the rows were made (tests count them).
+    #[cfg(test)]
+    pub builds: usize,
+}
+
+#[derive(PartialEq)]
+struct Key {
+    generation: u64,
+    count: usize,
+    filters: (bool, bool, bool),
+    path: String,
+    root: std::path::PathBuf,
+}
+
+impl Shown {
+    /// Brings the rows up to date with `found` (of generation `generation`) under `s`.
+    pub(super) fn update(&mut self, s: &Settings, root: &Path, found: &[FoundLine], generation: u64) {
+        let filters = (s.hide_tests, s.hide_imports, s.hide_xml);
+        if self.key.as_ref().is_some_and(|k| {
+            k.generation == generation
+                && k.count == found.len()
+                && k.filters == filters
+                && k.path == s.usage_path
+                && k.root == root
+        }) {
+            return;
+        }
+        self.lines = apply(s, root, found);
+        let mut files: Vec<&Path> = self.lines.iter().map(|&i| found[i].path.as_path()).collect();
+        files.dedup();
+        self.files = files.len();
+        self.rows = rows(found, &self.lines);
+        self.key = Some(Key {
+            generation,
+            count: found.len(),
+            filters,
+            path: s.usage_path.clone(),
+            root: root.to_path_buf(),
+        });
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
+    }
 }
 
 /// Whether a found line passes the filters. `rel` is its path from the project root.
@@ -229,5 +288,46 @@ mod tests {
         );
         // hidden lines are not counted
         assert_eq!(rows(&found, &[0]), [Row::Group("Read", 1), Row::Line(0)]);
+    }
+
+    #[test]
+    fn find_rows_are_reused_across_redraws() {
+        // r16 #4: 5,000 mixed-access hits, ten frames, then Hide tests
+        use crate::accessors::Access;
+        let kinds = [Some(Access::Read), Some(Access::Write), Some(Access::Both), None];
+        let found: Vec<FoundLine> = (0..5_000)
+            .map(|k| FoundLine {
+                path: if k % 2 == 0 {
+                    format!("/p/app/src/main/kotlin/F{k}.kt")
+                } else {
+                    format!("/p/app/src/test/kotlin/F{k}Test.kt")
+                }
+                .into(),
+                offset: 0,
+                line: 1,
+                text: String::new(),
+                access: kinds[k % 4],
+            })
+            .collect();
+        let mut s = Settings::default();
+        let root = Path::new("/p");
+        let mut shown = Shown::default();
+        for _ in 0..10 {
+            shown.update(&s, root, &found, 1);
+        }
+        assert_eq!(shown.builds, 1, "made once for ten frames");
+        assert_eq!(shown.rows[0], Row::Group("Write", 1_250));
+        s.hide_tests = true;
+        shown.update(&s, root, &found, 1);
+        shown.update(&s, root, &found, 1);
+        assert_eq!(shown.builds, 2, "made again once when a filter changed");
+        // only even lines are left: Read (k % 4 == 0) and Read and write (k % 4 == 2)
+        assert_eq!(
+            shown.rows.iter().filter(|r| matches!(r, Row::Group(..))).collect::<Vec<_>>(),
+            [&Row::Group("Read and write", 1_250), &Row::Group("Read", 1_250)]
+        );
+        assert_eq!((shown.lines.len(), shown.files), (2_500, 2_500));
+        shown.update(&s, root, &found, 2);
+        assert_eq!(shown.builds, 3, "a new search makes them again");
     }
 }

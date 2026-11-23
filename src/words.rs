@@ -425,6 +425,9 @@ struct Shared {
     /// Saves put off because memory was critical (tests wait for them).
     #[cfg(test)]
     deferred: AtomicU64,
+    /// Entries of the queue of files to read looked at by walks of it (tests bound them).
+    #[cfg(test)]
+    queue_scanned: AtomicU64,
 }
 
 #[derive(Default)]
@@ -685,11 +688,15 @@ fn held(t: Instant) {
 
 /// The files still to read: taken from the back, in the order they were queued. A path that
 /// is waiting already stays where it is (it is read as it is on disk when its turn comes), so
-/// a report of it is one hash lookup.
+/// a report of it is one hash lookup. `queued` holds each waiting path with the number of its
+/// entry in `todo`: an entry whose number is not there was cancelled ([`Queue::cancel`]) and is
+/// passed over when its turn comes.
 #[derive(Default)]
 struct Queue {
-    todo: std::collections::VecDeque<PathBuf>,
-    queued: std::collections::HashSet<PathBuf>,
+    todo: std::collections::VecDeque<(u64, PathBuf)>,
+    queued: HashMap<PathBuf, u64>,
+    /// The number the next entry gets.
+    next: u64,
     /// Entries looked at by walks of the whole queue (tests bound it).
     scanned: u64,
 }
@@ -697,19 +704,28 @@ struct Queue {
 impl Queue {
     /// `files` in the order they are to be read.
     fn new(files: Vec<PathBuf>) -> Queue {
-        Queue {
-            queued: files.iter().cloned().collect(),
-            todo: files.into_iter().rev().collect(),
-            scanned: 0,
+        let mut q = Queue::default();
+        for p in files {
+            q.push_front(p);
+        }
+        q
+    }
+
+    /// Puts `p` in to be read after the ones waiting, unless it waits already.
+    fn push_front(&mut self, p: PathBuf) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.queued.entry(p.clone()) {
+            e.insert(self.next);
+            self.todo.push_front((self.next, p));
+            self.next += 1;
         }
     }
 
     fn len(&self) -> usize {
-        self.todo.len()
+        self.queued.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.todo.is_empty()
+        self.queued.is_empty()
     }
 
     fn clear(&mut self) {
@@ -722,27 +738,42 @@ impl Queue {
         paths.sort();
         paths.dedup();
         for p in paths.into_iter().rev() {
-            if self.queued.insert(p.clone()) {
-                self.todo.push_front(p);
-            }
+            self.push_front(p);
         }
     }
 
     /// Takes up to `n` files, the next to read first.
     fn take(&mut self, n: usize) -> Vec<PathBuf> {
-        let n = n.min(self.todo.len());
-        let chunk: Vec<PathBuf> = self.todo.split_off(self.todo.len() - n).into();
-        for p in &chunk {
-            self.queued.remove(p);
+        let mut chunk = Vec::new();
+        while chunk.len() < n
+            && let Some((k, p)) = self.todo.pop_back()
+        {
+            if self.queued.get(&p) == Some(&k) {
+                self.queued.remove(&p);
+                chunk.push(p);
+            }
         }
-        chunk.into_iter().rev().collect()
+        chunk
     }
 
     /// Drops the files `gone` says are gone (a walk of the whole queue).
     fn remove_where(&mut self, gone: impl Fn(&PathBuf) -> bool) {
         self.scanned += self.todo.len() as u64;
-        self.todo.retain(|p| !gone(p));
-        self.queued.retain(|p| !gone(p));
+        self.todo.retain(|(_, p)| !gone(p));
+        self.queued.retain(|p, _| !gone(p));
+    }
+
+    /// Drops the exact `paths` (one hash removal each; their entries are passed over later).
+    fn cancel<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        for p in paths {
+            self.queued.remove(p);
+        }
+        // past twice the waiting files, the cancelled entries are cleared out in one walk
+        if self.todo.len() > 2 * self.queued.len() + 64 {
+            self.scanned += self.todo.len() as u64;
+            let queued = &self.queued;
+            self.todo.retain(|(k, p)| queued.get(p) == Some(k));
+        }
     }
 }
 
@@ -897,13 +928,14 @@ fn run(
                 if root.is_some() {
                     // a file that waits to be read, or to be restored, is not read: gone is gone
                     // (a report of it made again after this comes after)
-                    let gone: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-                    if paths.iter().any(|p| queue.queued.contains(p)) {
-                        queue.remove_where(|p| gone.contains(p));
-                    }
+                    queue.cancel(&paths);
+                    #[cfg(test)]
+                    shared.queue_scanned.store(queue.scanned, Ordering::SeqCst);
                     if let Some((_, files)) = retry.as_mut() {
-                        files.retain(|p| !gone.contains(p));
-                        reported.retain(|p| !gone.contains(p));
+                        for p in &paths {
+                            files.remove(p);
+                            reported.remove(p);
+                        }
                     }
                     let batch: Vec<Batched> = paths.iter().map(|p| (p.as_path(), None)).collect();
                     shared.lock().words.put_batch(&batch);
@@ -1157,25 +1189,47 @@ fn save_copy_within(
 /// How long a saved copy of a project not opened since is kept.
 const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// What a file in the cache folder is: one of our finished copies (`true`), one of our temp files
+/// (`false`), or none of ours (`None`): our names are [`cache_file`]'s (16 hex digits, `-`, the
+/// commit in hex) with `.words`, or `.tmp` and a process id for a copy being written.
+fn cache_kind(name: &str) -> Option<bool> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let (key, head) = stem.split_once('-')?;
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    if key.len() != 16 || !hex(key) || head.len() > 64 || !hex(head) {
+        return None;
+    }
+    match ext {
+        "words" => Some(true),
+        _ => {
+            let pid = ext.strip_prefix("tmp")?;
+            (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(false)
+        }
+    }
+}
+
 /// Removes copies (of any project) not written for [`STALE`], copies left half written by a
-/// crash (`.tmp…` older than a day), and the oldest copies past `cap` bytes in all.
+/// crash (`.tmp…` older than a day), and the oldest copies past `cap` bytes in all. Only regular
+/// files named like ours are touched: anything else in the folder stays.
 fn prune(dir: &Path, now: SystemTime, cap: u64) {
     let mut kept: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        let Some(finished) = cache_kind(&name) else { continue };
         let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
         let time = meta.modified().ok();
         let age = time.and_then(|t| now.duration_since(t).ok());
-        let old = match name.rsplit_once('.') {
-            Some((_, "words")) => age.is_some_and(|a| a > STALE),
-            Some((_, ext)) if ext.starts_with("tmp") => {
-                age.is_some_and(|a| a > Duration::from_secs(24 * 3600))
-            }
-            _ => false,
+        let old = if finished {
+            age.is_some_and(|a| a > STALE)
+        } else {
+            age.is_some_and(|a| a > Duration::from_secs(24 * 3600))
         };
         if old {
             let _ = std::fs::remove_file(e.path());
-        } else if name.ends_with(".words") {
+        } else if finished {
             kept.push((time.unwrap_or(UNIX_EPOCH), meta.len(), e.path()));
         }
     }
@@ -2042,12 +2096,20 @@ mod tests {
         save(&file, Path::new("/p"), "abc", &mut w).unwrap();
         let mut bytes = std::fs::read(&file).unwrap();
         assert!(load(&file).is_some());
-        // the last word id of the file: a flipped bit would drop or change a word
-        let at = bytes.len() - 9;
-        bytes[at] ^= 1;
+        // r16 #6: `alpha` becomes `alphb`, another valid word of the same length in the same
+        // place: only the checksum tells the copy changed
+        let at = bytes.windows(5).position(|w| w == b"alpha").unwrap() + 4;
+        bytes[at] = b'b';
         std::fs::write(&file, &bytes).unwrap();
-        assert!(load(&file).is_none());
+        let changed = load(&file).is_none();
+        reseal(&mut bytes);
+        std::fs::write(&file, &bytes).unwrap();
+        let resealed = load(&file).map(|(_, _, w)| {
+            (w.files_with("alphb").count(), w.files_with("alpha").count())
+        });
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(changed, "the changed copy is not read");
+        assert_eq!(resealed, Some((1, 0)), "with a checksum that fits it reads, as changed");
     }
 
     #[test]
@@ -2116,10 +2178,10 @@ mod tests {
         std::fs::remove_dir_all(&target).unwrap();
         let now = SystemTime::now();
         for (n, days) in [
-            ("old.words", 40),
-            ("new.words", 1),
-            ("a.tmp9", 2),
-            ("b.tmp9", 0),
+            ("000000000000000a-01.words", 40),
+            ("000000000000000b-02.words", 1),
+            ("000000000000000c-03.tmp9", 2),
+            ("000000000000000d-04.tmp9", 0),
         ] {
             let p = dir.join(n);
             std::fs::write(&p, "x").unwrap();
@@ -2132,7 +2194,7 @@ mod tests {
                 .unwrap();
         }
         prune(&dir, now, u64::MAX);
-        assert_eq!(names(&dir), ["b.tmp9", "new.words"]);
+        assert_eq!(names(&dir), ["000000000000000b-02.words", "000000000000000d-04.tmp9"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2228,13 +2290,57 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_unrelated_files_in_the_word_cache_directory() {
+        // r16 #5: a shared cache folder; only files named like ours are removed
+        let dir = std::env::temp_dir().join(format!("dl-words-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let ours_old = "00000000000000aa-0123abcd.words";
+        let ours_tmp = "00000000000000bb-0123abcd.tmp42";
+        let others = [
+            "notes.words",
+            "export.tmp-backup",
+            "readme.tmp",
+            "00000000000000cc-notahex!.words",
+            "0000000000000dd-0123.words",
+            "00000000000000ee-0123.tmp",
+        ];
+        for n in others.iter().chain(&[ours_old, ours_tmp]) {
+            let p = dir.join(n);
+            std::fs::write(&p, "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(40 * 24 * 3600))
+                .unwrap();
+        }
+        // a folder named like a copy is not a file of ours either
+        std::fs::create_dir_all(dir.join("00000000000000ff-01.words")).unwrap();
+        prune(&dir, now, 1);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut want: Vec<String> = others.iter().map(|s| s.to_string()).collect();
+        want.push("00000000000000ff-01.words".into());
+        want.sort();
+        assert_eq!(left, want, "only our stale copy and temp file went");
+    }
+
+    #[test]
     fn saved_copies_past_the_size_cap_go_oldest_first() {
         // review r2 m3
         let dir = std::env::temp_dir().join(format!("dl-words-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now();
-        for (n, hours) in [("a.words", 3), ("b.words", 2), ("c.words", 1)] {
+        let n = |c: char| format!("{}-ab.words", c.to_string().repeat(16));
+        for (n, hours) in [(n('a'), 3), (n('b'), 2), (n('c'), 1)] {
             let p = dir.join(n);
             std::fs::write(&p, vec![0u8; 400]).unwrap();
             let t = now - Duration::from_secs(hours * 3600);
@@ -2253,7 +2359,7 @@ mod tests {
             .collect();
         left.sort();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(left, ["b.words", "c.words"]);
+        assert_eq!(left, [n('b'), n('c')]);
     }
 
     #[test]
@@ -2513,7 +2619,7 @@ mod tests {
         save_copy_within(Some(&dir), root, &shared, project, u64::MAX, u64::MAX);
         let file = cache_file(&dir, root, "");
         let kept = std::fs::read(&file).unwrap();
-        let other = dir.join(format!("{}-zzz.words", project_key(root)));
+        let other = dir.join(format!("{}-fff.words", project_key(root)));
         std::fs::write(&other, b"an older copy").unwrap();
         // the words grow past the budget
         let many: String = (0..200).map(|k| format!("word{k} ")).collect();
@@ -2532,7 +2638,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now();
-        for (n, size, hours) in [("a.words", 60, 3), ("b.words", 60, 2), ("big.words", 300, 1)] {
+        let n = |c: char| format!("{}-ab.words", c.to_string().repeat(16));
+        for (n, size, hours) in [(n('a'), 60, 3), (n('b'), 60, 2), (n('f'), 300, 1)] {
             let p = dir.join(n);
             std::fs::write(&p, vec![0u8; size]).unwrap();
             std::fs::File::options()
@@ -2550,7 +2657,7 @@ mod tests {
             .collect();
         left.sort();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(left, ["a.words", "b.words"]);
+        assert_eq!(left, [n('a'), n('b')]);
     }
 
     #[test]
@@ -2644,29 +2751,43 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_of_many_files_sharing_words_keeps_exact_word_counts() {
-        // r6 #5: 12,000 files that all spell the same 30 words, put in 64 at a time
+    fn batch_replacements_keep_exact_live_word_counts() {
+        // r6 #5, r16 #7: 12,000 files that all spell the same 30 words, put in 64 at a time,
+        // then a batch of them replaced; the counts are checked while the files are in
         let common: Vec<String> = (0..30).map(|k| format!("common{k}")).collect();
         let mut w = Words::default();
         let t = Instant::now();
         let paths: Vec<PathBuf> = (0..12_000).map(|k| PathBuf::from(format!("/p/F{k}.kt"))).collect();
         let uniq: Vec<String> = (0..12_000).map(|k| format!("only{k}")).collect();
-        for (chunk, names) in paths.chunks(64).zip(uniq.chunks(64)) {
+        let put = |w: &mut Words, paths: &[PathBuf], names: &[String]| {
             let words: Vec<Vec<&str>> = names
                 .iter()
                 .map(|n| common.iter().map(String::as_str).chain([n.as_str()]).collect())
                 .collect();
-            let batch: Vec<Batched> = chunk
+            let batch: Vec<Batched> = paths
                 .iter()
                 .zip(&words)
                 .map(|(p, w)| (p.as_path(), Some((None, true, w.as_slice()))))
                 .collect();
             w.put_batch(&batch);
+        };
+        for (chunk, names) in paths.chunks(64).zip(uniq.chunks(64)) {
+            put(&mut w, chunk, names);
         }
         println!("12000 files put in: {:?}", t.elapsed());
+        let count = |w: &Words, n: &str| w.ids.get(n).map_or(0, |&id| w.refs[id as usize]);
+        assert_eq!(w.len(), 12_000);
+        assert_eq!(count(&w, "common7"), 12_000);
+        assert_eq!((count(&w, "only0"), count(&w, "only11999")), (1, 1));
+        // the first 64 files are put in again with other own words: shared counts stay
+        let again: Vec<String> = (0..64).map(|k| format!("again{k}")).collect();
+        put(&mut w, &paths[..64], &again);
+        assert_eq!(w.len(), 12_000);
+        assert_eq!(count(&w, "common7"), 12_000, "a replaced file is counted once");
+        assert_eq!((count(&w, "only0"), count(&w, "only63")), (0, 0), "the old words left");
+        assert_eq!((count(&w, "again0"), count(&w, "only64")), (1, 1));
         let ids = w.ids_of(&["common7".to_string()]);
         let stamp: Stamp = (1, None, [0; 3]);
-        assert_eq!(w.len(), 12_000);
         assert_eq!(w.spells(&paths[5], &stamp, &ids), None, "no stamp: read again");
         // everything out again: no word is left spelled
         let out: Vec<Batched> = paths.iter().map(|p| (p.as_path(), None)).collect();
@@ -2693,6 +2814,55 @@ mod tests {
         let read = w.lock().read;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read, 0, "nothing was read");
+    }
+
+    #[test]
+    fn exact_pending_deletions_do_not_walk_the_queue() {
+        // r16 #3: 5,000 files wait (paused); 1,000 of them are deleted, one report each
+        let (dir, files) = old_files("exact-gone", 1);
+        let critical = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = critical.clone();
+        let w = WordIndex::new(None, Arc::new(move || c.load(Ordering::SeqCst)));
+        w.open(&dir, files);
+        wait(&w, |p| matches!(p, Progress::Paused { .. }));
+        let waiting: Vec<PathBuf> = (0..5_000).map(|k| dir.join(format!("N{k}.kt"))).collect();
+        w.changed(waiting.clone());
+        for p in waiting.iter().step_by(5) {
+            w.gone_files(vec![p.clone()]);
+        }
+        w.barrier();
+        let scanned = w.shared.queue_scanned.load(Ordering::SeqCst);
+        critical.store(false, Ordering::SeqCst);
+        wait(&w, |p| *p == Progress::Ready);
+        let read = w.lock().read;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scanned, 0, "no walk of the queue");
+        assert_eq!(read, 4_001, "the deleted files are not read, the rest once");
+    }
+
+    #[test]
+    fn a_cancelled_file_is_passed_over_and_a_new_report_of_it_reads_it_once() {
+        // r16 #3: the queue drops exact paths by hash and skips their entries later
+        let paths: Vec<PathBuf> = (0..5_000).map(|k| PathBuf::from(format!("/p/N{k}.kt"))).collect();
+        let mut q = Queue::new(paths.clone());
+        for p in paths.iter().step_by(5) {
+            q.cancel([p]);
+        }
+        assert_eq!(q.scanned, 0, "no walk of the queue");
+        assert_eq!(q.len(), 4_000);
+        q.report(vec![paths[0].clone()]);
+        assert_eq!(q.len(), 4_001);
+        let all = q.take(10_000);
+        assert!(q.is_empty());
+        // the one reported again goes after the waiting ones, like any new report
+        let want: Vec<PathBuf> = paths
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| k % 5 != 0)
+            .map(|(_, p)| p.clone())
+            .chain([paths[0].clone()])
+            .collect();
+        assert_eq!(all, want, "in order, each once");
     }
 
     #[test]
@@ -3146,7 +3316,7 @@ mod tests {
         let (_, _, back) = load(&file).unwrap();
         let snap = back.snapshot();
         let first_cost = snap.decoded_cost(root, "", kept.len());
-        let sibling = dir.join(format!("{}-zzz.words", project_key(root)));
+        let sibling = dir.join(format!("{}-fff.words", project_key(root)));
         std::fs::write(&sibling, b"a sibling copy").unwrap();
         // the words grow: the copy fits the encoded limit but not what it costs to read back
         let many: String = (0..300).map(|k| format!("word{k} ")).collect();
@@ -3188,32 +3358,38 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_met_with_many_ids_in_one_pass_over_both() {
-        // r12 #4: 600 spellings, 400 files; operations counted, not timed
+    fn many_ids_with_no_overlap_or_only_a_late_match_use_a_linear_merge() {
+        // r12 #4, r16 #7: 600 asked-for ids no file shares but for the last one, 400 files of
+        // 100 other words each; operations counted, not timed
         let mut w = Words::default();
+        let st: Stamp = (1, None, [0; 3]);
         let spellings: Vec<String> = (0..600).map(|k| format!("name{k}")).collect();
+        // the asked-for names take the lowest ids; every file's own words come after them
+        w.set(Path::new("/p/Names.kt"), Some(st), true, &spellings.join(" "));
+        let ids = w.ids_of(&spellings);
+        assert_eq!(ids.len(), 600);
+        let late = w.names[*ids.last().unwrap() as usize].to_string();
         for k in 0..400 {
-            let text: String = (0..100).map(|j| format!("other{k}x{j} ")).collect();
-            w.set(
-                Path::new(&format!("/p/F{k}.kt")),
-                Some((1, None, [0; 3])),
-                true,
-                &(text + &spellings[..300].join(" ")),
-            );
+            let mut text: String = (0..100).map(|j| format!("other{k}x{j} ")).collect();
+            if k % 2 == 0 {
+                text.push_str(&late);
+            }
+            w.set(Path::new(&format!("/p/F{k}.kt")), Some(st), true, &text);
         }
         SHARE_STEPS.with(|n| n.set(0));
-        let ids = w.ids_of(&spellings);
         let mut hits = 0;
+        let mut misses = 0;
         for k in 0..400 {
-            let st = (1, None, [0; 3]);
-            if w.spells(Path::new(&format!("/p/F{k}.kt")), &st, &ids) == Some(true) {
-                hits += 1;
+            match w.spells(Path::new(&format!("/p/F{k}.kt")), &st, &ids) {
+                Some(true) => hits += 1,
+                Some(false) => misses += 1,
+                None => {}
             }
         }
         let steps = SHARE_STEPS.with(|n| n.get());
-        assert_eq!(hits, 400, "each file spells some of them");
-        // one pass over a file's words and the ids: far under 400 files × 300 ids × a search each
-        assert!(steps <= 400 * (400 + 300), "{steps} steps");
+        assert_eq!((hits, misses), (200, 200), "the late match is found, no false one");
+        // one pass over both per file: at most words + ids steps, far under a search per id
+        assert!(steps <= 400 * (101 + 600), "{steps} steps");
     }
 
     #[test]

@@ -1776,7 +1776,7 @@ mod tests {
         let (dir, repo, gh) = checkout_fixture(
             "co",
             12,
-            "case \"$3\" in\n  7) [ \"$GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED\" = '0 1' ] || { echo 'fatal: would prompt' >&2; exit 1; }; git checkout -q -b pr-7;;\n  8) echo 'From github.com:x/y' >&2; echo 'failed to run git: fatal: no ref pull/8' >&2; exit 1;;\n  10) ( sleep 8; touch \"$0.late\" ) & wait;;\n  11) printf 'error: %05000d\\n' 0 >&2; exit 1;;\n  *) echo 'please run:  gh auth login' >&2; exit 4;;\nesac\n",
+            "case \"$3\" in\n  7) [ \"$GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED\" = '0 1' ] || { echo 'fatal: would prompt' >&2; exit 1; }; git checkout -q -b pr-7;;\n  8) echo 'From github.com:x/y' >&2; echo 'failed to run git: fatal: no ref pull/8' >&2; exit 1;;\n  10) sh -c 'echo $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1.child\"; exec sleep 30' sh \"$0\" & while [ ! -f \"$0.child\" ]; do sleep 0.05; done; wait;;\n  11) printf 'error: %05000d\\n' 0 >&2; exit 1;;\n  *) echo 'please run:  gh auth login' >&2; exit 4;;\nesac\n",
         );
         let g = |args: &[&str]| run(&repo, args).unwrap();
         let gh = gh.as_os_str();
@@ -1805,32 +1805,39 @@ mod tests {
         let long = checkout_pr(&repo, 11, gh, TIMEOUT, &Ctl::default()).unwrap_err();
         assert_eq!(long.chars().count(), MAX_ERROR_CHARS + 1, "{long}");
         assert!(long.starts_with("error: 0000") && long.ends_with('…'));
-        // a gh that hangs is stopped after the timeout, with the git it started
+        // a gh that hangs is stopped after the timeout, with the process it started: the child
+        // (a `sleep 30`) writes its pid once it runs, and gh waits for that before it hangs
         let t = std::time::Instant::now();
         let err = checkout_pr(
             &repo,
             10,
             gh,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             &Ctl::default(),
         )
         .unwrap_err();
+        let elapsed = t.elapsed();
         assert_eq!(
             err,
             "Check out timed out; the working tree may be part-switched: run git status"
         );
-        // stopped at the timeout, not when gh would have ended by itself (8 s): the bound is
-        // wide enough for a busy machine
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(6),
-            "{:?}",
-            t.elapsed()
-        );
-        // the background `sleep 8` would touch its file by now, had the group lived
-        std::thread::sleep(
-            std::time::Duration::from_millis(8500).saturating_sub(t.elapsed()),
-        );
-        assert!(!dir.join("gh.late").exists(), "the whole group was killed");
+        // stopped at the timeout, not when the child would have ended by itself (30 s)
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+        let child: i32 = std::fs::read_to_string(dir.join("gh.child"))
+            .expect("the child ran before the timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        // the child is gone (an orphan is reaped by launchd/init a moment later)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unsafe { libc::kill(child, 0) } == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let alive = unsafe { libc::kill(child, 0) } == 0;
+        if alive {
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        assert!(!alive, "the whole group was killed, the child too");
         assert_eq!(branch(&repo).as_deref(), Some("main"));
         // changed tracked files: refused, nothing switches, up to 10 files listed
         std::fs::write(repo.join("F0.kt"), "b\n").unwrap();
