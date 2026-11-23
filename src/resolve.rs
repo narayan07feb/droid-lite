@@ -1786,11 +1786,12 @@ impl<'a> Resolver<'a> {
                     d.name == name
                         && !d.kind.is_type()
                         && !(Self::is_java(&c) && d.has_modifier("static"))
-                        // a private Java field is none of Kotlin's: it hides no accessor
+                        // a Java field Kotlin cannot see here (private, or package-private
+                        // from another package) is none of Kotlin's: it hides no accessor
                         && !(Self::is_java(&c)
                             && d.kind != Kind::Fun
-                            && d.has_modifier("private")
-                            && !self.c.java_site.get())
+                            && !self.c.java_site.get()
+                            && !self.java_member_reaches(&c, d, Some(t)))
                 })
                 .cloned()
                 .collect();
@@ -1915,6 +1916,7 @@ impl<'a> Resolver<'a> {
         recv: &Ty,
     ) -> Vec<(bool, DeclRef)> {
         let mut out: Vec<(bool, DeclRef)> = Vec::new();
+        let mut hidden_get = false;
         if self.c.no_accessors.get() {
             return Vec::new();
         }
@@ -1931,8 +1933,18 @@ impl<'a> Resolver<'a> {
                     }
                     let Some((f, i)) = self.decl(r) else { continue };
                     if self.java_property_for(&f, i, Some(name)).is_some_and(|(p, _)| p == name) {
+                        // an accessor the use cannot call makes no property there: an
+                        // extension of that name may still apply
+                        if !self.java_member_reaches(c, m, Some(recv)) {
+                            hidden_get |= role != Role::Set;
+                            continue;
+                        }
                         out.push((role == Role::Set, r.clone()));
                     }
+                }
+                // a setter alone is no property: Kotlin needs the getter
+                if hidden_get && out.iter().all(|(set, _)| *set) {
+                    return Vec::new();
                 }
             }
             // Java sees a Kotlin property's accessors; Kotlin does not
@@ -1973,6 +1985,27 @@ impl<'a> Resolver<'a> {
         }
         out.sort_by_key(|(set, _)| *set);
         out
+    }
+
+    /// Whether the use being resolved, on a value of type `recv` (unknown: `None`), may call the
+    /// Java member `d` of class `c`: a public one or an interface's, a package-private one from
+    /// the package of `c` only, a protected one as [`Resolver::protected_reaches`] says.
+    fn java_member_reaches(&self, c: &DeclRef, d: &Decl, recv: Option<&Ty>) -> bool {
+        let Some((cf, ci)) = self.decl(c) else { return true };
+        if d.has_modifier("public") || cf.syms.decls[ci].kind == Kind::Interface {
+            return true;
+        }
+        if d.has_modifier("private") {
+            return false;
+        }
+        let site = self.c.use_site.borrow().clone();
+        let Some(site) = site.and_then(|(p, _)| self.file(&p)) else {
+            return true;
+        };
+        if site.syms.package == cf.syms.package {
+            return true;
+        }
+        d.has_modifier("protected") && recv.is_none_or(|t| self.protected_reaches(c, t))
     }
 
     /// Whether the Java use being resolved, on a value of type `recv`, may call a protected
@@ -2016,6 +2049,7 @@ impl<'a> Resolver<'a> {
                     && let Some((prop, role)) = self.java_property(&g, gi)
                     && prop == name
                     && let Some(c) = self.class_of(&g, &g.syms.decls[gi])
+                    && self.java_member_reaches(&c, &g.syms.decls[gi], None)
                 {
                     found.push((role == Role::Set, r, c));
                 }
@@ -3366,8 +3400,7 @@ impl<'a> Resolver<'a> {
         // what the use site is (a Kotlin property's Java names count only from Java), for this
         // token: one in another file read on the way sets its own
         let outer = self.c.java_site.replace(f.java);
-        let site = f.java.then(|| (f.path.clone(), f.start(i)));
-        let was = self.c.use_site.replace(site);
+        let was = self.c.use_site.replace(Some((f.path.clone(), f.start(i))));
         let r = self.resolve_tok_at(f, i);
         self.c.use_site.replace(was);
         self.c.java_site.set(outer);
@@ -9266,5 +9299,46 @@ class Use {
         ]);
         let r = Resolver::new(&i, &t);
         assert_eq!(at(&r, "/p/X.kt", "url", 2), "/p/X.kt:2");
+    }
+
+    // ---------------------------------------------------------------- review r16
+
+    #[test]
+    fn goto_uses_kotlin_extension_when_java_getter_is_package_private() {
+        // kotlinc makes no synthetic property of an accessor the use cannot call: a Kotlin
+        // extension in another package applies instead; the same package keeps the getter
+        let (i, t) = project(&[
+            (
+                "/p/a/Prefs.java",
+                "package a;\npublic class Prefs {\n    String getTitle() { return null; }\n    String note;\n    protected String getLabel() { return null; }\n    public void setTitle(String t) {}\n    String getHint() { return null; }\n}\n",
+            ),
+            (
+                "/p/b/PrefsExtensions.kt",
+                "package b\nimport a.Prefs\nval Prefs.title: String get() = \"Default\"\nval Prefs.note: String get() = \"n\"\nval Prefs.label: String get() = \"l\"\n",
+            ),
+            (
+                "/p/b/Use.kt",
+                "package b\nimport a.Prefs\nfun f(p: Prefs) = p.title + p.note + p.label\nclass Sub : Prefs() {\n    fun g() = this.label\n}\n",
+            ),
+            ("/p/a/Same.kt", "package a\nfun f(p: Prefs) = p.title + p.note\n"),
+            (
+                "/p/b/Write.kt",
+                "package b\nimport a.Prefs\nfun w(p: Prefs) {\n    p.title = \"x\"\n}\nclass T {\n    val q = make()\n    fun f() = q.title\n    fun h() = q.hint\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/b/Use.kt", "title", 1), "/p/b/PrefsExtensions.kt:3");
+        assert_eq!(at(&r, "/p/b/Use.kt", "note", 1), "/p/b/PrefsExtensions.kt:4", "a field");
+        assert_eq!(at(&r, "/p/b/Use.kt", "label", 1), "/p/b/PrefsExtensions.kt:5");
+        assert_eq!(at(&r, "/p/b/Use.kt", "label", 2), "/p/a/Prefs.java:5", "a subclass: protected");
+        assert_eq!(at(&r, "/p/a/Same.kt", "title", 1), "/p/a/Prefs.java:3", "same package");
+        assert_eq!(at(&r, "/p/a/Same.kt", "note", 1), "/p/a/Prefs.java:4");
+        assert_eq!(at(&r, "/p/b/Write.kt", "title", 1), "/p/b/PrefsExtensions.kt:3", "a setter alone");
+        assert_eq!(at(&r, "/p/b/Write.kt", "title", 2), "/p/b/PrefsExtensions.kt:3", "an unknown receiver");
+        assert_eq!(at(&r, "/p/b/Write.kt", "hint", 1), "-", "an unknown receiver, no extension");
+        assert_eq!(
+            usages_of(&r, "/p/a/Prefs.java", "getTitle", 3, &["/p/b/Use.kt", "/p/a/Same.kt"]),
+            ["/p/a/Same.kt:2"]
+        );
     }
 }
