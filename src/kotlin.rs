@@ -43,6 +43,10 @@ pub struct Param {
     pub has_default: bool,
     /// `Some(true)` for a `var` constructor parameter, `Some(false)` for `val`.
     pub mutable: Option<bool>,
+    /// A Kotlin `vararg` parameter, or a Java `T...` one.
+    pub vararg: bool,
+    /// Byte offset of the name (fits the padding after the three flags: no extra memory).
+    pub offset: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -225,7 +229,7 @@ impl<'a> Scanner<'a> {
             if depth == 0
                 && (w == "}"
                     || w == ";"
-                    || (self.newline_before(j) && self.starts_decl(j) && !self.is(j, "object")))
+                    || (self.newline_before(j) && self.starts_decl(j) && !self.object_expr(j)))
             {
                 return j;
             }
@@ -237,6 +241,19 @@ impl<'a> Scanner<'a> {
             j += 1;
         }
         j
+    }
+    /// `object` at token `j` starts an object expression (`object : Runnable {`, `object {`),
+    /// not a declaration: only a declaration has a name after it. kotlinc 2.1.20 on
+    /// ```text
+    /// val limit = 1
+    /// object Dimens { val x = "Dimens.x" }
+    /// val r =
+    ///     object : Runnable { override fun run() { println("anonymous run") } }
+    /// fun main() { println(Dimens.x); println(limit); r.run() }
+    /// ```
+    /// prints Dimens.x, 1, anonymous run.
+    fn object_expr(&self, j: usize) -> bool {
+        self.is(j, "object") && !self.is_name(j + 1)
     }
     fn dotted(&mut self) -> String {
         let mut s = String::new();
@@ -295,6 +312,7 @@ impl<'a> Scanner<'a> {
                 match self.text(m) {
                     "val" => p.mutable = Some(false),
                     "var" => p.mutable = Some(true),
+                    "vararg" => p.vararg = true,
                     _ => {}
                 }
                 if self.kind(m) == Some(Tok::Annotation) && self.is(m + 1, "(") {
@@ -305,6 +323,7 @@ impl<'a> Scanner<'a> {
             }
             if self.is_name(m) {
                 p.name = self.text(m).trim_matches('`').to_string();
+                p.offset = self.t[m].range.start as u32;
                 let eq = (m..k).find(|&q| self.is(q, "=") && !self.is(q + 1, ">"));
                 if self.is(m + 1, ":") {
                     p.ty = self.join(m + 2, eq.unwrap_or(k));
@@ -409,14 +428,17 @@ pub fn scan(src: &str) -> FileSyms {
                     s.i = s.skip_balanced(s.i);
                 }
                 // `private constructor(` / `@Inject constructor(` on the header line
-                while !s.newline_before(s.i)
+                // also on the next line: `class Vm\n@Inject constructor(`
+                let ctor_ahead = (s.i..s.i + 3).any(|k| s.is(k, "constructor"));
+                while (!s.newline_before(s.i) || ctor_ahead)
                     && (s.kind(s.i) == Some(Tok::Annotation)
                         || MODIFIERS.contains(&s.text(s.i))
                         || s.is(s.i, "constructor"))
                 {
-                    // Hilt / Dagger: `@Inject constructor` marks the class as injectable
-                    if s.text(s.i) == "@Inject" {
-                        annotations.push("Inject".into());
+                    // Hilt / Dagger: `@Inject constructor` marks the class as injectable,
+                    // `@AssistedInject constructor` as built by its factory
+                    if matches!(s.text(s.i), "@Inject" | "@AssistedInject") {
+                        annotations.push(s.text(s.i)[1..].into());
                     }
                     s.i += 1; // private constructor / @Inject constructor
                 }
@@ -436,7 +458,7 @@ pub fn scan(src: &str) -> FileSyms {
                         name: p.name.clone(),
                         kind: Kind::Property,
                         container: Some(name.as_str().into()),
-                        offset,
+                        offset: p.offset as usize,
                         annotations: Vec::new(),
                         modifiers: Vec::new(),
                         params: Vec::new(),
@@ -709,6 +731,260 @@ pub fn scan(src: &str) -> FileSyms {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many files this thread scanned (tests: where and when scans happen).
+    pub static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Declarations of a file by its language: a Java file also gets its fields, methods and
+/// `@Inject` constructors (the Kotlin scanner finds only its classes).
+pub fn scan_file(path: &std::path::Path, src: &str) -> FileSyms {
+    #[cfg(test)]
+    SCANS.with(|n| n.set(n.get() + 1));
+    let mut f = scan(src);
+    if path.extension().is_some_and(|e| e == "java") {
+        java_members(src, &mut f);
+    }
+    f
+}
+
+const JAVA_MODIFIERS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "abstract",
+    "synchronized",
+    "native",
+    "transient",
+    "volatile",
+    "default",
+    "strictfp",
+];
+
+/// Fields, methods and `@Inject` constructors directly inside Java class bodies.
+fn java_members(src: &str, out: &mut FileSyms) {
+    let t: Vec<Token> = lex(src)
+        .into_iter()
+        .filter(|t| t.kind != Tok::Comment)
+        .collect();
+    let s = Scanner { src, t, i: 0 };
+    // Some(class) for a class body, None for any other block
+    let mut frames: Vec<Option<String>> = Vec::new();
+    let mut header: Option<String> = None;
+    let mut start = true;
+    let mut i = 0;
+    let mut found = Vec::new();
+    while i < s.t.len() {
+        let w = s.text(i);
+        match w {
+            "{" => {
+                frames.push(header.take());
+                start = true;
+                i += 1;
+                continue;
+            }
+            "}" | ";" => {
+                if w == "}" {
+                    frames.pop();
+                }
+                start = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(w, "class" | "interface" | "enum")
+            && s.kind(i + 1) == Some(Tok::Ident)
+            && (i == 0 || !s.is(i - 1, "."))
+        {
+            header = Some(s.text(i + 1).to_string());
+            i += 2;
+            continue;
+        }
+        let class = match frames.last() {
+            Some(Some(c)) if header.is_none() && start => c.clone(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        start = false;
+        let (mut annotations, mut modifiers): (Vec<Atom>, Vec<Atom>) = (Vec::new(), Vec::new());
+        let mut j = i;
+        loop {
+            if s.kind(j) == Some(Tok::Annotation) {
+                let a = s.text(j).trim_start_matches('@');
+                annotations.push(a.rsplit('.').next().unwrap_or(a).into());
+                j += 1;
+                if s.is(j, "(") {
+                    j = s.skip_balanced(j);
+                }
+            } else if JAVA_MODIFIERS.contains(&s.text(j)) {
+                modifiers.push(s.text(j).into());
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(s.text(j), "class" | "interface" | "enum") {
+            i = j;
+            start = true;
+            continue;
+        }
+        if s.is(j, "<") {
+            j = s.skip_balanced(j);
+        }
+        // a constructor: `Name(`
+        if s.text(j) == class && s.is(j + 1, "(") {
+            let params = java_params(&s, j + 1);
+            let inject = annotations
+                .iter()
+                .find(|a| matches!(&***a, "Inject" | "AssistedInject"));
+            if let Some(a) = inject
+                && let Some(c) = out
+                    .decls
+                    .iter_mut()
+                    .rfind(|d| d.kind.is_type() && d.name == class && d.offset < s.t[j].range.start)
+            {
+                c.annotations.push(a.clone());
+                c.params = params;
+            }
+            i = j + 1;
+            continue;
+        }
+        if !matches!(s.kind(j), Some(Tok::Ident | Tok::Keyword)) {
+            i = j.max(i + 1);
+            continue;
+        }
+        // the type: `a.b.C<D>[]` or `int...`
+        let ty_start = j;
+        j += 1;
+        while s.is(j, ".") && s.kind(j + 1) == Some(Tok::Ident) {
+            j += 2;
+        }
+        if s.is(j, "<") {
+            j = s.skip_balanced(j);
+        }
+        while s.is(j, "[") && s.is(j + 1, "]") {
+            j += 2;
+        }
+        // a Kotlin-only keyword (`value`, `data`, `open`…) is a plain name in Java
+        if !matches!(s.kind(j), Some(Tok::Ident | Tok::Keyword)) {
+            i = j.max(i + 1);
+            continue;
+        }
+        let ty = s.join(ty_start, j);
+        let name_at = j;
+        let mut decl = Decl {
+            name: s.text(j).to_string(),
+            kind: Kind::Property,
+            container: Some(class.as_str().into()),
+            offset: s.t[j].range.start,
+            annotations,
+            modifiers,
+            params: Vec::new(),
+            ty,
+            mutable: false,
+            body: None,
+            supers: Vec::new(),
+        };
+        if s.is(j + 1, "(") {
+            decl.kind = Kind::Fun;
+            decl.params = java_params(&s, j + 1);
+            let mut k = s.skip_balanced(j + 1);
+            while k < s.t.len() && !s.is(k, "{") && !s.is(k, ";") {
+                k += 1;
+            }
+            if s.is(k, "{") {
+                let a = s.t[k].range.start;
+                k = s.skip_balanced(k);
+                decl.body = Some(a..s.t[k - 1].range.end);
+            }
+            found.push(decl);
+            i = k;
+            start = true;
+            continue;
+        }
+        if !matches!(s.text(j + 1), "=" | ";" | ",") {
+            i = name_at + 1;
+            continue;
+        }
+        decl.mutable = !decl.has_modifier("final");
+        // more declarators of the same type (`int a, b;`), up to the `;`
+        let mut k = j + 1;
+        let mut depth = 0;
+        let mut extra = Vec::new();
+        while k < s.t.len() {
+            match s.text(k) {
+                "(" | "{" | "[" => depth += 1,
+                ")" | "}" | "]" => depth -= 1,
+                ";" if depth == 0 => break,
+                "," if depth == 0 && s.kind(k + 1) == Some(Tok::Ident) && !s.is(k + 2, "(") => {
+                    extra.push(k + 1)
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        for e in extra {
+            let mut d = decl.clone();
+            d.name = s.text(e).to_string();
+            d.offset = s.t[e].range.start;
+            found.push(d);
+        }
+        found.push(decl);
+        i = k;
+    }
+    out.decls.extend(found);
+    out.decls.sort_by_key(|d| d.offset);
+}
+
+/// Parameters of a Java method whose `(` is at `open`: `final @A Type<X> name`.
+fn java_params(s: &Scanner, open: usize) -> Vec<Param> {
+    let end = s.skip_balanced(open);
+    let mut out = Vec::new();
+    let mut j = open + 1;
+    while j + 1 < end {
+        let mut k = j;
+        let mut depth = 0;
+        while k + 1 < end {
+            match s.text(k) {
+                "(" | "<" | "[" => depth += 1,
+                ")" | ">" | "]" => depth -= 1,
+                "," if depth == 0 => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        let mut a = j;
+        while a < k && (s.kind(a) == Some(Tok::Annotation) || s.is(a, "final")) {
+            a = if s.kind(a) == Some(Tok::Annotation) && s.is(a + 1, "(") {
+                s.skip_balanced(a + 1)
+            } else {
+                a + 1
+            };
+        }
+        let last = k.saturating_sub(1);
+        // a Kotlin-only keyword (`value`, `data`, `open`…) is a plain name in Java
+        if last > a && matches!(s.kind(last), Some(Tok::Ident | Tok::Keyword)) {
+            let ty = s.join(a, last);
+            out.push(Param {
+                name: s.text(last).to_string(),
+                vararg: ty.contains("..."),
+                ty: ty.replace(" ...", "...").replace("...", "[]"),
+                has_default: false,
+                mutable: None,
+                offset: s.t[last].range.start as u32,
+            });
+        }
+        j = k + 1;
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -818,7 +1094,9 @@ typealias Users = List<User>
                 name: "modifier".into(),
                 ty: "Modifier".into(),
                 has_default: true,
-                mutable: None
+                mutable: None,
+                vararg: false,
+                offset: SAMPLE.find("modifier: Modifier").unwrap() as u32,
             }
         );
         assert_eq!(card.params[2].ty, "() -> Unit");
@@ -873,6 +1151,19 @@ typealias Users = List<User>
     }
 
     #[test]
+    fn java_members_named_like_kotlin_keywords_are_kept() {
+        let syms = scan_file(
+            std::path::Path::new("R.java"),
+            "package a;\n\nclass R {\n    public int value(int value) { return value; }\n    String data;\n}\n",
+        );
+        let names: Vec<&str> = syms.decls.iter().map(|d| d.name.as_str()).collect();
+        assert!(
+            names.contains(&"value") && names.contains(&"data"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
     fn java_classes_are_found() {
         let f = scan(
             "package a.b;\nimport x.Y;\npublic final class Foo extends Bar implements Baz {\n  void run() {}\n  static class Inner {}\n}\n",
@@ -880,6 +1171,16 @@ typealias Users = List<User>
         assert_eq!(f.package, "a.b");
         assert_eq!(find(&f, "Foo").kind, Kind::Class);
         assert_eq!(find(&f, "Inner").container.as_deref(), Some("Foo"));
+    }
+
+    #[test]
+    fn a_named_object_after_a_property_initializer_is_a_declaration_like_kotlinc() {
+        let f = scan(
+            "val limit = 1\nobject Dimens {\n    val x = 1\n}\nval r =\n    object : Runnable { override fun run() {} }\nfun g() = 1\n",
+        );
+        let names: Vec<_> = f.decls.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["limit", "Dimens", "x", "r", "g"]);
+        assert_eq!(find(&f, "x").container.as_deref(), Some("Dimens"));
     }
 
     #[test]

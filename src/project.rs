@@ -3,6 +3,23 @@
 use crate::lexer::{Tok, lex};
 use std::path::{Path, PathBuf};
 
+/// What tells a file's content changed without reading it: its size, modification time and,
+/// on unix, inode and change time. A same-size edit that keeps the modification time (one
+/// restored by a tool, or within one tick of a coarse clock) still moves the change time, and a
+/// file saved by rename gets another inode.
+pub type Stamp = (u64, Option<std::time::SystemTime>, [i64; 3]);
+
+pub fn stamp(m: &std::fs::Metadata) -> Stamp {
+    #[cfg(unix)]
+    let more = {
+        use std::os::unix::fs::MetadataExt;
+        [m.ino() as i64, m.ctime(), m.ctime_nsec()]
+    };
+    #[cfg(not(unix))]
+    let more = [0; 3];
+    (m.len(), m.modified().ok(), more)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     /// Gradle path, e.g. `:feature:home`. The root project is `:`.
@@ -36,6 +53,98 @@ const EXTENSIONS: &[&str] = &[
     "txt",
     "stability",
 ];
+
+/// Folder names the file list leaves out: build output, tool folders, and every hidden name (one
+/// starting with '.', e.g. `.gradle`, `.idea`, `.git`, `.cxx`, `.kotlin`). `open`, `accepts` and
+/// `droid-lite serve` share it; the VS Code extension mirrors it.
+pub const SKIPPED_NAMES: [&str; 2] = ["build", "node_modules"];
+
+/// Whether a file or folder name is left out of the file list (see [`SKIPPED_NAMES`]).
+pub fn skipped_name(name: &str) -> bool {
+    name.starts_with('.') || SKIPPED_NAMES.contains(&name)
+}
+
+/// Whether a path relative to the project root is left out: any part of it is a skipped name.
+pub fn skipped(rel: &Path) -> bool {
+    rel.components().any(|c| match c {
+        std::path::Component::Normal(n) => skipped_name(&n.to_string_lossy()),
+        _ => false,
+    })
+}
+
+/// Every file under `dir` (the project root, or a folder created, moved or renamed in it) that is
+/// not left out by [`skipped_name`] or `.gitignore`. `dir` itself is not checked.
+pub fn walk(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    ignore::WalkBuilder::new(dir)
+        .hidden(true)
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(skipped_name))
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| e.into_path())
+}
+
+/// Whether a file under `root` that appeared later belongs in the file list by its name alone (the
+/// same rules as [`Project::open`]: no skipped folder on its way, a listed extension). See
+/// [`git_ignored`] for the `.gitignore` half of the walk's rules.
+pub fn accepts_in(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        !skipped(rel)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| EXTENSIONS.contains(&e))
+    })
+}
+
+/// Whether [`walk`] from `root` leaves `path` (a file or folder under it) out by an ignore file:
+/// `.ignore`, and in a git repository `.gitignore` of each folder from `root` down (the deepest
+/// match wins), `.git/info/exclude` and the global gitignore. A part of its path left out leaves it
+/// out too, as the walk never enters that folder.
+pub fn git_ignored(root: &Path, path: &Path) -> bool {
+    use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let in_git = root.ancestors().any(|a| a.join(".git").exists());
+    let load = |base: &Path, file: &Path| -> Option<Gitignore> {
+        if !file.is_file() {
+            return None;
+        }
+        let mut b = GitignoreBuilder::new(base);
+        b.add(file);
+        b.build().ok()
+    };
+    // lowest first: the global gitignore, then the repository's exclude file
+    let mut last: Vec<Gitignore> = Vec::new();
+    if in_git {
+        last.push(Gitignore::global().0);
+        last.extend(load(root, &root.join(".git/info/exclude")));
+    }
+    let (mut ignores, mut gitignores): (Vec<Gitignore>, Vec<Gitignore>) = (Vec::new(), Vec::new());
+    let parts: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for (i, c) in parts.iter().enumerate() {
+        ignores.extend(load(&cur, &cur.join(".ignore")));
+        if in_git {
+            gitignores.extend(load(&cur, &cur.join(".gitignore")));
+        }
+        cur.push(c);
+        let is_dir = i + 1 < parts.len() || cur.is_dir();
+        // as the walk ranks them: `.ignore` over `.gitignore` over exclude over global, the deepest first
+        let verdict = ignores
+            .iter()
+            .rev()
+            .chain(gitignores.iter().rev())
+            .chain(last.iter().rev())
+            .map(|g| g.matched(&cur, is_dir))
+            .find(|m| !m.is_none());
+        if verdict.is_some_and(|m| m.is_ignore()) {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn is_code(path: &Path) -> bool {
     matches!(
@@ -81,18 +190,7 @@ impl Project {
                 },
             );
         }
-        let mut files: Vec<PathBuf> = ignore::WalkBuilder::new(&root)
-            .hidden(true)
-            .filter_entry(|e| {
-                !matches!(
-                    e.file_name().to_str(),
-                    Some("build" | ".gradle" | ".idea" | "node_modules" | ".cxx")
-                )
-            })
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(|e| e.into_path())
+        let mut files: Vec<PathBuf> = walk(&root)
             .filter(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
@@ -123,16 +221,7 @@ impl Project {
 
     /// Whether a file that appeared later belongs in the file list (same rules as `open`).
     pub fn accepts(&self, path: &Path) -> bool {
-        path.strip_prefix(&self.root).is_ok_and(|rel| {
-            !crate::watch::ignored(rel)
-                && !rel
-                    .components()
-                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| EXTENSIONS.contains(&e))
-        })
+        accepts_in(&self.root, path)
     }
 
     pub fn gradlew(&self) -> PathBuf {

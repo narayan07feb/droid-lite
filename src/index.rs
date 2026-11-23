@@ -1,25 +1,467 @@
 //! Project-wide symbol index: declarations of every Kotlin/Java file, fuzzy search, definitions, completion.
 
-use crate::kotlin::{Atom, Decl, FileSyms, Kind, scan};
+use crate::kotlin::{Atom, Decl, FileSyms, Kind, scan_file};
 use crate::project::is_code;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Index {
-    pub files: HashMap<PathBuf, FileSyms>,
-    /// Files that declare each name, for lookups that do not scan every declaration.
-    by_name: HashMap<String, Vec<Arc<Path>>>,
+    /// Each file's symbols, shared with the tab that read them (no copy per typing pause).
+    pub files: HashMap<PathBuf, Arc<FileSyms>>,
+    /// Each name's declarations (file and place in its list), so a lookup never scans a file's
+    /// other declarations (lenses of a file with 20k declarations look up each one).
+    by_name: HashMap<String, Vec<(Arc<Path>, u32)>>,
     /// Files with a class that names each supertype, for "implemented by" lookups.
     subtypes: HashMap<String, Vec<Arc<Path>>>,
     /// One shared copy of each file's path for the maps above (a copy per name cost ~20 MB on a
-    /// 12k-file project).
-    shared: HashMap<PathBuf, Arc<Path>>,
+    /// 12k-file project), sorted, so the files under a folder are one range.
+    shared: BTreeMap<PathBuf, Arc<Path>>,
     /// Bumped on every change, so callers can cache results.
     pub generation: u64,
+    /// The latest changed files with the generation each change made, so a cached result can
+    /// tell whether a file it depends on changed (bounded; older changes are only counted).
+    changes: std::collections::VecDeque<(u64, Arc<Path>)>,
+    /// Generations up to this one belong to an index this one replaced (another project, or the
+    /// same one read again): nothing changed since then can be told.
+    floor: u64,
+    /// Counts the indexes [`Shared::set`] put in: a file read again for one never goes into
+    /// the next.
+    epoch: u64,
+    /// Files a failed change took out ([`Index::take_out`]): it may have left entries of them
+    /// under any name, dropped when the file goes back in or the name maps are rebuilt.
+    stray: std::collections::HashSet<PathBuf>,
+}
+
+/// How many file changes the index remembers.
+const CHANGES_KEPT: usize = 2048;
+
+/// The index shared by the editor and the one background worker. The worker reads it a short
+/// chunk at a time; the editor never waits for it: its changes queue up and are applied by the
+/// next [`Shared::flush`] that finds the index free (the editor's next frame, or the worker
+/// before its next chunk). A poisoned lock still holds a usable index.
+#[derive(Clone, Default)]
+pub struct Shared {
+    index: Arc<std::sync::RwLock<Index>>,
+    queue: Arc<std::sync::Mutex<Vec<Change>>>,
+    /// Files a failed change took out, to read again from disk on the worker ([`Shared::rescan`]),
+    /// each with the index it was taken out of ([`Index::epoch`]): one of an index
+    /// [`Shared::set`] replaced since is not put into the new one.
+    rescan: Arc<std::sync::Mutex<Vec<(u64, PathBuf)>>>,
+    /// A failed change may have left names without their file: the name maps are rebuilt from
+    /// the files on the worker ([`Shared::rescan`]), never under the lock on the editor's thread.
+    repair: Arc<std::sync::atomic::AtomicBool>,
+    /// When that rebuild may start: after one lost to a newer change (typing) or failed, it waits
+    /// instead of starting a full rebuild every frame.
+    repair_wait: Arc<std::sync::Mutex<RepairWait>>,
+    /// Asks the editor for a frame ([`Shared::on_wake`]): this thread cannot apply the queued
+    /// changes at the editor's priority, its next frame does.
+    wake: Arc<std::sync::Mutex<Option<Wake>>>,
+}
+
+/// What [`Shared::on_wake`] calls.
+type Wake = Box<dyn Fn() + Send>;
+
+/// The pause before a rebuild of the name maps after one that lost or failed
+/// ([`Shared::repair`]); it doubles with each loss in a row, up to 16 times.
+const REPAIR_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The time the repair pause counts from: the clock a test set on its thread
+/// ([`test_hooks::CLOCK`]), else the real one.
+fn now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(t) = test_hooks::CLOCK.get() {
+        return t;
+    }
+    std::time::Instant::now()
+}
+
+/// When the next rebuild of the name maps may start.
+#[derive(Default)]
+struct RepairWait {
+    not_before: Option<std::time::Instant>,
+    /// Rebuilds in a row a newer change made useless.
+    lost: u32,
+    /// The last rebuild failed: it is tried once more, then left (lookups skip names without
+    /// their file).
+    failed: bool,
+}
+
+/// What a change changes, which says what to do when it fails halfway.
+enum Of {
+    /// Anything: the index's name maps are rebuilt from its files.
+    Any,
+    /// One file: it is taken out and read again from disk.
+    File(PathBuf),
+    /// That reading again: the file is taken out (no second try).
+    Rescan(PathBuf),
+}
+
+type Change = (Of, Box<dyn FnOnce(&mut Index) + Send>);
+
+impl Shared {
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Queues a change and applies it now when nothing reads the index.
+    pub fn change(&self, f: impl FnOnce(&mut Index) + Send + 'static) {
+        self.queue(Of::Any, Box::new(f));
+    }
+    fn queue(&self, of: Of, f: Box<dyn FnOnce(&mut Index) + Send>) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((of, f));
+        self.flush();
+    }
+    /// A file's text changed: its symbols are read here, before queueing, so the index's lock
+    /// is held only to put them in.
+    pub fn update(&self, path: &Path, text: &str) {
+        if is_code(path) {
+            self.put(path.to_path_buf(), scan_file(path, text));
+        }
+    }
+    /// [`Shared::update`] with the symbols already read (a tab read them for its own use).
+    pub fn put(&self, path: PathBuf, syms: impl Into<Arc<FileSyms>>) {
+        let syms = syms.into();
+        if is_code(&path) {
+            let of = Of::File(path.clone());
+            self.queue(of, Box::new(move |i| i.insert_scanned(path, syms)));
+        }
+    }
+    /// A file is gone (deleted, or moved away).
+    pub fn remove(&self, path: PathBuf) {
+        let of = Of::File(path.clone());
+        self.queue(of, Box::new(move |i| i.remove(&path)));
+    }
+    /// Applies the queued changes if the index is free; returns whether none are left. The
+    /// queue is let go before they run: queueing another never waits for them. A change that
+    /// panics is logged and skipped; the ones after it still go in. The file a change of one
+    /// file left half done is taken out, and the worker reads it again from disk; names any
+    /// failed change left without their file are dropped when the worker rebuilds the name maps.
+    pub fn flush(&self) -> bool {
+        if self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return true;
+        }
+        // the editor may wait on this lock: its holder runs at the editor's priority, taken
+        // before the queue's lock so queueing never waits for it
+        let Some(_boost) = Boost::start() else {
+            // the editor's next frame applies them
+            if let Some(wake) = &*self.wake.lock().unwrap_or_else(|e| e.into_inner()) {
+                wake();
+            }
+            return false;
+        };
+        let mut index = match self.index.try_write() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let changes = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut again = Vec::new();
+        for (of, f) in changes {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut index)));
+            if ran.is_ok() {
+                continue;
+            }
+            eprintln!("droid-lite: an index change failed; the others go on");
+            // the file out with its names; the name maps are rebuilt on the worker
+            if let Of::File(p) | Of::Rescan(p) = &of {
+                index.take_out(p);
+            }
+            index.floor = index.generation;
+            index.changes.clear();
+            self.repair.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Of::File(p) = of {
+                again.push((index.epoch, p));
+            }
+        }
+        drop(index);
+        if !again.is_empty() {
+            self.rescan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut again);
+        }
+        true
+    }
+    /// Calls `wake` when a thread that cannot apply the queued changes leaves them for the
+    /// editor (Linux: a worker below the editor's priority cannot raise it again).
+    pub fn on_wake(&self, wake: impl Fn() + Send + 'static) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
+    }
+    /// Whether the worker has files to read again or name maps to rebuild now
+    /// ([`Shared::rescan`]).
+    pub fn rescan_due(&self) -> bool {
+        (self.repair.load(std::sync::atomic::Ordering::SeqCst) && self.repair_wait().is_none())
+            || !self
+                .rescan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+    /// How long a rebuild of the name maps that is due waits yet, after one that lost or failed.
+    pub fn repair_wait(&self) -> Option<std::time::Duration> {
+        if !self.repair.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let w = self.repair_wait.lock().unwrap_or_else(|e| e.into_inner());
+        w.not_before?.checked_duration_since(now())
+    }
+    /// Ends the wait before the next rebuild of the name maps (tests: no sleeping).
+    #[cfg(test)]
+    pub fn skip_repair_wait(&self) {
+        self.repair_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .not_before = None;
+    }
+    /// On the worker, never the editor's thread: reads the files a failed change took out again
+    /// from disk and puts each back (unless a newer change put it in meanwhile, or another index
+    /// replaced that one), then rebuilds the name maps a failed change may have broken.
+    pub fn rescan(&self) {
+        let files = std::mem::take(&mut *self.rescan.lock().unwrap_or_else(|e| e.into_inner()));
+        let read: Vec<_> = files
+            .into_iter()
+            .filter_map(|(epoch, p)| {
+                let text = std::fs::read_to_string(&p).ok()?;
+                let syms = std::panic::catch_unwind(|| scan_file(&p, &text)).ok()?;
+                Some((epoch, p, syms))
+            })
+            .collect();
+        #[cfg(test)]
+        if let Some(f) = test_hooks::WHILE_READING_AGAIN.take() {
+            f();
+        }
+        for (epoch, p, syms) in read {
+            let of = Of::Rescan(p.clone());
+            self.queue(
+                of,
+                Box::new(move |i| {
+                    if i.epoch == epoch && !i.files.contains_key(&p) {
+                        i.insert_scanned(p, syms);
+                    }
+                }),
+            );
+        }
+        self.repair();
+    }
+    /// Rebuilds the name maps from the files, off the lock; they go in only when nothing
+    /// changed the index meanwhile (else they are rebuilt again after a pause, longer with each
+    /// loss in a row). A rebuild that fails keeps the maps the index has and is tried once more
+    /// after a pause.
+    fn repair(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.repair_wait().is_some() || !self.repair.swap(false, SeqCst) {
+            return;
+        }
+        self.flush();
+        let (files, generation, epoch) = {
+            let i = self.read();
+            (i.files.clone(), i.generation, i.epoch)
+        };
+        #[cfg(test)]
+        if let Some(f) = test_hooks::WHILE_REBUILDING.take() {
+            f();
+        }
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut n = Index::default();
+            for (p, f) in files {
+                n.insert_scanned(p, f);
+            }
+            n
+        }));
+        let Ok(n) = built else {
+            let mut w = self.repair_wait.lock().unwrap_or_else(|e| e.into_inner());
+            if w.failed {
+                eprintln!(
+                    "droid-lite: the index's names could not be rebuilt; they stay as they are"
+                );
+                *w = RepairWait::default();
+            } else {
+                w.failed = true;
+                w.not_before = Some(now() + REPAIR_PAUSE);
+                self.repair.store(true, SeqCst);
+            }
+            return;
+        };
+        let due = self.repair.clone();
+        let wait = self.repair_wait.clone();
+        self.change(move |i| {
+            // another index replaced that one ([`Shared::set`]): nothing to repair in it
+            if i.epoch != epoch {
+                return;
+            }
+            let mut w = wait.lock().unwrap_or_else(|e| e.into_inner());
+            if i.generation != generation {
+                w.lost = (w.lost + 1).min(5);
+                w.not_before = Some(now() + REPAIR_PAUSE * (1 << (w.lost - 1)));
+                due.store(true, SeqCst);
+                return;
+            }
+            *w = RepairWait::default();
+            i.by_name = n.by_name;
+            i.subtypes = n.subtypes;
+            i.shared = n.shared;
+            i.stray.clear();
+            i.generation += 1;
+            i.floor = i.generation;
+            i.changes.clear();
+        });
+    }
+    /// Replaces the index. Generations keep counting up from the old one's, so a result cached
+    /// against the old index is never taken for one of the new. Files the old one waits to read
+    /// again are not read into it.
+    pub fn set(&self, mut index: Index) {
+        self.rescan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // its name maps are built from its files: nothing to rebuild
+        self.repair.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.repair_wait.lock().unwrap_or_else(|e| e.into_inner()) = RepairWait::default();
+        self.change(move |i| {
+            index.generation += i.generation + 1;
+            index.floor = index.generation;
+            index.epoch = i.epoch + 1;
+            index.changes.clear();
+            *i = index;
+        });
+    }
+    /// Applies a change of `p` that dies halfway (tests).
+    #[cfg(test)]
+    pub fn fail_change_of(&self, p: &Path) {
+        let reading = self.read();
+        let q = p.to_path_buf();
+        self.queue(
+            Of::File(q.clone()),
+            Box::new(move |i: &mut Index| {
+                i.by_name
+                    .entry("B".into())
+                    .or_default()
+                    .push((Arc::from(q.as_path()), 0));
+                panic!("cut short");
+            }),
+        );
+        drop(reading);
+        self.settle();
+    }
+    /// Waits until the queued changes are in (the worker never holds the lock long).
+    #[cfg(test)]
+    pub fn settle(&self) {
+        while !self.flush() {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Runs the thread at the editor's priority while it lives: a thread below it (the worker)
+/// that holds the index's write lock would make the editor wait behind lower work. `None` where
+/// that cannot be done (Linux: an unprivileged thread cannot lower its nice value again); the
+/// editor's next frame applies the changes then ([`Shared::on_wake`]).
+struct Boost {
+    #[cfg(target_os = "macos")]
+    was: Option<(libc::qos_class_t, i32)>,
+}
+
+impl Boost {
+    fn start() -> Option<Boost> {
+        #[cfg(test)]
+        if test_hooks::boost_refused() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use libc::qos_class_t::*;
+            let mut class = QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut rel);
+            }
+            let low = matches!(class, QOS_CLASS_UTILITY | QOS_CLASS_BACKGROUND);
+            if low {
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                }
+            }
+            Some(Boost {
+                was: low.then_some((class, rel)),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // below the editor: niced past the process's first thread (the editor's); a whole
+            // process started with `nice` is not
+            let (me, editor) = unsafe {
+                (
+                    libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t),
+                    libc::getpriority(libc::PRIO_PROCESS, libc::getpid() as libc::id_t),
+                )
+            };
+            (!below_the_editor(me, editor)).then_some(Boost {})
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Some(Boost {})
+    }
+}
+
+/// Whether a thread at nice value `me` runs below the editor's thread at `editor`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn below_the_editor(me: i32, editor: i32) -> bool {
+    me > editor
+}
+
+/// Ways for tests to make this thread's next index steps fail or wait.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::{Receiver, Sender};
+
+    thread_local! {
+        /// [`super::Boost::start`] refuses on this thread (Linux below the editor).
+        pub static NO_BOOST: Cell<bool> = const { Cell::new(false) };
+        /// [`super::Index::insert_scanned`] panics on this thread.
+        pub static PANIC_ON_INSERT: Cell<bool> = const { Cell::new(false) };
+        /// [`super::Boost::start`] says it started on the first and waits for the second.
+        pub static BOOST_GATE: RefCell<Option<(Sender<()>, Receiver<()>)>> =
+            const { RefCell::new(None) };
+        /// Runs in [`super::Shared::rescan`] after the files were read, before they are put in.
+        pub static WHILE_READING_AGAIN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// Runs in [`super::Shared::repair`] after the files were read, before the rebuild.
+        pub static WHILE_REBUILDING: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// The time [`super::now`] gives on this thread (the repair pause never runs out by
+        /// itself while a test runs slowly).
+        pub static CLOCK: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn boost_refused() -> bool {
+        BOOST_GATE.with_borrow(|g| {
+            if let Some((entered, go)) = g {
+                let _ = entered.send(());
+                let _ = go.recv_timeout(std::time::Duration::from_secs(30));
+            }
+        });
+        NO_BOOST.get()
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some((class, rel)) = self.was {
+            unsafe {
+                libc::pthread_set_qos_class_self_np(class, rel);
+            }
+        }
+    }
 }
 
 /// One search hit.
@@ -46,7 +488,7 @@ impl Index {
                         let mut seen = HashSet::new();
                         c.iter()
                             .filter_map(|p| {
-                                let mut f = scan(&std::fs::read_to_string(p).ok()?);
+                                let mut f = scan_file(p, &std::fs::read_to_string(p).ok()?);
                                 share(&mut f, &mut seen);
                                 Some(((*p).clone(), f))
                             })
@@ -66,25 +508,66 @@ impl Index {
     }
 
     /// Adds a file whose symbols were already scanned (e.g. on a worker thread).
-    pub fn insert_scanned(&mut self, path: PathBuf, syms: FileSyms) {
+    pub fn insert_scanned(&mut self, path: PathBuf, syms: impl Into<Arc<FileSyms>>) {
+        #[cfg(test)]
+        assert!(!test_hooks::PANIC_ON_INSERT.get(), "a bug while inserting");
+        let syms = syms.into();
         self.remove(&path);
-        let shared: Arc<Path> = Arc::from(path.as_path());
-        for (map, keys) in [
-            (&mut self.by_name, names_of(&syms)),
-            (&mut self.subtypes, supers_of(&syms)),
-        ] {
-            for k in keys {
-                map.entry(k).or_default().push(shared.clone());
+        // entries a failed change of it left under its names: each name has it once
+        if self.stray.remove(&path) {
+            for k in names_of(&syms) {
+                if let Some(v) = self.by_name.get_mut(&k) {
+                    v.retain(|(p, _)| **p != *path);
+                }
+            }
+            for k in supers_of(&syms) {
+                if let Some(v) = self.subtypes.get_mut(&k) {
+                    v.retain(|p| **p != *path);
+                }
             }
         }
-        self.shared.insert(path.clone(), shared);
+        let shared: Arc<Path> = Arc::from(path.as_path());
+        for (i, d) in syms.decls.iter().enumerate() {
+            let at = (shared.clone(), i as u32);
+            self.by_name.entry(d.name.clone()).or_default().push(at);
+        }
+        for k in supers_of(&syms) {
+            self.subtypes.entry(k).or_default().push(shared.clone());
+        }
+        self.shared.insert(path.clone(), shared.clone());
         self.files.insert(path, syms);
         self.generation += 1;
+        self.log_change(shared);
+    }
+
+    fn log_change(&mut self, p: Arc<Path>) {
+        if self.changes.len() == CHANGES_KEPT {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((self.generation, p));
+    }
+
+    /// Files changed after generation `since`, or `None` when that is older than the log.
+    pub fn changed_since(&self, since: u64) -> Option<Vec<Arc<Path>>> {
+        if since < self.floor {
+            return None;
+        }
+        let oldest = self.changes.front().map_or(self.generation, |(g, _)| *g);
+        if since + 1 < oldest && self.changes.len() == CHANGES_KEPT {
+            return None;
+        }
+        Some(
+            self.changes
+                .iter()
+                .filter(|(g, _)| *g > since)
+                .map(|(_, p)| p.clone())
+                .collect(),
+        )
     }
 
     pub fn update(&mut self, path: &Path, src: &str) {
         if is_code(path) {
-            self.insert_scanned(path.to_path_buf(), scan(src));
+            self.insert_scanned(path.to_path_buf(), scan_file(path, src));
         }
     }
 
@@ -92,40 +575,64 @@ impl Index {
         let Some(old) = self.files.remove(path) else {
             return;
         };
-        self.shared.remove(path);
-        for (map, keys) in [
-            (&mut self.by_name, names_of(&old)),
-            (&mut self.subtypes, supers_of(&old)),
-        ] {
-            for k in keys {
-                if let Some(v) = map.get_mut(&k) {
-                    v.retain(|p| **p != *path);
-                    if v.is_empty() {
-                        map.remove(&k);
-                    }
+        if let Some(p) = self.shared.remove(path) {
+            self.generation += 1;
+            self.log_change(p);
+        }
+        for k in names_of(&old) {
+            if let Some(v) = self.by_name.get_mut(&k) {
+                v.retain(|(p, _)| **p != *path);
+                if v.is_empty() {
+                    self.by_name.remove(&k);
+                }
+            }
+        }
+        for k in supers_of(&old) {
+            if let Some(v) = self.subtypes.get_mut(&k) {
+                v.retain(|p| **p != *path);
+                if v.is_empty() {
+                    self.subtypes.remove(&k);
                 }
             }
         }
         self.generation += 1;
     }
 
-    /// Drops every file under `dir` (a deleted folder).
+    /// Takes `path` out of the files after a change of it failed halfway, with the names and
+    /// supertypes of its symbols, as [`Index::remove`] does: no scan of every name (this may
+    /// run on the editor's thread). Entries the failed change put in stay until the file goes
+    /// back in ([`Index::insert_scanned`] drops them under its names) or the worker rebuilds
+    /// the name maps; lookups skip them meanwhile ([`Index::named`]).
+    fn take_out(&mut self, path: &Path) {
+        self.remove(path);
+        self.shared.remove(path);
+        self.stray.insert(path.to_path_buf());
+        self.generation += 1;
+        self.log_change(Arc::from(path));
+    }
+
+    /// Drops every file under `dir` (a deleted folder): one range of the sorted paths, not a scan
+    /// of every file.
     pub fn remove_under(&mut self, dir: &Path) {
-        let gone: Vec<PathBuf> = self
-            .files
-            .keys()
-            .filter(|p| p.starts_with(dir))
-            .cloned()
-            .collect();
-        for p in gone {
+        for p in self.files_under(dir) {
             self.remove(&p);
         }
+    }
+
+    /// The files under `dir`, sorted.
+    pub fn files_under(&self, dir: &Path) -> Vec<PathBuf> {
+        self.shared
+            .range::<Path, _>((std::ops::Bound::Included(dir), std::ops::Bound::Unbounded))
+            .map(|(p, _)| p)
+            .take_while(|p| p.starts_with(dir))
+            .cloned()
+            .collect()
     }
 
     pub fn decls(&self) -> impl Iterator<Item = (&PathBuf, &FileSyms, &Decl)> {
         self.files
             .iter()
-            .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, f, d)))
+            .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
     }
 
     /// Declarations named exactly `name`, without scanning the whole project.
@@ -136,16 +643,12 @@ impl Index {
         self.by_name
             .get_key_value(name)
             .into_iter()
-            .flat_map(move |(key, paths)| {
-                paths
-                    .iter()
-                    .filter_map(move |p| self.files.get_key_value(&**p))
-                    .flat_map(move |(p, f)| {
-                        f.decls
-                            .iter()
-                            .filter(move |d| d.name == *key)
-                            .map(move |d| (p, f, d))
-                    })
+            .flat_map(|(name, v)| v.iter().map(move |at| (name, at)))
+            .filter_map(move |(name, (p, i))| {
+                let (p, f) = self.files.get_key_value(&**p)?;
+                // a name a failed change left behind may point at another declaration now
+                let d = f.decls.get(*i as usize).filter(|d| d.name == *name)?;
+                Some((p, &**f, d))
             })
     }
 
@@ -302,9 +805,14 @@ impl Index {
     /// `actual` one. They share the name, the package and the enclosing class, in other files;
     /// each hit's detail starts with its source set (`androidMain · …`).
     pub fn counterparts(&self, path: &Path, f: &FileSyms, d: &Decl) -> Vec<Hit> {
-        let Some(role) = kmp_role(f, d) else {
-            return Vec::new();
-        };
+        match kmp_role(f, d) {
+            Some(role) => self.counterparts_as(path, f, d, role),
+            None => Vec::new(),
+        }
+    }
+
+    /// [`Index::counterparts`] of a declaration whose role (`expect` or `actual`) is known.
+    pub fn counterparts_as(&self, path: &Path, f: &FileSyms, d: &Decl, role: &str) -> Vec<Hit> {
         let want = if role == "expect" { "actual" } else { "expect" };
         let mut hits: Vec<Hit> = self
             .named(&d.name)
@@ -348,6 +856,60 @@ impl Index {
             );
         }
         None
+    }
+
+    /// Each member of the type `container` (each file once), with its file.
+    fn members_in<'a>(
+        &'a self,
+        container: &'a str,
+    ) -> impl Iterator<Item = (&'a PathBuf, &'a FileSyms, &'a Decl)> + 'a {
+        let mut files: Vec<(&PathBuf, &FileSyms)> =
+            self.named(container).map(|(p, f, _)| (p, f)).collect();
+        files.dedup_by(|a, b| a.0 == b.0);
+        files.into_iter().flat_map(move |(p, f)| {
+            f.decls
+                .iter()
+                .filter(move |d| d.container.as_deref() == Some(container))
+                .map(move |d| (p, f, d))
+        })
+    }
+
+    /// [`Index::overridden`] for every member name of `container` at once, by one walk up its
+    /// supertypes (lenses of a class with thousands of members).
+    pub fn overridden_in(&self, container: &str) -> HashMap<String, Hit> {
+        let supers = |n: &str| -> Vec<String> {
+            self.named(n)
+                .filter(|(_, _, d)| d.kind.is_type())
+                .flat_map(|(_, _, d)| d.supers.clone())
+                .collect()
+        };
+        let (mut out, mut seen) = (HashMap::new(), HashSet::new());
+        let mut queue = std::collections::VecDeque::from(supers(container));
+        while let Some(s) = queue.pop_front() {
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            // the nearest supertype that declares a name wins, like `overridden`
+            for (p, f, d) in self.members_in(&s) {
+                out.entry(d.name.clone()).or_insert_with(|| hit(p, f, d));
+            }
+            queue.extend(supers(&s));
+        }
+        out
+    }
+
+    /// [`Index::member_implementations`] for every member name of `container` at once.
+    pub fn member_implementations_in(&self, container: &str) -> HashMap<String, Vec<Hit>> {
+        let mut out: HashMap<String, Vec<Hit>> = HashMap::new();
+        for c in self.implementations(container) {
+            let class = c.name.rsplit('.').next().unwrap_or(&c.name);
+            for (p, f, d) in self.members_in(class) {
+                if d.has_modifier("override") {
+                    out.entry(d.name.clone()).or_default().push(hit(p, f, d));
+                }
+            }
+        }
+        out
     }
 
     /// `override` members named `member` in the classes that implement `container`.
@@ -403,65 +965,29 @@ pub fn type_name(ty: &str) -> String {
     t.rsplit('.').next().unwrap_or(t).trim().to_string()
 }
 
-impl Index {
-    /// Hilt / Dagger links for the given type names, in one pass over the project: what provides
-    /// each one (`@Provides` / `@Binds` functions, classes with an `@Inject constructor`) and where
-    /// it is injected (parameters of an `@Inject constructor`, `@Inject` fields).
-    pub fn hilt(
-        &self,
-        types: &HashSet<String>,
-    ) -> (HashMap<String, Vec<Hit>>, HashMap<String, Vec<Hit>>) {
-        let (mut providers, mut injected) = (HashMap::new(), HashMap::new());
-        let hit = |p: &PathBuf, f: &FileSyms, d: &Decl| Hit {
-            name: d.name.clone(),
-            detail: describe(f, d),
-            path: p.clone(),
-            offset: d.offset,
-            score: 0,
-        };
-        for (p, f, d) in self.decls() {
-            let provided = match d.kind {
-                Kind::Fun if d.has_annotation("Provides") || d.has_annotation("Binds") => {
-                    Some(type_name(&d.ty))
-                }
-                Kind::Class if d.has_annotation("Inject") => Some(d.name.clone()),
-                _ => None,
-            };
-            if let Some(t) = provided.filter(|t| types.contains(t)) {
-                providers
-                    .entry(t)
-                    .or_insert_with(Vec::new)
-                    .push(hit(p, f, d));
-            }
-            let wanted: Vec<String> = match d.kind {
-                Kind::Class if d.has_annotation("Inject") => {
-                    d.params.iter().map(|x| type_name(&x.ty)).collect()
-                }
-                Kind::Property if d.has_annotation("Inject") => vec![type_name(&d.ty)],
-                _ => Vec::new(),
-            };
-            for t in wanted.into_iter().filter(|t| types.contains(t)) {
-                injected
-                    .entry(t)
-                    .or_insert_with(Vec::new)
-                    .push(hit(p, f, d));
-            }
-        }
-        (providers, injected)
-    }
+pub fn kmp_role(f: &FileSyms, d: &Decl) -> Option<&'static str> {
+    kmp_role_in(d, &expect_types(f))
 }
 
-pub fn kmp_role(f: &FileSyms, d: &Decl) -> Option<&'static str> {
+/// The names of a file's `expect` types, for [`kmp_role_in`].
+pub fn expect_types(f: &FileSyms) -> HashSet<&str> {
+    f.decls
+        .iter()
+        .filter(|x| x.kind.is_type() && x.has_modifier("expect"))
+        .map(|x| x.name.as_str())
+        .collect()
+}
+
+/// [`kmp_role`] with the file's `expect` types found once (lenses ask for every declaration).
+pub fn kmp_role_in(d: &Decl, expect_types: &HashSet<&str>) -> Option<&'static str> {
     if d.has_modifier("expect") {
         return Some("expect");
     }
     if d.has_modifier("actual") {
         return Some("actual");
     }
-    let c = d.container.as_deref()?;
-    f.decls
-        .iter()
-        .any(|x| *x.name == *c && x.kind.is_type() && x.has_modifier("expect"))
+    expect_types
+        .contains(d.container.as_deref()?)
         .then_some("expect")
 }
 
@@ -609,6 +1135,511 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_change_queued_while_changes_apply_does_not_wait_for_them() {
+        let shared = Shared::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = shared.clone();
+        std::thread::spawn(move || {
+            let again = inner.clone();
+            // a change that queues another while it runs (the editor queueing during a flush)
+            inner.change(move |_| again.change(|i| i.generation += 100));
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "queueing waited for the changes being applied"
+        );
+        shared.settle();
+        assert!(
+            shared.read().generation >= 100,
+            "the second change went in too"
+        );
+    }
+
+    #[test]
+    fn a_change_that_panics_leaves_the_ones_queued_after_it() {
+        let shared = Shared::default();
+        // a reader holds the index: the changes queue up
+        let reading = shared.read();
+        shared.change(|_| panic!("a bug in a change"));
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        drop(reading);
+        shared.settle();
+        assert_eq!(shared.read().named("A").count(), 1);
+    }
+
+    #[test]
+    fn a_file_change_that_fails_halfway_leaves_nothing_of_that_file() {
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        let reading = shared.read();
+        // a change of B that dies after putting in one of B's names
+        let b = PathBuf::from("/p/B.kt");
+        shared.queue(
+            Of::File(b.clone()),
+            Box::new(move |i: &mut Index| {
+                i.by_name
+                    .entry("B".into())
+                    .or_default()
+                    .push((Arc::from(b.as_path()), 0));
+                panic!("cut short");
+            }),
+        );
+        drop(reading);
+        shared.settle();
+        assert_eq!(shared.read().named("B").count(), 0, "lookups skip it");
+        assert!(shared.rescan_due(), "the worker rebuilds the names");
+        shared.rescan();
+        shared.settle();
+        let i = shared.read();
+        assert_eq!(i.named("A").count(), 1, "other files stay");
+        assert!(
+            !i.by_name.contains_key("B"),
+            "a name of a file not in the index"
+        );
+    }
+
+    #[test]
+    fn a_failed_change_leaves_the_rebuild_of_the_names_to_the_worker() {
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        let reading = shared.read();
+        shared.change(|i| {
+            i.by_name
+                .entry("Z".into())
+                .or_default()
+                .push((Arc::from(Path::new("/p/Z.kt")), 0));
+            panic!("cut short");
+        });
+        drop(reading);
+        // the flush (the editor's, maybe) only notes it
+        shared.settle();
+        assert!(
+            shared.read().by_name.contains_key("Z"),
+            "not rebuilt in the flush"
+        );
+        assert!(shared.rescan_due());
+        shared.rescan();
+        shared.settle();
+        assert!(
+            !shared.read().by_name.contains_key("Z"),
+            "rebuilt by the worker"
+        );
+        assert!(!shared.rescan_due());
+    }
+
+    #[test]
+    fn a_rebuild_of_the_names_that_fails_keeps_the_files_and_their_names() {
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        shared.update(Path::new("/p/B.kt"), "package a\nclass B\n");
+        test_hooks::PANIC_ON_INSERT.set(true);
+        // a change of no one file fails, and so does the rebuild after it
+        shared.change(|_| panic!("cut short"));
+        shared.settle();
+        shared.rescan();
+        shared.settle();
+        test_hooks::PANIC_ON_INSERT.set(false);
+        let i = shared.read();
+        assert_eq!(i.named("A").count(), 1);
+        assert_eq!(i.named("B").count(), 1);
+    }
+
+    #[test]
+    fn a_name_left_behind_never_points_at_another_declaration() {
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        // a dangling "Z" at A.kt's first declaration, which is A
+        shared.change(|i| {
+            i.by_name
+                .entry("Z".into())
+                .or_default()
+                .push((Arc::from(Path::new("/p/A.kt")), 0));
+        });
+        shared.settle();
+        assert_eq!(shared.read().named("Z").count(), 0);
+    }
+
+    #[test]
+    fn a_file_waiting_to_be_read_again_is_not_read_into_the_next_index() {
+        let shared = Shared::default();
+        let b = on_disk("rescan-set", "package a\nclass B\n");
+        fail_change_of(&shared, &b);
+        // another project opens before the worker reads B again
+        shared.set(Index::default());
+        shared.settle();
+        shared.rescan();
+        shared.settle();
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        assert_eq!(shared.read().named("B").count(), 0);
+    }
+
+    #[test]
+    fn a_file_read_again_after_another_index_was_set_stays_out_of_it() {
+        let shared = Shared::default();
+        let b = on_disk("rescan-set-late", "package a\nclass B\n");
+        fail_change_of(&shared, &b);
+        // the new index goes in while the worker reads B again from disk
+        let other = shared.clone();
+        test_hooks::WHILE_READING_AGAIN.set(Some(Box::new(move || {
+            other.set(Index::default());
+            other.settle();
+        })));
+        shared.rescan();
+        shared.settle();
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        assert_eq!(shared.read().named("B").count(), 0);
+    }
+
+    #[test]
+    fn queueing_never_waits_for_a_flush_that_takes_the_editors_priority() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let shared = Shared::default();
+        let reading = shared.read();
+        shared.change(|_| {});
+        drop(reading);
+        let (entered_tx, entered) = channel();
+        let (go, go_rx) = channel();
+        let inner = shared.clone();
+        let flusher = std::thread::spawn(move || {
+            test_hooks::BOOST_GATE.set(Some((entered_tx, go_rx)));
+            inner.flush()
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        // the flusher is taking the editor's priority: queueing goes on meanwhile
+        let (done_tx, done) = channel();
+        let q = shared.clone();
+        std::thread::spawn(move || {
+            q.change(|i| i.generation += 50);
+            let _ = done_tx.send(());
+        });
+        let queued = done.recv_timeout(Duration::from_secs(10));
+        let _ = go.send(());
+        flusher.join().unwrap();
+        assert!(queued.is_ok(), "queueing waited for the flush");
+        shared.settle();
+        assert!(shared.read().generation >= 50);
+    }
+
+    #[test]
+    fn a_thread_that_cannot_take_the_editors_priority_wakes_the_editor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shared = Shared::default();
+        let woke = Arc::new(AtomicUsize::new(0));
+        let w = woke.clone();
+        shared.on_wake(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        test_hooks::NO_BOOST.set(true);
+        shared.change(|i| i.generation += 7);
+        test_hooks::NO_BOOST.set(false);
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.read().generation, 0, "left for the editor");
+        assert!(shared.flush());
+        assert_eq!(shared.read().generation, 7);
+    }
+
+    #[test]
+    fn a_thread_niced_past_the_editor_is_below_it_and_a_niced_process_is_not() {
+        assert!(below_the_editor(10, 0), "the worker");
+        assert!(
+            !below_the_editor(5, 5),
+            "the editor of a process started with nice 5"
+        );
+        assert!(!below_the_editor(0, 0));
+    }
+
+    /// A file on disk with `text`, in its own folder (removed by the caller).
+    fn on_disk(name: &str, text: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("droid-lite-index-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("B.kt");
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn fail_change_of(shared: &Shared, p: &Path) {
+        shared.fail_change_of(p);
+    }
+
+    #[test]
+    fn a_file_a_failed_change_took_out_comes_back_from_disk_on_rescan() {
+        let shared = Shared::default();
+        let b = on_disk("rescan", "package a\nclass B\n");
+        fail_change_of(&shared, &b);
+        assert_eq!(shared.read().named("B").count(), 0, "taken out");
+        assert!(shared.rescan_due());
+        shared.rescan();
+        shared.settle();
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        assert!(!shared.rescan_due());
+        assert_eq!(shared.read().named("B").count(), 1, "read again from disk");
+    }
+
+    #[test]
+    fn a_rescan_never_replaces_a_newer_change_of_the_file() {
+        let shared = Shared::default();
+        let b = on_disk("rescan-newer", "package a\nclass B\n");
+        fail_change_of(&shared, &b);
+        // the tab's newer text went in before the worker read the disk
+        shared.update(&b, "package a\nclass Typed\n");
+        shared.rescan();
+        shared.settle();
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        let i = shared.read();
+        assert_eq!(i.named("Typed").count(), 1);
+        assert_eq!(i.named("B").count(), 0, "the disk's older text stayed out");
+    }
+
+    #[test]
+    fn a_failed_change_of_one_file_takes_out_only_its_own_names_until_the_rebuild() {
+        let shared = Shared::default();
+        let a = PathBuf::from("/p/A.kt");
+        shared.update(&a, "package a\nclass A\n");
+        shared.update(Path::new("/p/C.kt"), "package a\nclass C\n");
+        let q = a.clone();
+        shared.queue(
+            Of::File(a.clone()),
+            Box::new(move |i: &mut Index| {
+                i.by_name
+                    .entry("Z".into())
+                    .or_default()
+                    .push((Arc::from(q.as_path()), 0));
+                panic!("cut short");
+            }),
+        );
+        shared.settle();
+        {
+            let i = shared.read();
+            assert!(!i.by_name.contains_key("A"), "its own names are out");
+            assert!(i.by_name.contains_key("Z"), "no scan of every name in the flush");
+            assert_eq!(i.named("Z").count(), 0, "lookups skip it");
+            assert_eq!(i.named("C").count(), 1);
+        }
+        shared.rescan();
+        shared.settle();
+        assert!(!shared.read().by_name.contains_key("Z"), "the rebuild drops it");
+    }
+
+    #[test]
+    fn a_file_put_back_after_its_change_failed_halfway_has_each_name_once() {
+        let shared = Shared::default();
+        let b = PathBuf::from("/p/B.kt");
+        let reading = shared.read();
+        let q = b.clone();
+        shared.queue(
+            Of::File(b.clone()),
+            Box::new(move |i: &mut Index| {
+                i.by_name
+                    .entry("B".into())
+                    .or_default()
+                    .push((Arc::from(q.as_path()), 0));
+                panic!("cut short");
+            }),
+        );
+        drop(reading);
+        shared.settle();
+        // the tab's text goes in before the worker rebuilds the names
+        shared.update(&b, "package a\nclass B\n");
+        assert_eq!(shared.read().named("B").count(), 1);
+    }
+
+    #[test]
+    fn a_rebuild_of_the_names_lost_to_a_newer_change_waits_before_the_next() {
+        // a stopped clock: a slow run never ends the pause between the steps
+        test_hooks::CLOCK.set(Some(std::time::Instant::now()));
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        shared.change(|_| panic!("cut short"));
+        shared.settle();
+        // typing changes the index while the worker rebuilds
+        let typing = shared.clone();
+        test_hooks::WHILE_REBUILDING.set(Some(Box::new(move || {
+            typing.update(Path::new("/p/B.kt"), "package a\nclass B\n")
+        })));
+        shared.rescan();
+        shared.settle();
+        assert!(!shared.rescan_due(), "not again on the next frame");
+        assert!(shared.repair_wait().is_some());
+        shared.skip_repair_wait();
+        assert!(shared.rescan_due(), "again after the pause");
+        shared.rescan();
+        shared.settle();
+        assert!(!shared.rescan_due(), "done");
+        assert_eq!(shared.read().named("B").count(), 1);
+    }
+
+    #[test]
+    fn the_pause_after_a_lost_rebuild_of_the_names_runs_on_the_injected_clock() {
+        let start = std::time::Instant::now();
+        test_hooks::CLOCK.set(Some(start));
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        shared.change(|_| panic!("cut short"));
+        shared.settle();
+        let typing = shared.clone();
+        test_hooks::WHILE_REBUILDING.set(Some(Box::new(move || {
+            typing.update(Path::new("/p/B.kt"), "package a\nclass B\n")
+        })));
+        shared.rescan();
+        shared.settle();
+        assert_eq!(shared.repair_wait(), Some(REPAIR_PAUSE), "none of it passed");
+        let ms = std::time::Duration::from_millis(1);
+        test_hooks::CLOCK.set(Some(start + REPAIR_PAUSE - ms));
+        assert!(!shared.rescan_due(), "1 ms before its end");
+        test_hooks::CLOCK.set(Some(start + REPAIR_PAUSE + ms));
+        assert!(shared.rescan_due(), "after it");
+    }
+
+    #[test]
+    fn a_rebuild_of_the_names_that_fails_is_tried_once_more_after_a_pause() {
+        test_hooks::CLOCK.set(Some(std::time::Instant::now()));
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        test_hooks::PANIC_ON_INSERT.set(true);
+        shared.change(|_| panic!("cut short"));
+        shared.settle();
+        shared.rescan();
+        assert!(!shared.rescan_due(), "not again at once");
+        shared.skip_repair_wait();
+        assert!(shared.rescan_due(), "once more after the pause");
+        shared.rescan();
+        shared.skip_repair_wait();
+        test_hooks::PANIC_ON_INSERT.set(false);
+        assert!(!shared.rescan_due(), "then left");
+        assert_eq!(shared.read().named("A").count(), 1);
+    }
+
+    #[test]
+    fn another_index_set_leaves_no_rebuild_of_the_names_due() {
+        let shared = Shared::default();
+        shared.change(|_| panic!("cut short"));
+        shared.settle();
+        assert!(shared.rescan_due());
+        shared.set(Index::default());
+        shared.settle();
+        assert!(!shared.rescan_due());
+    }
+
+    #[test]
+    fn a_failed_change_of_no_one_file_leaves_no_name_without_its_file() {
+        let shared = Shared::default();
+        shared.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        let since = shared.read().generation;
+        let reading = shared.read();
+        shared.change(|i| {
+            i.by_name
+                .entry("Z".into())
+                .or_default()
+                .push((Arc::from(Path::new("/p/Z.kt")), 0));
+            panic!("cut short");
+        });
+        drop(reading);
+        shared.settle();
+        shared.rescan();
+        shared.settle();
+        let i = shared.read();
+        assert!(
+            !i.by_name.contains_key("Z"),
+            "a name of a file not in the index"
+        );
+        assert_eq!(i.named("A").count(), 1, "the files stay");
+        assert!(
+            i.changed_since(since).is_none(),
+            "what changed cannot be told: cached results are worked out again"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_thread_below_the_editor_applies_changes_at_the_editors_priority() {
+        let shared = Shared::default();
+        let reading = shared.read();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let class = || {
+            let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut rel);
+            }
+            class as u32
+        };
+        shared.change(move |_| {
+            let _ = tx.send(class());
+        });
+        drop(reading);
+        let inner = shared.clone();
+        let after = std::thread::spawn(move || {
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            assert!(inner.flush());
+            class()
+        })
+        .join()
+        .unwrap();
+        let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
+        assert_eq!(
+            rx.try_recv(),
+            Ok(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32),
+            "under the write lock"
+        );
+        assert_eq!(after, utility, "back below the editor after it");
+    }
+
+    #[test]
+    fn update_reads_symbols_before_queueing_never_under_the_lock() {
+        let shared = Shared::default();
+        let scans = || crate::kotlin::SCANS.with(|n| n.get());
+        let p = Path::new("/p/A.kt");
+        // a reader holds the index: a change can only queue
+        let reading = shared.read();
+        let before = scans();
+        shared.update(p, "package a\nclass A\n");
+        assert_eq!(
+            scans(),
+            before + 1,
+            "read while the index could not be changed"
+        );
+        drop(reading);
+        shared.settle();
+        assert_eq!(scans(), before + 1, "putting it in reads nothing again");
+        shared.update(Path::new("/p/notes.txt"), "class B\n");
+        shared.settle();
+        assert_eq!(shared.read().named("A").count(), 1);
+        assert!(
+            !shared.read().files.contains_key(Path::new("/p/notes.txt")),
+            "not code"
+        );
+    }
+
+    #[test]
+    fn a_replaced_index_tells_nothing_about_changes_since_the_old_one() {
+        let shared = Shared::default();
+        let mut a = Index::default();
+        a.update(Path::new("/p/A.kt"), "package a\nclass A\n");
+        shared.set(a);
+        shared.settle();
+        let old = shared.read().generation;
+        assert_eq!(shared.read().changed_since(old).map(|c| c.len()), Some(0));
+        let mut b = Index::default();
+        b.update(Path::new("/q/B.kt"), "package b\nclass B\n");
+        shared.set(b);
+        shared.settle();
+        let now = shared.read().generation;
+        assert!(now > old, "generations keep counting across a swap");
+        assert!(shared.read().changed_since(old).is_none());
+        assert_eq!(shared.read().changed_since(now).map(|c| c.len()), Some(0));
+        shared.change(|i| i.update(Path::new("/q/B.kt"), "package b\nclass B2\n"));
+        shared.settle();
+        let changed = shared.read().changed_since(now).unwrap();
+        assert!(!changed.is_empty() && changed.iter().all(|p| **p == *Path::new("/q/B.kt")));
+    }
+
+    #[test]
     fn pairs_expect_and_actual_across_source_sets() {
         let mut idx = Index::default();
         let common = PathBuf::from("/p/shared/src/commonMain/kotlin/a/Platform.kt");
@@ -653,7 +1684,7 @@ mod tests {
     #[test]
     fn a_variable_named_actual_is_not_a_modifier() {
         // `actual` read by a property, then another declaration: still not a modifier of `t`
-        let f = scan(
+        let f = crate::kotlin::scan(
             "class T {\n    val expected = 1\n    val actual = 2\n    val copy = actual\n    fun t() { assertEquals(expected, actual) }\n}\n",
         );
         let names: Vec<&str> = f.decls.iter().map(|d| &*d.name).collect();
@@ -663,7 +1694,9 @@ mod tests {
         );
         assert!(f.decls.iter().all(|d| d.modifiers.is_empty()));
         // an enum entry named `actual` stays an entry
-        let e = scan("enum class Match {\n    expected,\n    actual\n}\nfun after() {}\n");
+        let e = crate::kotlin::scan(
+            "enum class Match {\n    expected,\n    actual\n}\nfun after() {}\n",
+        );
         let names: Vec<&str> = e.decls.iter().map(|d| &*d.name).collect();
         assert!(names.contains(&"actual"), "{names:?}");
         assert!(
@@ -758,6 +1791,12 @@ mod tests {
         let mut m = names(i.member_implementations("Api", "load"));
         m.sort();
         assert_eq!(m, vec!["Impl.load", "Other.load"]);
+        // the same, for every member at once
+        assert_eq!(i.overridden_in("Impl")["load"].name, "Api.load");
+        assert!(i.overridden_in("Api").is_empty());
+        let mut all = names(i.member_implementations_in("Api").remove("load").unwrap());
+        all.sort();
+        assert_eq!(all, m);
         i.remove(Path::new("/p/Impl.kt"));
         assert_eq!(names(i.implementations("Api")), vec!["Base"]);
     }

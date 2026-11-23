@@ -8,11 +8,27 @@ use egui::RichText;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
+/// What the word index is told of a path, in the order of the events.
+#[derive(Clone, Copy, PartialEq)]
+enum WordOp {
+    Changed,
+    GoneFile,
+    GoneUnder,
+}
+
 /// What a worker thread found for one changed path.
 pub(super) enum DiskChange {
     /// The file exists: its text, and its symbols if it is code.
     File(PathBuf, String, Option<FileSyms>),
+    /// It exists but cannot be read as text (not UTF-8, no permission, a folder): why.
+    Unreadable(PathBuf, String),
     Gone(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Paths of the disk changes the window applied (tests wait for the watcher with it).
+    pub(super) static SEEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl App {
@@ -29,11 +45,14 @@ impl App {
                         .into_iter()
                         .map(|p| match std::fs::read_to_string(&p) {
                             Ok(text) => {
-                                let syms = is_code(&p).then(|| crate::kotlin::scan(&text));
+                                let syms = is_code(&p).then(|| crate::kotlin::scan_file(&p, &text));
                                 DiskChange::File(p, text, syms)
                             }
-                            Err(_) if p.exists() => DiskChange::File(p, String::new(), None), // a folder or unreadable file
-                            Err(_) => DiskChange::Gone(p),
+                            Err(_) if !p.exists() => DiskChange::Gone(p),
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                DiskChange::Unreadable(p, "it is not UTF-8 text".into())
+                            }
+                            Err(e) => DiskChange::Unreadable(p, e.to_string()),
                         })
                         .collect();
                     let _ = tx.send(out);
@@ -42,19 +61,20 @@ impl App {
                 self.disk_rx.push(rx);
             }
         }
+        // batches apply in the order they were sent: a newer one that is read first waits
         let mut ready = Vec::new();
-        self.disk_rx.retain(|rx| match rx.try_recv() {
-            Ok(v) => {
-                ready.extend(v);
-                false
+        while let Some(rx) = self.disk_rx.first() {
+            match rx.try_recv() {
+                Ok(v) => ready.extend(v),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
-        });
+            self.disk_rx.remove(0);
+        }
         if !ready.is_empty() {
-            self.git.changes_stale = true; // the Pull request tab's lists may have changed
+            self.git.changes_stale = true; // the Current changes tab's lists may have changed
             self.res_stale |= ready.iter().any(|c| match c {
-                DiskChange::File(p, ..) | DiskChange::Gone(p) => {
+                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _) | DiskChange::Gone(p) => {
                     p.components().any(|c| c.as_os_str() == "res")
                         || p.file_name().is_some_and(|n| n == "AndroidManifest.xml")
                 }
@@ -63,24 +83,50 @@ impl App {
         }
     }
 
-    fn apply_disk_changes(&mut self, changes: Vec<DiskChange>, ctx: &egui::Context) {
+    pub(super) fn apply_disk_changes(&mut self, changes: Vec<DiskChange>, ctx: &egui::Context) {
+        #[cfg(test)]
+        SEEN.with_borrow_mut(|seen| {
+            seen.extend(changes.iter().map(|c| match c {
+                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _) | DiskChange::Gone(p) => {
+                    p.clone()
+                }
+            }))
+        });
         if let Some(l) = self.lsp.as_mut() {
             let watched: Vec<(PathBuf, u8)> = changes
                 .iter()
                 .filter_map(|c| match c {
                     DiskChange::File(p, _, Some(_)) => Some((p.clone(), 2)),
                     DiskChange::Gone(p) => Some((p.clone(), 3)),
-                    DiskChange::File(..) => None,
+                    DiskChange::File(..) | DiskChange::Unreadable(..) => None,
                 })
                 .collect();
             l.files_changed(&watched);
         }
         let mut tree_dirty = false;
         let mut reports = false;
+        // what the word index is told, in the order of the events: a folder deleted and a file
+        // made again in it must not end with the file gone
+        let mut words: Vec<(WordOp, PathBuf)> = Vec::new();
         for change in changes {
             let Some(project) = self.project.as_mut() else {
                 return;
             };
+            match &change {
+                // (by name, as the walk does: `.gitignore` is not read here, it is too slow for
+                // the window's thread when hundreds of files change)
+                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _)
+                    if is_code(p) && project.accepts(p) =>
+                {
+                    words.push((WordOp::Changed, p.clone()));
+                }
+                // a file the project lists is removed by its path; any other path may be a folder
+                DiskChange::Gone(p) if project.files.binary_search(p).is_ok() => {
+                    words.push((WordOp::GoneFile, p.clone()));
+                }
+                DiskChange::Gone(p) => words.push((WordOp::GoneUnder, p.clone())),
+                _ => {}
+            }
             match change {
                 DiskChange::File(path, text, syms) => {
                     let s = path.to_string_lossy();
@@ -95,20 +141,37 @@ impl App {
                         project.files.insert(at, path.clone());
                         tree_dirty = true;
                     }
+                    // an open tab with other edits keeps its own symbols in the index: this
+                    // event may be for an earlier save of it
+                    let edited = self
+                        .tabs
+                        .iter()
+                        .any(|t| t.path == path && t.text != text && t.dirty());
                     if let Some(syms) = syms
+                        && !edited
                         && project.files.binary_search(&path).is_ok()
                     {
-                        self.index.insert_scanned(path.clone(), syms);
+                        // a tab analysed with this text shares its symbols, not a second copy
+                        let syms = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.path == path && t.text == text && t.dirty_since.is_none())
+                            .map_or_else(|| std::sync::Arc::new(syms), |t| t.syms.clone());
+                        self.index.put(path.clone(), syms);
                     }
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
                         t.deleted = false;
-                        if text == t.text {
-                            t.saved = text; // our own save, or the same change
+                        t.unreadable = None;
+                        if text == t.text || text == t.saved {
+                            // our own save (also one that arrives after more typing), or the same
+                            // change
+                            t.saved = text;
                             t.disk_changed = false;
                         } else if !t.dirty() {
                             t.text = text.clone();
                             t.saved = text;
                             t.cursor = t.cursor.min(t.text.len());
+                            t.disk_changed = false;
                             t.reanalyse();
                             if let Some(l) = self.lsp.as_mut() {
                                 l.did_change(&t.path, &t.text);
@@ -120,16 +183,47 @@ impl App {
                         }
                     }
                 }
+                DiskChange::Unreadable(path, why) => {
+                    if path.is_file()
+                        && project.accepts(&path)
+                        && let Err(at) = project.files.binary_search(&path)
+                    {
+                        project.files.insert(at, path.clone());
+                        tree_dirty = true;
+                    }
+                    // the tab keeps its text: an empty or garbled read never replaces it
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
+                        t.deleted = false;
+                        t.disk_changed = true;
+                        t.unreadable = Some(why);
+                    }
+                }
                 DiskChange::Gone(path) => {
                     let before = project.files.len();
                     project.files.retain(|f| !f.starts_with(&path)); // a file, or a deleted folder
                     tree_dirty |= project.files.len() != before;
-                    self.index.remove_under(&path);
+                    let p = path.clone();
+                    self.index.change(move |i| i.remove_under(&p));
                     for t in self.tabs.iter_mut().filter(|t| t.path.starts_with(&path)) {
                         t.deleted = true;
                     }
                 }
             }
+        }
+        // the word index reads changed files again on its own thread; what is gone leaves it,
+        // whatever the path is called (the watcher may name only a deleted folder, even
+        // `legacy.kt`)
+        let mut run: Vec<PathBuf> = Vec::new();
+        let mut run_op = WordOp::Changed;
+        for (op, path) in words {
+            if op != run_op && !run.is_empty() {
+                self.send_words(run_op, std::mem::take(&mut run));
+            }
+            run_op = op;
+            run.push(path);
+        }
+        if !run.is_empty() {
+            self.send_words(run_op, run);
         }
         if tree_dirty && let Some(p) = &self.project {
             self.tree = tree::build(p, self.tree_view);
@@ -137,6 +231,14 @@ impl App {
         if reports && let Some(p) = self.project.take() {
             self.reload_stability(&p, ctx);
             self.project = Some(p);
+        }
+    }
+
+    fn send_words(&self, op: WordOp, paths: Vec<PathBuf>) {
+        match op {
+            WordOp::Changed => self.xref.words.changed(paths),
+            WordOp::GoneFile => self.xref.words.gone_files(paths),
+            WordOp::GoneUnder => self.xref.words.gone_under(paths),
         }
     }
 
@@ -152,24 +254,57 @@ impl App {
                 );
             });
         } else if t.disk_changed {
+            let text = match (&t.unreadable, t.dirty()) {
+                (Some(why), _) => format!(
+                    "This file changed on disk and cannot be read as text now ({why}). The editor keeps your version."
+                ),
+                (None, true) => "This file changed on disk, and you have unsaved edits.".into(),
+                (None, false) => "File changed on disk; reload or keep yours.".into(),
+            };
+            let mut status = None;
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("This file changed on disk, and you have unsaved edits.")
-                        .color(WARN),
-                );
-                if ui.button("Reload from disk").clicked()
-                    && let Ok(text) = std::fs::read_to_string(&t.path)
-                {
-                    t.text = text.clone();
-                    t.saved = text;
-                    t.cursor = t.cursor.min(t.text.len());
-                    t.disk_changed = false;
-                    t.reanalyse();
+                ui.label(RichText::new(text).color(WARN));
+                if ui.button("Reload from disk").clicked() {
+                    status = reload(t).err();
                 }
                 if ui.button("Keep mine").clicked() {
+                    // what is on disk counts as loaded: ⌘S and auto-save write this version over it
+                    if let Ok(disk) = std::fs::read(&t.path) {
+                        t.saved = String::from_utf8_lossy(&disk).into_owned();
+                    }
                     t.disk_changed = false;
+                    t.unreadable = None;
                 }
             });
+            if let Some(s) = status {
+                self.status = s;
+            }
         }
     }
+}
+
+/// Puts the file on disk in tab `t`; its edits go to local history first. Else why not.
+fn reload(t: &mut super::Tab) -> Result<(), String> {
+    let text = match std::fs::read(&t.path).map(String::from_utf8) {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => {
+            return Err(format!(
+                "Cannot reload {}: it is not UTF-8 text",
+                t.path.display()
+            ));
+        }
+        Err(e) => return Err(format!("Cannot reload {}: {e}", t.path.display())),
+    };
+    if t.dirty() {
+        // the edits it drops
+        super::comfort::record_text(&t.path, t.text.as_bytes())
+            .map_err(|e| super::comfort::copy_failed(&t.path, &e))?;
+    }
+    t.text = text.clone();
+    t.saved = text;
+    t.cursor = t.cursor.min(t.text.len());
+    t.disk_changed = false;
+    t.unreadable = None;
+    t.reanalyse();
+    Ok(())
 }

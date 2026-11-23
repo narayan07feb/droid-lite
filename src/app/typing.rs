@@ -2,9 +2,7 @@
 
 use super::{App, FoundLine, found_line, word_bounds};
 use crate::edit;
-use crate::project::is_code;
 use egui::{Event, Key, Modifiers, RichText, Ui};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
@@ -12,9 +10,13 @@ impl App {
     /// Handles keys the plain text editor does not know, before it sees them:
     /// Enter keeps the indent, brackets and quotes close themselves, Backspace removes an empty pair.
     pub(super) fn editor_keys(&mut self, ui: &mut Ui) {
+        let busy = self.checkout_busy();
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if t.readonly || busy {
+            return;
+        }
         let id = egui::Id::unique(("editor", &t.path));
         if !ui.memory(|m| m.has_focus(id)) || self.completion.is_some() {
             return;
@@ -72,18 +74,33 @@ impl App {
 
     /// Collects finished usage counts for ⌘-hover.
     pub(super) fn poll_usages(&mut self) {
-        let index_gen = self.index.generation;
+        let index_gen = self.index.read().generation;
         let mut done = Vec::new();
-        self.usages_rx.retain(|rx| match rx.try_recv() {
+        let mut gone = Vec::new();
+        self.usages_rx.retain(|(key, g, rx)| match rx.try_recv() {
             Ok(v) => {
                 done.push(v);
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
+            // cancelled (a newer hover) or failed: never answered
+            Err(_) => {
+                gone.push((key.clone(), *g));
+                false
+            }
         });
         for (word, g, found) in done {
             self.usages.insert(word, (g, Some(found)));
+        }
+        // a count that will never come is asked again next time, not left "counting"
+        for (key, g) in gone {
+            if self
+                .usages
+                .get(&key)
+                .is_some_and(|e| e.0 == g && e.1.is_none())
+            {
+                self.usages.remove(&key);
+            }
         }
         // keep the cache small: only answers for the current index
         self.usages.retain(|_, (g, _)| *g == index_gen);
@@ -94,74 +111,58 @@ impl App {
 
     /// Usages of `word` for the hover card; starts counting in the background the first time.
     pub(super) fn usages_of(&mut self, word: &str, at: usize) -> Option<&Vec<FoundLine>> {
-        let index_gen = self.index.generation;
+        let index_gen = self.index.read().generation;
         let target = self.hover_target(at);
         // one count per declaration: two `insert`s in different classes are counted apart
         let key = match &target {
-            Some(t) => format!("{word}\u{0}{}:{}", t.path.display(), t.offset),
+            Some((p, o)) => format!("{word}\u{0}{}:{o}", p.display()),
             None => word.to_string(),
         };
         // an answer from before the last edit or disk change is stale
         if self.usages.get(&key).is_none_or(|(g, _)| *g != index_gen) {
             self.usages.insert(key.clone(), (index_gen, None));
-            let files: Vec<PathBuf> = self
+            let root = self
                 .project
                 .as_ref()
-                .map(|p| p.files.iter().filter(|f| is_code(f)).cloned().collect())
+                .map(|p| p.root.clone())
                 .unwrap_or_default();
             // open tabs count as they are now, saved or not
-            let open: HashMap<PathBuf, String> = self
-                .tabs
-                .iter()
-                .map(|t| (t.path.clone(), t.text.clone()))
-                .collect();
+            let open = self.open_texts(true);
             let (tx, rx) = channel();
-            let (w, k, c) = (word.to_string(), key.clone(), self.ctx.clone());
-            std::thread::spawn(move || {
-                let mut found = Vec::new();
-                for f in files {
-                    let Some(text) = open
-                        .get(&f)
-                        .cloned()
-                        .or_else(|| std::fs::read_to_string(&f).ok())
-                    else {
-                        continue;
-                    };
-                    let hits = crate::refactor::occurrences(&text, &w);
-                    let syms =
-                        (target.is_some() && !hits.is_empty()).then(|| crate::kotlin::scan(&text));
-                    for r in hits {
-                        if let (Some(t), Some(s)) = (&target, &syms)
-                            && !t.is_use(&f, &text, s, r.start)
-                        {
-                            continue;
+            let (w, k) = (word.to_string(), key.clone());
+            match target {
+                Some(t) => self.xref.find_usages("hover", t, open, root, move |found| {
+                    let _ = tx.send((k, index_gen, found));
+                }),
+                // not known (yet): every place that spells the name
+                None => self.xref.submit("hover", move |s, stale| {
+                    let mut found = Vec::new();
+                    for f in s.code_files(&root).iter() {
+                        if stale() {
+                            return;
                         }
-                        found.push(found_line(&f, &text, r.start));
+                        let Some(text) = open
+                            .get(f)
+                            .map(|t| t.to_string())
+                            .or_else(|| std::fs::read_to_string(f).ok())
+                        else {
+                            continue;
+                        };
+                        for r in crate::refactor::occurrences(&text, &w) {
+                            found.push(found_line(f, &text, r.start));
+                        }
                     }
-                }
-                let _ = tx.send((k, index_gen, found));
-                if let Some(c) = c {
-                    c.request_repaint();
-                }
-            });
-            self.usages_rx.push(rx);
+                    let _ = tx.send((k, index_gen, found));
+                }),
+            }
+            self.usages_rx.push((key.clone(), index_gen, rx));
         }
         self.usages.get(&key).and_then(|(_, f)| f.as_ref())
     }
 
-    /// `usage_target` for the hovered name, worked out once per place and text version (it reads
-    /// files and walks class hierarchies: too slow for every frame).
-    fn hover_target(&mut self, at: usize) -> Option<crate::usage::Target> {
-        let t = self.tabs.get(self.active)?;
-        let key = (t.path.clone(), at, t.rev, self.index.generation);
-        if let Some((k, target)) = &self.hover_target
-            && *k == key
-        {
-            return target.clone();
-        }
-        let target = self.usage_target(at);
-        self.hover_target = Some((key, target.clone()));
-        target
+    /// The declaration the hovered name means, from the worker's pass over the file.
+    fn hover_target(&mut self, at: usize) -> Option<crate::resolve::DeclRef> {
+        self.ref_target(at)
     }
 
     /// The card shown while ⌘ (or Ctrl) is held over a name: where it is declared and its usages.
@@ -171,10 +172,15 @@ impl App {
             .get(self.active)
             .map(|t| t.path.clone())
             .unwrap_or_default();
-        let mut defs = self.index.definitions(word, &path);
+        let mut defs = self.index.read().definitions(word, &path);
         // the one declaration this place means, when that is known
-        if let Some(t) = self.hover_target(at) {
-            defs.retain(|d| d.path == t.path && d.offset == t.offset);
+        if let Some((tp, to)) = self.hover_target(at) {
+            defs.retain(|d| d.path == tp && d.offset == to);
+            if defs.is_empty()
+                && let Some(h) = self.decl_hit(&(tp, to))
+            {
+                defs.push(h);
+            }
         }
         let root = self
             .project

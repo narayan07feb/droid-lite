@@ -33,6 +33,9 @@ pub(super) struct TabBlame {
     seen_at: Option<Instant>,
 }
 
+/// The Current changes lists, with the branch and HEAD commit read with them.
+type Refreshed = (git::Changes, Option<String>, Option<String>);
+
 #[derive(Default)]
 pub(super) struct GitState {
     pub show_column: bool,
@@ -40,14 +43,22 @@ pub(super) struct GitState {
     history: Vec<Commit>,
     history_rx: Option<Receiver<Vec<Commit>>>,
     /// Open diff panel: title and `git show` / `git diff` output.
-    commit: Option<(String, Vec<String>)>,
+    pub(super) commit: Option<(String, Vec<String>)>,
     /// The diff panel shows one column (unified) instead of old | new side by side.
     unified: bool,
+    /// The panel's change the last jump went to (an index into its changes in the current layout).
+    pub(super) panel_cur: Option<usize>,
+    /// Rows of the panel's change that flashes, and since when.
+    pub(super) panel_flash: Option<(std::ops::Range<usize>, Instant)>,
+    /// A row to scroll to the middle of the panel next frame.
+    panel_scroll: Option<usize>,
+    /// The panel's changes, counted for the layout (true: unified) they are in.
+    panel_ranges: Option<(bool, Vec<std::ops::Range<usize>>)>,
     commit_rx: Option<Receiver<(String, String)>>,
     /// Uncommitted files and the branch's changes (refreshed in the background).
     pub changes: Option<git::Changes>,
-    changes_rx: Option<Receiver<git::Changes>>,
-    /// Set by file-system events and git commands; the next Pull request tab frame refreshes.
+    changes_rx: Option<Receiver<Refreshed>>,
+    /// Set by file-system events and git commands; the next Current changes tab frame refreshes.
     pub changes_stale: bool,
     commit_message: String,
     /// Open pull requests for the base PR picker (loaded when the picker opens).
@@ -60,7 +71,7 @@ pub(super) struct GitState {
 }
 
 /// Discard one file's changes: the uncommitted ones, or what this branch changed in it.
-enum Revert {
+pub(super) enum Revert {
     Working { path: PathBuf, untracked: bool },
     Branch { path: PathBuf, base: String },
 }
@@ -168,6 +179,7 @@ impl App {
         {
             g.commit = Some((title, text.lines().map(String::from).collect()));
             g.commit_rx = None;
+            (g.panel_cur, g.panel_flash, g.panel_scroll, g.panel_ranges) = (None, None, None, None);
         }
     }
 
@@ -189,6 +201,55 @@ impl App {
     /// Shows a diff (of a commit or a file) in the diff window.
     pub(super) fn show_diff_text(&mut self, title: String, text: String) {
         self.git.commit = Some((title, text.lines().map(String::from).collect()));
+        (
+            self.git.panel_cur,
+            self.git.panel_flash,
+            self.git.panel_scroll,
+            self.git.panel_ranges,
+        ) = (None, None, None, None);
+    }
+
+    /// The docked diff panel's changes in its current layout (unified lines or side-by-side rows),
+    /// counted once per diff and layout.
+    fn panel_changes(&mut self) -> Vec<std::ops::Range<usize>> {
+        let unified = self.git.unified;
+        if let Some((u, r)) = &self.git.panel_ranges
+            && *u == unified
+        {
+            return r.clone();
+        }
+        let r = self
+            .git
+            .commit
+            .as_ref()
+            .map_or_else(Vec::new, |(_, l)| panel_ranges(l, unified));
+        self.git.panel_ranges = Some((unified, r.clone()));
+        r
+    }
+
+    /// The next or previous change of the docked diff panel, through every file of its diff; it
+    /// centres the change and flashes it.
+    pub(super) fn panel_jump(&mut self, forward: bool) {
+        let ch = self.panel_changes();
+        // nothing picked yet: Next starts at the first change, Previous at the last
+        let from = if forward { 0 } else { usize::MAX };
+        match super::diff_view::step(&ch, self.git.panel_cur, from, forward) {
+            super::diff_view::Step::At(i) => {
+                self.git.panel_cur = Some(i);
+                self.git.panel_flash = Some((ch[i].clone(), Instant::now()));
+                self.git.panel_scroll = Some(ch[i].start);
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint();
+                }
+            }
+            super::diff_view::Step::OtherFile => {
+                self.status = match (ch.is_empty(), forward) {
+                    (true, _) => "This diff has no changes".into(),
+                    (false, true) => "That was the last change of this diff".into(),
+                    (false, false) => "That was the first change of this diff".into(),
+                };
+            }
+        }
     }
 
     /// Settings key of the base choice for the current branch.
@@ -223,20 +284,41 @@ impl App {
             let c = ctx.clone();
             std::thread::spawn(move || {
                 // gh may use the network: never on the UI thread
-                let _ = tx.send(git::changes(&root, choice.as_deref()));
+                let ch = git::changes(&root, choice.as_deref());
+                let _ = tx.send((ch, git::branch(&root), git::head_sha(&root)));
                 c.request_repaint();
             });
             self.git.changes_rx = Some(rx);
         }
         if let Some(rx) = &self.git.changes_rx
-            && let Ok(ch) = rx.try_recv()
+            && let Ok((ch, branch, head)) = rx.try_recv()
         {
             self.git.changes = Some(ch);
             self.git.changes_rx = None;
+            // a commit, or a branch switched outside Droid Lite: the branch name and the
+            // PR list's "● current" follow
+            self.branch = branch;
+            self.prs.head = head;
         }
     }
 
-    fn revert_file(&mut self, root: &Path, r: Revert) {
+    pub(super) fn revert_file(&mut self, root: &Path, r: Revert) {
+        if self.refuse_during_checkout() {
+            return;
+        }
+        if self.waits_for_saves() {
+            let (path, kind) = match &r {
+                Revert::Working { path, .. } => (path, "working"),
+                Revert::Branch { path, .. } => (path, "branch"),
+            };
+            let what = format!("Git revert {}", super::short_name(path));
+            let key = format!("git revert {kind} {}", path.display());
+            let (at, writes) = (root.to_path_buf(), vec![path.clone()]);
+            self.settle_saves_of(&key, &what, Some(root), writes, move |a| {
+                a.revert_file(&at, r)
+            });
+            return;
+        }
         let (path, res) = match r {
             Revert::Working {
                 path,
@@ -264,10 +346,21 @@ impl App {
         self.git.changes_stale = true;
     }
 
-    fn git_command(&mut self, args: &[&str]) {
+    pub(super) fn git_command(&mut self, args: &[&str]) {
+        if self.refuse_during_checkout() {
+            return;
+        }
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
             return;
         };
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let again =
+            move |a: &mut App| a.git_command(&owned.iter().map(String::as_str).collect::<Vec<_>>());
+        let what = format!("git {}", args.join(" "));
+        let key = format!("{what} in {}", root.display());
+        if !self.settle_git_saves(&key, &what, &root, again) {
+            return;
+        }
         match git::run(&root, args) {
             Ok(()) => self.status = format!("git {} done", args.join(" ")),
             Err(e) => self.status = format!("git {}: {e}", args[0]),
@@ -275,6 +368,8 @@ impl App {
         self.git.changes_stale = true;
         if args[0] == "checkout" {
             self.branch = git::branch(&root);
+            // what waited was asked for on the old branch
+            self.drop_after_saves("a checkout ran first");
         }
     }
 
@@ -404,7 +499,7 @@ impl App {
         }
     }
 
-    /// The Pull request tab: the branch / pull request's files, uncommitted changes (stage, commit),
+    /// The Current changes tab: the branch / pull request's files, uncommitted changes (stage, commit),
     /// branch switch, and the open file's history.
     pub(super) fn git_panel(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -689,10 +784,15 @@ impl App {
     /// The diff of a commit or a file, docked beside the editor like Android Studio's diff:
     /// side by side (old | new, with line numbers) or unified. Esc or × closes it.
     pub(super) fn diff_panel(&mut self, ui: &mut Ui) {
+        if self.git.commit.is_none() {
+            return;
+        }
+        let mut open = !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut jump = None;
+        let keys = self.change_keys();
         let Some((title, lines)) = &self.git.commit else {
             return;
         };
-        let mut open = !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         right_row(ui, |ui| {
             if ui
                 .add(egui::Button::new(crate::icons::X).frame(false))
@@ -703,7 +803,27 @@ impl App {
             }
             let mut split = !self.git.unified;
             ui.checkbox(&mut split, "Side by side");
+            if self.git.unified == split {
+                // the changes are counted in the new layout's rows
+                (self.git.panel_cur, self.git.panel_flash) = (None, None);
+            }
             self.git.unified = !split;
+            jump = super::diff_view::jump_buttons(ui, [&keys[0], &keys[1]]);
+            // counted in the layout just picked, so a flip shows the right count at once
+            if self
+                .git
+                .panel_ranges
+                .as_ref()
+                .is_none_or(|(u, _)| *u != self.git.unified)
+            {
+                self.git.panel_ranges =
+                    Some((self.git.unified, panel_ranges(lines, self.git.unified)));
+            }
+            let n_changes = self.git.panel_ranges.as_ref().map_or(0, |(_, r)| r.len());
+            let at = super::diff_view::position(n_changes, self.git.panel_cur);
+            if !at.is_empty() {
+                ui.label(RichText::new(at).small().color(DIM));
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
             });
@@ -714,12 +834,38 @@ impl App {
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let code = crate::theme::t().code;
         let added = Color32::from_rgb(0x6A, 0xB0, 0x6A);
+        // a jump: centre its first row (show_rows spaces rows by row_h plus the item spacing)
+        let step_h = row_h + ui.spacing().item_spacing.y;
+        let centre = self
+            .git
+            .panel_scroll
+            .take()
+            .map(|r| (r as f32 * step_h - (ui.available_height() - row_h) / 2.0).max(0.0));
+        let flash = self.git.panel_flash.as_ref().and_then(|(rows, at)| {
+            let left = 1.0 - at.elapsed().as_secs_f32() / super::diff_view::FLASH.as_secs_f32();
+            (left > 0.0).then(|| (rows.clone(), left))
+        });
+        if flash.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let lit = |ui: &Ui, i: usize, rect: egui::Rect| {
+            if let Some((rows, s)) = &flash
+                && rows.contains(&i)
+            {
+                ui.painter()
+                    .rect_filled(rect, 0.0, INFO.gamma_multiply(0.30 * s));
+            }
+        };
+        let scroll = |s: egui::ScrollArea| match centre {
+            Some(y) => s.vertical_scroll_offset(y),
+            None => s,
+        };
         if self.git.unified {
-            egui::ScrollArea::both()
+            scroll(egui::ScrollArea::both())
                 .id_salt("diff-unified")
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, lines.len(), |ui, range| {
-                    for l in &lines[range] {
+                    for (i, l) in lines[range.clone()].iter().enumerate() {
                         let color = if l.starts_with("+++") || l.starts_with("---") {
                             code
                         } else if l.starts_with('+') {
@@ -731,7 +877,9 @@ impl App {
                         } else {
                             code
                         };
-                        ui.label(RichText::new(l).monospace().size(size).color(color));
+                        let r = ui.label(RichText::new(l).monospace().size(size).color(color));
+                        let full = r.rect.with_max_x(ui.max_rect().right());
+                        lit(ui, range.start + i, full);
                     }
                 });
         } else {
@@ -741,15 +889,16 @@ impl App {
                     .size()
                     .x
             });
-            egui::ScrollArea::vertical()
+            scroll(egui::ScrollArea::vertical())
                 .id_salt("diff-split")
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, rows.len(), |ui, range| {
-                    for row in &rows[range] {
+                    for (i, row) in rows[range.clone()].iter().enumerate() {
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), row_h),
                             Sense::hover(),
                         );
+                        lit(ui, range.start + i, rect);
                         let p = ui.painter_at(rect);
                         let text = |p: &egui::Painter, x: f32, s: &str, c: Color32| {
                             p.text(
@@ -804,7 +953,32 @@ impl App {
         if !open {
             self.git.commit = None;
         }
+        if let Some(fwd) = jump {
+            self.panel_jump(fwd);
+        }
     }
+}
+
+/// The changes of a diff text: runs of removed and added lines (unified, counted in `lines`) or of
+/// changed side-by-side rows (counted in [`side_rows`]). Inside a hunk a line is a change by its
+/// first char, so a removed `-- comment` line is not taken for a `---` file header.
+fn panel_ranges(lines: &[String], unified: bool) -> Vec<std::ops::Range<usize>> {
+    if !unified {
+        return super::diff_view::changes(
+            side_rows(lines)
+                .iter()
+                .map(|r| matches!(r, SideRow::Pair { changed: true, .. })),
+        );
+    }
+    let mut in_hunk = false;
+    super::diff_view::changes(lines.iter().map(|l| {
+        if l.starts_with("diff --") {
+            in_hunk = false; // `diff --git`, or `diff --cc` of a merge
+        } else if l.starts_with("@@") {
+            in_hunk = true;
+        }
+        in_hunk && (l.starts_with('+') || l.starts_with('-'))
+    }))
 }
 
 /// One row of the side-by-side diff: old line (number, text), new line, and what happened.
@@ -1175,7 +1349,34 @@ pub(super) fn paint_changes(
 
 #[cfg(test)]
 mod tests {
-    use super::{SideRow, side_rows};
+    use super::{SideRow, panel_ranges, side_rows};
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // ranges of lines, not a range to collect
+    fn a_removed_comment_line_inside_a_hunk_is_a_change_not_a_header() {
+        let lines: Vec<String> = [
+            "diff --git a/q.sql b/q.sql",
+            "--- a/q.sql",
+            "+++ b/q.sql",
+            "@@ -1,2 +1,1 @@",
+            " select 1;",
+            "--- old note",
+            "-- note",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            panel_ranges(&lines, true),
+            [5..7],
+            "unified: both removed lines"
+        );
+        assert_eq!(
+            panel_ranges(&lines, false).len(),
+            1,
+            "side by side: one change"
+        );
+    }
 
     fn pair(old: Option<(usize, &str)>, new: Option<(usize, &str)>, changed: bool) -> SideRow {
         let s = |x: Option<(usize, &str)>| x.map(|(n, t)| (n, t.to_string()));

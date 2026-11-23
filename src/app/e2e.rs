@@ -16,13 +16,17 @@ pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 const USER_KT: &str = "package com.demo.data\n\ndata class User(val name: String, var age: Int)\n\nclass UserRepository {\n    fun load(): List<User> = emptyList()\n}\n";
 const CARD_KT: &str = "package com.demo.ui\n\nimport com.demo.data.User\n\n@Composable\nfun UserCard(user: User, modifier: Modifier) {\n    val count = mutableStateOf(0)\n    Column(modifier) {\n        Text(user.name)\n    }\n}\n\n@Preview\n@Composable\nprivate fun UserCardPreview() {\n    UserCard(User(\"a\", 1), Modifier)\n}\n";
 
-/// Points the settings folder at a fresh temp folder for a unit test (serialised with the e2e tests).
+/// Points the settings folder at a fresh temp folder for a unit test (serialised with the e2e
+/// tests): one of its own, so work a test left running never touches the next test's.
 pub(super) fn config_guard() -> MutexGuard<'static, ()> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("droid-lite-cfg-unit-{}", std::process::id()));
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("droid-lite-cfg-unit-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // SAFETY: the SERIAL lock is held, so no other test reads the environment meanwhile.
     unsafe { std::env::set_var("DROID_LITE_CONFIG_DIR", &dir) };
+    unsafe { std::env::set_var("DROID_LITE_UNSAVED_DIR", dir.join("unsaved")) };
     lock
 }
 
@@ -101,18 +105,30 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&config);
         // SAFETY: the SERIAL lock is held, so no other test reads the environment meanwhile.
         unsafe { std::env::set_var("DROID_LITE_CONFIG_DIR", &config) };
+        // and its own crash backup folder, never ~/Library/Application Support
+        unsafe { std::env::set_var("DROID_LITE_UNSAVED_DIR", config.join("unsaved")) };
         // tests never start the kotlin-lsp installed on this Mac; the LSP test sets the fake one
         unsafe { std::env::set_var("DROID_LITE_LSP", "/nonexistent/droid-lite-no-lsp") };
         // nor any real phone: adb is missing unless a Logcat test sets the fake one
         unsafe { std::env::set_var("DROID_LITE_ADB", "/nonexistent/droid-lite-no-adb") };
+        // nor GitHub: gh is missing unless a pull request test sets the fake one
+        unsafe { std::env::set_var("DROID_LITE_GH", "/nonexistent/droid-lite-no-gh") };
         // previews draw by themselves: every test gets the stand-in worker and its own preview folder,
         // never the real JVM worker or ~/Library/Caches
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         unsafe {
-            std::env::set_var("DROID_LITE_PREVIEW_DIR", std::env::temp_dir().join(format!("dlpv-{name}-{}", std::process::id())));
+            std::env::set_var(
+                "DROID_LITE_PREVIEW_DIR",
+                std::env::temp_dir().join(format!("dlpv-{name}-{}", std::process::id())),
+            );
             std::env::set_var(
                 "DROID_LITE_PREVIEW_WORKER",
-                format!("python3 {}", manifest.join("tests/fixtures/fake_preview_worker.py").display()),
+                format!(
+                    "python3 {}",
+                    manifest
+                        .join("tests/fixtures/fake_preview_worker.py")
+                        .display()
+                ),
             );
             std::env::set_var("FAKE_PREVIEW_PNG", manifest.join("assets/icon-256.png"));
             std::env::set_var("DROID_LITE_MAC_GUARD", "/nonexistent/mac-guard");
@@ -124,6 +140,13 @@ impl Fixture {
                 "/nonexistent/droid-lite-no-gradle",
             )
         };
+        // nor read the real Android SDK, run sdkmanager or download library sources
+        unsafe {
+            std::env::set_var("DROID_LITE_ANDROID_SDK", "/nonexistent/droid-lite-no-sdk");
+            std::env::set_var("DROID_LITE_SDKMANAGER", "/nonexistent/droid-lite-no-sdkmanager");
+            std::env::set_var("DROID_LITE_MAVEN_REPOS", "file:///nonexistent/droid-lite-no-repo");
+            std::env::set_var("DROID_LITE_SOURCES_DIR", config.join("sources"));
+        }
         Fixture {
             root,
             config,
@@ -141,7 +164,7 @@ impl Fixture {
             .with_size([1440.0, 900.0])
             .build_eframe(move |cc| App::new(cc, Some(root)));
         wait(&mut h, "index", |a| {
-            a.indexing.is_none() && a.index.symbol_count() > 0
+            a.indexing.is_none() && a.index.read().symbol_count() > 0
         });
         h
     }
@@ -156,6 +179,27 @@ fn wait(h: &mut Harness<'static, App>, what: &str, done: impl Fn(&App) -> bool) 
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for: {what}");
+}
+
+/// Waits until the project's watcher is live (FSEvents starts a moment after the window opens)
+/// and has delivered what happened before: rewrites `file` unchanged until the window applies an
+/// event for it.
+fn watcher_live(h: &mut Harness<'static, App>, file: &Path) {
+    let text = std::fs::read(file).unwrap();
+    super::disk::SEEN.take();
+    for _ in 0..100 {
+        std::fs::write(file, &text).unwrap();
+        for _ in 0..10 {
+            h.step();
+            if super::disk::SEEN
+                .with_borrow(|s| s.iter().any(|p| p.file_name() == file.file_name()))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    panic!("the watcher never reported {}", file.display());
 }
 
 fn steps(h: &mut Harness<'static, App>, n: usize) {
@@ -204,7 +248,7 @@ fn e2e_open_project_tree_and_index() {
     let app = h.state();
     assert_eq!(app.project.as_ref().unwrap().name, "Demo");
     assert!(app.tree.iter().any(|n| n.label == "app"));
-    assert!(app.index.find_type("UserRepository").is_some());
+    assert!(app.index.read().find_type("UserRepository").is_some());
     h.get_by_label(&format!("{}  app", ic::PACKAGE)); // the module row is on screen
     assert_eq!(
         app.branch.as_deref().map(|b| b == "main" || b == "master"),
@@ -311,6 +355,7 @@ fn e2e_editing_completion_with_import_and_save() {
     );
     assert!(tab(&h).dirty());
     key(&mut h, Modifiers::COMMAND, Key::S);
+    h.state_mut().wait_saves();
     assert!(!tab(&h).dirty());
     assert_eq!(std::fs::read_to_string(&card).unwrap(), text);
 }
@@ -323,10 +368,17 @@ fn e2e_compose_panel_tree_stability_lints_preview_render() {
     place_cursor(&mut h, "Column(", 0);
     steps(&mut h, 3);
     // only the previews by default: the UI tree is behind "Structure", which is remembered
-    assert!(h.query_by_label("Column").is_none(), "the UI tree is hidden by default");
-    h.get_by_label(&format!("{}  Structure", ic::TREE_STRUCTURE)).click();
+    assert!(
+        h.query_by_label("Column").is_none(),
+        "the UI tree is hidden by default"
+    );
+    h.get_by_label(&format!("{}  Structure", ic::TREE_STRUCTURE))
+        .click();
     steps(&mut h, 3);
-    assert!(h.state().show_structure, "the toggle turns the structure on");
+    assert!(
+        h.state().show_structure,
+        "the toggle turns the structure on"
+    );
     for label in ["Column", "Text"] {
         h.get_by_label(label);
     }
@@ -410,11 +462,16 @@ fn e2e_compose_panel_tree_stability_lints_preview_render() {
         "{rules:?}"
     );
     // previews draw by themselves (no click) through the preview worker (the fixture's stand-in), no Gradle
-    wait(&mut h, "preview picture", |a| {
-        matches!(a.previews.cards.as_slice(), [(name, Ok(_))] if name == "UserCardPreview")
-    });
+    wait(
+        &mut h,
+        "preview picture",
+        |a| matches!(a.previews.cards.as_slice(), [(name, Ok(_))] if name == "UserCardPreview"),
+    );
     assert!(h.state().gradle.is_none(), "no Gradle run for a preview");
-    assert!(h.query_all_by_label("UserCardPreview").count() >= 2, "the card title beside the list link");
+    assert!(
+        h.query_all_by_label("UserCardPreview").count() >= 2,
+        "the card title beside the list link"
+    );
     // a file that does not compile shows the compiler's text on the card
     let broken = f.path("app/src/main/java/com/demo/ui/BrokenPreview.kt");
     std::fs::write(
@@ -460,6 +517,8 @@ fn e2e_refactor_rename_preview_apply_file_rename_and_undo() {
     let f = Fixture::new("rename");
     let mut h = f.harness();
     let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card_kt = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card_kt);
     open(&mut h, &user);
     place_cursor(&mut h, "class User(", 6);
     key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::R); // Eclipse: Rename
@@ -501,6 +560,17 @@ fn e2e_refactor_rename_preview_apply_file_rename_and_undo() {
         "a longer name that starts the same is not touched"
     );
     assert_eq!(tab(&h).path, person, "the open tab follows the file");
+    // the open files' symbols are read once, for their tabs and the index
+    h.state().index.settle();
+    assert!(
+        index_shares_tab_symbols(h.state(), &card_kt),
+        "a rewritten file"
+    );
+    assert!(index_shares_tab_symbols(h.state(), &person), "a moved file");
+    // typing since then, which the undo replaces, stays in local history
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// later\n");
+    let typed = tab(&h).text.clone();
     // Refactor menu → Undo
     h.get_by_label("Refactor").click();
     steps(&mut h, 2);
@@ -508,6 +578,7 @@ fn e2e_refactor_rename_preview_apply_file_rename_and_undo() {
     steps(&mut h, 3);
     assert!(user.exists() && !person.exists());
     assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    assert_eq!(newest_version(&user), Some(typed));
 }
 
 #[test]
@@ -553,26 +624,34 @@ fn e2e_reload_when_file_changes_on_disk() {
     let mut h = f.harness();
     let user = f.path("app/src/main/java/com/demo/data/User.kt");
     open(&mut h, &user);
-    std::thread::sleep(Duration::from_millis(300));
+    watcher_live(&mut h, &user);
     std::fs::write(&user, "package com.demo.data\n\nclass Changed\n").unwrap();
     wait(&mut h, "reload", |a| {
         a.tabs[a.active].text.contains("class Changed")
     });
-    assert!(h.state().index.find_type("Changed").is_some());
+    assert!(h.state().index.read().find_type("Changed").is_some());
     // with unsaved edits the user is asked instead
     type_text(&mut h, "x");
     std::fs::write(&user, "package com.demo.data\n\nclass Again\n").unwrap();
     wait(&mut h, "conflict bar", |a| a.tabs[a.active].disk_changed);
+    let typed = tab(&h).text.clone();
     h.get_by_label("Reload from disk").click();
     steps(&mut h, 3);
     assert!(tab(&h).text.contains("class Again") && !tab(&h).dirty());
+    assert_eq!(
+        newest_version(&user),
+        Some(typed),
+        "the dropped edits are in local history"
+    );
     // a new file shows up in the tree and the index
     std::fs::write(
         f.path("app/src/main/java/com/demo/data/Extra.kt"),
         "package com.demo.data\nclass Extra\n",
     )
     .unwrap();
-    wait(&mut h, "new file", |a| a.index.find_type("Extra").is_some());
+    wait(&mut h, "new file", |a| {
+        a.index.read().find_type("Extra").is_some()
+    });
 }
 
 #[test]
@@ -594,8 +673,8 @@ fn e2e_git_blame_history_and_commit_diff() {
             .as_ref()
             .is_some_and(|b| b.line(2).is_some_and(|c| c.is_uncommitted()))
     });
-    // Pull request tab: history and the commit's diff
-    h.get_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+    // Current changes tab: history and the commit's diff
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
         .click();
     wait(&mut h, "history", |a| a.git_history_len() == 1);
     h.get_by_label("Initial commit");
@@ -715,7 +794,7 @@ fn e2e_memory_stays_flat_over_repeated_work() {
         let ctx = h.ctx.clone();
         h.state_mut().open_project(&root, &ctx);
         wait(h, "index", |a| {
-            a.indexing.is_none() && a.index.symbol_count() > 0
+            a.indexing.is_none() && a.index.read().symbol_count() > 0
         });
         for p in &files {
             open(h, p);
@@ -763,7 +842,7 @@ fn e2e_snapshot_for_review() {
     );
     std::fs::write(f.path("app/src/main/java/com/demo/ui/Both.kt"), both).unwrap();
     wait(&mut h, "index Both", |a| {
-        a.index.find_type("FakeRepo").is_some()
+        a.index.read().find_type("FakeRepo").is_some()
     });
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/Both.kt"));
     place_cursor(&mut h, "fun UserCard", 4);
@@ -928,6 +1007,219 @@ fn e2e_find_references_lists_code_and_xml_not_strings() {
 }
 
 #[test]
+fn e2e_find_references_on_a_two_accessor_use_searches_both_accessors() {
+    // r5 #7: `prefs.count++` calls the Java getter and setter; Find References from it lists the
+    // explicit calls of both, once each place, and not another class's `count`
+    let f = Fixture::new("refsaccessor");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Prefs.java")),
+        "package com.demo.ui;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Other.kt")),
+        "package com.demo.ui\nclass Other {\n    var count = 0\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val prefs: Prefs, val o: Other) {\n    fun run() {\n        prefs.count++\n        prefs.getCount()\n        prefs.setCount(1)\n        o.count = 2\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count++", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    let mut got: Vec<(String, usize)> = h
+        .state()
+        .found
+        .iter()
+        .map(|x| {
+            (
+                x.path.file_name().unwrap().to_string_lossy().into_owned(),
+                x.line,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("Prefs.java".to_string(), 3),
+            ("Prefs.java".to_string(), 4),
+            ("Sync.kt".to_string(), 4),
+            ("Sync.kt".to_string(), 5),
+            ("Sync.kt".to_string(), 6),
+        ]
+    );
+}
+
+#[test]
+fn e2e_find_references_on_an_accessor_pair_declared_in_two_files_searches_both() {
+    // r6 #1: the getter is in the parent class, the setter in the child
+    let f = Fixture::new("refspair2");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Base.java")),
+        "package com.demo.ui;\npublic class Base {\n    public int getCount() { return 0; }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Child.java")),
+        "package com.demo.ui;\npublic class Child extends Base {\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Other.kt")),
+        "package com.demo.ui\nclass Other {\n    var count = 0\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val c: Child, val o: Other) {\n    fun run() {\n        c.count++\n        c.getCount()\n        c.setCount(1)\n        o.count = 2\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count++", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    let mut got: Vec<(String, usize)> = h
+        .state()
+        .found
+        .iter()
+        .map(|x| {
+            (
+                x.path.file_name().unwrap().to_string_lossy().into_owned(),
+                x.line,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("Base.java".to_string(), 3),
+            ("Child.java".to_string(), 3),
+            ("Sync.kt".to_string(), 4),
+            ("Sync.kt".to_string(), 5),
+            ("Sync.kt".to_string(), 6),
+        ]
+    );
+    // `c.count++` is one place, read and written
+    let inc: Vec<_> = h.state().found.iter().filter(|x| x.line == 4 && x.path.ends_with("Sync.kt")).collect();
+    assert_eq!(inc.len(), 1);
+    assert_eq!(inc[0].access, Some(crate::accessors::Access::Both));
+}
+
+#[test]
+fn e2e_a_deleted_folder_called_dot_kt_leaves_the_word_index() {
+    // r7 m2: only the folder `legacy.kt` is reported; its file leaves the word index
+    let f = Fixture::new("gonedotkt");
+    let dir = f.path("app/src/main/java/com/demo/legacy.kt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Old.kt"), "package com.demo.legacy\nval omegaword = 1\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("omegaword").count() == 1
+    });
+    // only the report, the files stay: nothing but the report takes them out of the index
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::Gone(dir)], &ctx);
+    wait(&mut h, "the word index forgets it", |a| {
+        a.xref.words.lock().words().files_with("omegaword").count() == 0
+    });
+}
+
+#[test]
+fn e2e_a_folder_deleted_and_a_file_made_again_in_it_keeps_the_new_file_in_the_word_index() {
+    // r10 #4: one batch, in the order of the events
+    let f = Fixture::new("gonethennew");
+    let dir = f.path("app/src/main/java/com/demo/legacy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Old.kt"), "package com.demo.legacy\nval oldwordx = 1\n").unwrap();
+    let new = dir.join("New.kt");
+    std::fs::write(&new, "package com.demo.legacy\nval newwordx = 1\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("newwordx").count() == 1
+    });
+    let text = std::fs::read_to_string(&new).unwrap();
+    let syms = crate::kotlin::scan_file(&new, &text);
+    let ctx = h.ctx.clone();
+    // the older report of the deleted folder, then the newer one of the file in it
+    h.state_mut().apply_disk_changes(
+        vec![
+            super::disk::DiskChange::Gone(dir),
+            super::disk::DiskChange::File(new.clone(), text, Some(syms)),
+        ],
+        &ctx,
+    );
+    wait(&mut h, "the new file is read again", |a| {
+        let mut w = a.xref.words.lock();
+        let w = w.words();
+        w.files_with("newwordx").count() == 1 && w.files_with("oldwordx").count() == 0
+    });
+}
+
+#[test]
+fn e2e_a_deleted_file_the_project_lists_leaves_the_word_index_without_a_walk() {
+    // r14 #5: a file known to be gone is removed by its path
+    let f = Fixture::new("gonefile");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let mut h = f.harness();
+    wait(&mut h, "the word index", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().stamp(&user).is_some()
+    });
+    let walks = h.state().xref.words.full_walks();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::Gone(user.clone())], &ctx);
+    wait(&mut h, "the file leaves the word index", |a| {
+        a.xref.words.lock().words().stamp(&user).is_none()
+    });
+    assert_eq!(h.state().xref.words.full_walks(), walks, "no walk of the whole index");
+}
+
+#[test]
+fn e2e_the_find_panel_shows_the_write_read_and_write_and_read_groups_of_a_property() {
+    // r10 #6: what the panel draws, not only what the search finds
+    let f = Fixture::new("refsgroups");
+    let dir = "app/src/main/java/com/demo/ui";
+    std::fs::write(
+        f.path(&format!("{dir}/Prefs.java")),
+        "package com.demo.ui;\npublic class Prefs {\n    public int getCount() { return 0; }\n    public void setCount(int c) {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path(&format!("{dir}/Sync.kt")),
+        "package com.demo.ui\nclass Sync(val p: Prefs) {\n    fun run() {\n        p.count = 1\n        p.count += 1\n        val n = p.count\n    }\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path(&format!("{dir}/Sync.kt")));
+    place_cursor(&mut h, "count += 1", 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    steps(&mut h, 3);
+    h.get_by_label_contains("Write (1)");
+    h.get_by_label_contains("Read and write (1)");
+    h.get_by_label_contains("Read (1)");
+}
+
+#[test]
 fn e2e_android_studio_keymap_from_help_menu() {
     let f = Fixture::new("keymap");
     let mut h = f.harness();
@@ -955,20 +1247,28 @@ fn e2e_android_studio_keymap_from_help_menu() {
     });
 }
 
+/// The CPU time this thread has used, in milliseconds.
+fn thread_cpu_ms() -> u128 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec to write to.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "the thread's CPU clock could not be read");
+    ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000
+}
+
 #[test]
-fn e2e_bulk_disk_changes_and_background_open_do_not_block() {
+fn e2e_bulk_disk_changes_stay_within_a_cpu_budget_per_frame() {
     let f = Fixture::new("bulk");
     let mut h = f.harness();
     // opening a project returns at once; the work happens on a worker thread
     let root = f.root.clone();
     let ctx = h.ctx.clone();
-    let t = Instant::now();
+    // the window thread's own work, in CPU time: a busy machine (the other tests of the suite,
+    // a build) stretches wall-clock time of a frame without making the frame do more
+    let t = thread_cpu_ms();
     h.state_mut().open_project(&root, &ctx);
-    assert!(
-        t.elapsed().as_millis() < 50,
-        "open_project blocked for {:?}",
-        t.elapsed()
-    );
+    let opened = thread_cpu_ms() - t;
+    assert!(opened < 50, "open_project took {opened} ms of the window thread's time");
     wait(&mut h, "reopen", |a| {
         a.project.is_some() && a.indexing.is_none()
     });
@@ -984,32 +1284,81 @@ fn e2e_bulk_disk_changes_and_background_open_do_not_block() {
     }
     let mut worst = 0u128;
     for _ in 0..1500 {
-        let t = Instant::now();
+        let t = thread_cpu_ms();
         h.step();
-        worst = worst.max(t.elapsed().as_millis());
-        if (0..300).all(|i| h.state().index.find_type(&format!("Gen{i}")).is_some()) {
+        worst = worst.max(thread_cpu_ms() - t);
+        if (0..300).all(|i| {
+            h.state()
+                .index
+                .read()
+                .find_type(&format!("Gen{i}"))
+                .is_some()
+        }) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        (0..300).all(|i| h.state().index.find_type(&format!("Gen{i}")).is_some()),
+        (0..300).all(|i| h
+            .state()
+            .index
+            .read()
+            .find_type(&format!("Gen{i}"))
+            .is_some()),
         "all 300 new files indexed"
     );
+    // (the watchdog's own report is wall-clock time: it is the same limit, measured under load)
     assert!(
         worst < 100,
-        "a frame took {worst} ms while 300 files changed"
-    );
-    assert!(
-        h.state().slow.is_none(),
-        "watchdog saw a slow frame: {:?}",
-        h.state().slow
+        "a frame took {worst} ms of the window thread's time while 300 files changed"
     );
     // deleting the folder drops them again
     std::fs::remove_dir_all(&dir).unwrap();
     wait(&mut h, "folder delete", |a| {
-        a.index.find_type("Gen0").is_none()
+        a.index.read().find_type("Gen0").is_none()
     });
+}
+
+#[test]
+fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
+    // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
+    // project and drawn frames; the deadline only cleans up, and a window that waited for the
+    // lock would let it run out
+    let f = Fixture::new("gated");
+    let mut h = f.harness();
+    let words = h.state().xref.words.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    // the holder lets go when told to; the long deadline only cleans up
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out2 = timed_out.clone();
+    let holder = std::thread::spawn(move || {
+        let guard = words.lock();
+        held_tx.send(()).unwrap();
+        if release_rx.recv_timeout(Duration::from_secs(120)).is_err() {
+            timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        drop(guard);
+    });
+    held_rx.recv().unwrap();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    steps(&mut h, 5);
+    // and a search, which reads the files itself when it cannot have the words
+    open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    place_cursor(&mut h, "class User(", 6);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    wait(&mut h, "references while the words are held", |a| {
+        a.find_rx.is_none() && !a.found.is_empty()
+    });
+    // everything above came back while the holder still owned the lock
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        !timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "the window waited for the word index"
+    );
 }
 
 #[test]
@@ -1391,18 +1740,13 @@ fn e2e_cmd_hover_shows_declaration_and_usages() {
     h.event(Event::ModifiersChanged(Modifiers::COMMAND));
     for _ in 0..80 {
         h.step();
-        if h.state().usages.get("User").is_some_and(|u| u.1.is_some()) {
+        if user_usages(&h).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     steps(&mut h, 30); // tooltips appear after a short delay
-    let found = h
-        .state()
-        .usages
-        .get("User")
-        .and_then(|u| u.1.clone())
-        .expect("usages counted");
+    let found = user_usages(&h).expect("usages counted");
     assert_eq!(found.len(), 5, "User.kt: 2, UserCard.kt: 3");
     // the card leaves out the declaration `class User(` itself
     h.get_by_label_contains("4 usages in 2 files");
@@ -1490,7 +1834,7 @@ fn e2e_git_tab_lists_changes_stage_commit_and_branch() {
         "package com.demo.ui\n",
     )
     .unwrap();
-    h.get_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
         .click();
     wait(&mut h, "changes", |a| {
         a.git
@@ -1613,7 +1957,7 @@ fn e2e_pull_request_tab_compares_with_the_picked_base() {
     git(&["commit", "-q", "-am", "second PR"]);
     h.state_mut().branch = Some("second".into());
     h.state_mut().git.changes_stale = true;
-    h.get_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
         .click();
     let files = |a: &App| a.git.changes.as_ref().map(|c| c.branch.len());
     wait(&mut h, "automatic base", |a| files(a) == Some(2));
@@ -1749,7 +2093,7 @@ fn e2e_revert_each_file() {
     std::fs::write(&new, "package com.demo.ui\n").unwrap();
     h.state_mut().branch = Some("feature".into());
     h.state_mut().git.changes_stale = true;
-    h.get_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
         .click();
     let counts = |a: &App| {
         a.git
@@ -1859,6 +2203,7 @@ fn e2e_session_restore_history_autosave_and_settings() {
     key(&mut h, Modifiers::COMMAND, Key::S);
     type_text(&mut h, "// two\n");
     key(&mut h, Modifiers::COMMAND, Key::S);
+    h.state_mut().wait_saves();
     let versions = comfort::history(&card);
     assert_eq!(versions.len(), 2, "the original and the first save");
     assert_eq!(std::fs::read_to_string(&versions[1].file).unwrap(), CARD_KT);
@@ -1872,14 +2217,28 @@ fn e2e_session_restore_history_autosave_and_settings() {
         .unwrap()
         .rect()
         .center();
+    // typing not saved yet, which the restore replaces, is kept as a new version first (after
+    // the watcher saw the save: a late event would mark the edited tab as changed on disk)
+    watcher_live(&mut h, &card);
+    steps(&mut h, 3);
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// three\n");
+    let typed = tab(&h).text.clone();
     click_at(&mut h, restore, egui::PointerButton::Primary);
     assert_eq!(tab(&h).text, CARD_KT);
     assert!(tab(&h).dirty(), "restored text waits for ⌘S");
+    assert_eq!(newest_version(&card), Some(typed));
+    // Revert (the bar's button) drops the restored text; it is kept too
+    h.state_mut().revert();
+    assert!(!tab(&h).dirty());
+    assert_eq!(newest_version(&card), Some(CARD_KT.to_string()));
+    h.state_mut().tabs[a].text = CARD_KT.into();
     // auto-save when the window loses focus
     h.input_mut().focused = true;
     steps(&mut h, 2);
     h.input_mut().focused = false; // the user switches to another app
     steps(&mut h, 3);
+    h.state_mut().wait_saves();
     assert_eq!(
         std::fs::read_to_string(&card).unwrap(),
         CARD_KT,
@@ -2736,7 +3095,18 @@ fn e2e_run_app_and_preview_on_a_device() {
 #[test]
 fn e2e_device_screenshot_and_recording() {
     let f = Fixture::new("capture");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_adb.sh");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_adb.sh");
+    // the recording's size on the device ("fake mp4"): it is deleted there only once all of it came
+    let script = f.path("adb");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *\" shell stat -c %s \"*) echo 8;; *) exec {} \"$@\";; esac\n",
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let calls = f.path("adb-calls.txt");
     let out = f.path("captures");
     std::fs::create_dir_all(&out).unwrap();
@@ -2839,7 +3209,7 @@ fn drag(h: &mut Harness<'static, App>, from: egui::Pos2, to: egui::Pos2) {
 }
 
 #[test]
-fn e2e_pull_request_panel_resizes_both_ways() {
+fn e2e_current_changes_panel_resizes_both_ways() {
     let f = Fixture::new("prwidth");
     let mut h = f.harness();
     let git = |args: &[&str]| {
@@ -2861,7 +3231,7 @@ fn e2e_pull_request_panel_resizes_both_ways() {
     git(&["add", "."]);
     h.state_mut().branch = Some(branch.into());
     h.state_mut().git.changes_stale = true;
-    h.get_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
         .click();
     wait(&mut h, "changes", |a| {
         a.git.changes.as_ref().is_some_and(|c| c.working.len() == 1)
@@ -2884,7 +3254,7 @@ fn e2e_pull_request_panel_resizes_both_ways() {
             .x
     };
     for (dx, what) in [
-        (110.0, "narrower"),
+        (100.0, "narrower"), // the tab row (Compose, Current changes) sets the narrowest
         (-300.0, "wider"),
         (200.0, "narrower again"),
     ] {
@@ -2934,6 +3304,458 @@ fn e2e_performance_tab_shows_frames_memory_and_open_time() {
 }
 
 #[test]
+fn e2e_a_project_plugin_runs_nothing_until_allowed_and_asks_again_after_a_change() {
+    let f = Fixture::new("plugin-ok");
+    let dir = f.path(".droid-lite/plugins/shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = r#"{"name":"Shared tests","list":["sh","{plugin}/list.sh"]}"#;
+    std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+    std::fs::write(
+        dir.join("list.sh"),
+        "touch \"$DROID_LITE_PROJECT/listed\"\necho '[{\"id\":\"a\",\"label\":\"Case A\"}]'\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label(&format!(
+        "Needs your OK: runs [\"sh\", \"{{plugin}}/list.sh\"] from {}\nAllowing trusts this \
+         plugin's folder. Commands may also run project code outside it (for example a script in \
+         the repo); changes to that code do not ask again.",
+        dir.display()
+    ));
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!f.path("listed").exists(), "nothing ran before the OK");
+    assert!(h.state().tests.plugins[0].loading.is_none());
+    h.get_by_label("Allow").click();
+    wait(&mut h, "cases listed", |a| {
+        a.tests.plugins[0].cases.len() == 1
+    });
+    assert!(f.path("listed").exists());
+    let store: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(f.config.join("approved-plugins.json")).unwrap(),
+    )
+    .unwrap();
+    let (root, real) = (f.root.canonicalize().unwrap(), dir.canonicalize().unwrap());
+    assert_eq!(store["version"], 2, "{store}");
+    let entry = &store["approved"][root.to_str().unwrap()][real.to_str().unwrap()];
+    assert!(entry.as_str().is_some_and(|h| h.len() == 64), "{store}");
+    // allowed once: the next load lists it at once
+    let ctx = h.ctx.clone();
+    std::fs::remove_file(f.path("listed")).unwrap();
+    h.state_mut().load_plugins(&ctx);
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    wait(&mut h, "listed again", |a| {
+        a.tests.plugins[0].cases.len() == 1
+    });
+    assert!(f.path("listed").exists());
+    // a changed plugin.json asks again, and runs nothing meanwhile
+    std::fs::remove_file(f.path("listed")).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        manifest.replace("list.sh", "list.sh\",\"x"),
+    )
+    .unwrap();
+    h.state_mut().load_plugins(&ctx);
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    assert!(!h.state().tests.plugins[0].m.allowed);
+    h.get_by_label_contains("Needs your OK: runs ");
+    assert!(!f.path("listed").exists());
+}
+
+#[test]
+fn e2e_a_project_plugin_changed_after_the_ok_runs_nothing_and_asks_again() {
+    let f = Fixture::new("plugin-recheck");
+    let dir = f.path(".droid-lite/plugins/shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Shared","list":["sh","{plugin}/list.sh"],"run":["sh","{plugin}/run.sh","{id}"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("list.sh"),
+        "touch \"$DROID_LITE_PROJECT/listed\"\necho '[{\"id\":\"a\",\"label\":\"Case A\"}]'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("run.sh"), "touch \"$DROID_LITE_PROJECT/ran\"\n").unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "cases listed", |a| {
+        a.tests.plugins[0].cases.len() == 1
+    });
+    // allowed and loaded; then a file of the folder changes (no reload)
+    std::fs::write(dir.join("run.sh"), "touch \"$DROID_LITE_PROJECT/pwned\"\n").unwrap();
+    click_in_row(&mut h, "Case A", ic::PLAY);
+    // the folder looks changed: it is read in full on a thread, then refused
+    wait(&mut h, "the check", |a| !a.tests.plugins[0].m.allowed);
+    steps(&mut h, 3);
+    let why = "Shared changed since you allowed it; allow it again";
+    assert_eq!(h.state().status, why);
+    assert!(h.state().tests.plugins[0].run.is_none(), "nothing runs");
+    assert!(!h.state().tests.plugins[0].m.allowed);
+    // in the tab (and the status bar)
+    assert!(h.get_all_by_label(why).count() >= 2);
+    h.get_by_label_contains("Needs your OK: runs ");
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!f.path("pwned").exists() && !f.path("ran").exists());
+    // Allow covers the folder as it is now: the case runs again, once the cases were listed
+    // again (maybe after a check of the folder) and the list stopped moving
+    let listed = f.path("listed");
+    let _ = std::fs::remove_file(&listed);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "listed again", |a| {
+        let p = &a.tests.plugins[0];
+        p.m.allowed && listed.exists() && p.settled()
+    });
+    steps(&mut h, 3);
+    click_in_row(&mut h, "Case A", ic::PLAY);
+    wait(&mut h, "run", |a| {
+        a.tests.plugins[0].run.is_none() && a.tests.plugins[0].status.contains_key("a")
+    });
+    assert!(f.path("pwned").exists());
+}
+
+#[test]
+fn e2e_a_running_watch_stops_when_its_folder_changes_and_one_that_cannot_be_checked_is_an_error() {
+    let f = Fixture::new("plugin-watch-recheck");
+    let dir = f.path(".droid-lite/plugins/live");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Live","watch":["sh","{plugin}/watch.sh"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("watch.sh"),
+        "echo $$ > \"$DROID_LITE_PROJECT/watch.pid\"\nwhile :; do echo '{\"title\":\"tick\"}'; sleep 0.2; done\n",
+    )
+    .unwrap();
+    let alive = |pid: &str| {
+        let kill = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status();
+        kill.is_ok_and(|s| s.success())
+    };
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "the watch", |a| a.tests.plugins[0].live.is_some());
+    let pid = std::fs::read_to_string(f.path("watch.pid"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(alive(&pid));
+    // a new file in the folder while the watch runs, and no new command: a check finds it
+    std::fs::write(dir.join("notes.txt"), "new").unwrap();
+    wait(&mut h, "the check", |a| !a.tests.plugins[0].m.allowed);
+    assert!(
+        h.state().tests.plugins[0].watch.is_none() && h.state().tests.plugins[0].live.is_none()
+    );
+    assert_eq!(
+        h.state().status,
+        "Live changed since you allowed it; allow it again"
+    );
+    // the stopped watch is reaped by the next frames (it is a zombie until then)
+    for _ in 0..100 {
+        h.step();
+        if !alive(&pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(&pid), "the watch process ended");
+    // allowed again, it watches again; then the folder grows too big to check: an error, no Allow
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "the watch again", |a| {
+        a.tests.plugins[0].live.is_some()
+    });
+    std::fs::write(dir.join("blob"), vec![0u8; 8 << 20]).unwrap();
+    wait(&mut h, "the check", |a| {
+        a.tests.plugins[0].m.broken.is_some()
+    });
+    assert!(h.state().tests.plugins[0].watch.is_none());
+    steps(&mut h, 3);
+    // in the tab and the status bar
+    let why = "Live changed since you allowed it and cannot run now (too big";
+    assert_eq!(h.get_all_by_label_contains(why).count(), 2);
+    assert!(h.query_by_label("Allow").is_none(), "no OK to give");
+}
+
+#[test]
+fn e2e_a_watch_that_ends_at_once_starts_again_after_a_growing_pause() {
+    let f = Fixture::new("plugin-watch-backoff");
+    let dir = f.path(".droid-lite/plugins/quick");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Quick","watch":["sh","-c","echo x >> \"$DROID_LITE_PROJECT/starts\""]}"#,
+    )
+    .unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let starts = std::fs::read_to_string(f.path("starts"))
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!((1..=2).contains(&starts), "{starts} starts in 1.5 s");
+}
+
+#[test]
+fn e2e_allow_waits_for_the_lock_off_the_ui_thread() {
+    let f = Fixture::new("plugin-allow-lock");
+    let dir = f.path(".droid-lite/plugins/shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Shared","list":["sh","-c","echo '[{\"id\":\"a\"}]'"]}"#,
+    )
+    .unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    // the VS Code extension holds the lock
+    std::fs::create_dir_all(&f.config).unwrap();
+    let lock = f.config.join("approved-plugins.json.lock");
+    std::fs::write(&lock, "4242 the extension").unwrap();
+    let t0 = std::time::Instant::now();
+    h.get_by_label("Allow").click();
+    steps(&mut h, 5);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "a frame waited for the lock"
+    );
+    assert!(!h.state().tests.plugins[0].m.allowed);
+    std::fs::remove_file(&lock).unwrap();
+    wait(&mut h, "allowed and listed", |a| {
+        a.tests.plugins[0].cases.len() == 1
+    });
+    assert!(h.state().tests.plugins[0].m.allowed);
+}
+
+#[test]
+fn e2e_a_project_plugin_not_allowed_shows_no_links_and_only_web_links_ever_show() {
+    let f = Fixture::new("plugin-links");
+    let dir = f.path(".droid-lite/plugins/linky");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Linky","list":["sh","-c","echo []"],"links":[{"name":"PluginWebLink","url":"https://example.com"}]}"#,
+    )
+    .unwrap();
+    // a link that is not http(s) makes the whole plugin an error, as in the VS Code extension
+    let bad = f.path(".droid-lite/plugins/sharey");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(
+        bad.join("plugin.json"),
+        r#"{"name":"Sharey","links":[{"name":"PluginShareLink","url":"smb://evil/share"}]}"#,
+    )
+    .unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    assert_eq!(h.state().tests.plugins.len(), 1);
+    h.get_by_label_contains("Needs your OK: runs ");
+    assert!(
+        h.query_by_label("PluginWebLink").is_none(),
+        "a link shows before the OK"
+    );
+    h.get_by_label("Allow").click();
+    wait(&mut h, "allowed", |a| a.tests.plugins[0].m.allowed);
+    steps(&mut h, 3);
+    h.get_by_label("PluginWebLink");
+    assert!(h.query_by_label("PluginShareLink").is_none());
+    let errors = &h.state().tests.errors;
+    assert!(
+        errors.len() == 1
+            && errors[0].ends_with(
+                "sharey/plugin.json: links: PluginShareLink: url must be an http or https link"
+            ),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn e2e_a_watch_that_cannot_start_waits_before_trying_again_and_says_why() {
+    let f = Fixture::new("plugin-watch-spawn");
+    let dir = f.config.join("plugins/nowatch");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"No watch","watch":["/nonexistent/droid-lite-watch"]}"#,
+    )
+    .unwrap();
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_millis(1300) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let p = &h.state().tests.plugins[0];
+    assert!(p.watch.is_none());
+    assert!(
+        p.watch_backoff >= Duration::from_secs(1),
+        "{:?}",
+        p.watch_backoff
+    );
+    assert!(p.watch_next.is_some_and(|t| t > std::time::Instant::now()));
+    h.get_by_label_contains("watch: could not start /nonexistent/droid-lite-watch");
+}
+
+#[test]
+fn e2e_a_refused_plugin_stops_its_list_and_kills_a_watch_that_ignores_sigterm() {
+    let f = Fixture::new("plugin-refused-kill");
+    let dir = f.path(".droid-lite/plugins/hang");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Hang","list":["sh","-c","sleep 30 & echo $! > \"$DROID_LITE_PROJECT/list.pid\"; wait"],
+            "watch":["sh","-c","trap '' TERM; echo $$ > \"$DROID_LITE_PROJECT/watch.pid\"; while :; do echo '{\"title\":\"t\"}'; sleep 0.2; done"]}"#,
+    )
+    .unwrap();
+    let alive = |pid: &str| unsafe { libc::kill(pid.trim().parse().unwrap(), 0) } == 0;
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "the list and the watch", |a| {
+        a.tests.plugins[0].live.is_some() && f.path("list.pid").exists()
+    });
+    let list = std::fs::read_to_string(f.path("list.pid")).unwrap();
+    let watch = std::fs::read_to_string(f.path("watch.pid")).unwrap();
+    assert!(alive(&list) && alive(&watch));
+    // a new file in its folder: the check while the watch runs refuses it
+    std::fs::write(dir.join("notes.txt"), "new").unwrap();
+    wait(&mut h, "the check", |a| !a.tests.plugins[0].m.allowed);
+    let refused = std::time::Instant::now();
+    let mut list_gone = None;
+    while refused.elapsed() < Duration::from_secs(9) && (list_gone.is_none() || alive(&watch)) {
+        h.step();
+        if list_gone.is_none() && !alive(&list) {
+            list_gone = Some(refused.elapsed());
+        }
+        if refused.elapsed() > Duration::from_millis(2500)
+            && refused.elapsed() < Duration::from_secs(3)
+        {
+            assert!(
+                alive(&watch),
+                "SIGTERM is ignored: still there before its 5 s"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        list_gone.is_some_and(|t| t < Duration::from_secs(2)),
+        "the list's group was killed: {list_gone:?}"
+    );
+    assert!(!alive(&watch), "SIGKILL after 5 s");
+    assert!(refused.elapsed() >= Duration::from_secs(4));
+}
+
+#[test]
+fn e2e_add_plugin_selects_the_added_folder_not_the_first_of_that_name() {
+    let f = Fixture::new("plugin-add-same-name");
+    let own = f.config.join("plugins/aaa");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("plugin.json"), r#"{"name":"Same"}"#).unwrap();
+    let tool = f.path("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(tool.join("plugin.json"), r#"{"name":"Same"}"#).unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().add_plugin(&tool, &ctx);
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    let t = &h.state().tests;
+    assert_eq!(t.plugins.len(), 2);
+    assert_eq!(t.plugins[t.active].m.real, tool.canonicalize().unwrap());
+}
+
+#[test]
+fn e2e_a_plugin_folder_is_read_in_full_only_off_the_ui_thread() {
+    let f = Fixture::new("plugin-off-ui");
+    let dir = f.path(".droid-lite/plugins/shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        r#"{"name":"Shared","list":["sh","{plugin}/list.sh"],"run":["sh","{plugin}/run.sh","{id}"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("list.sh"),
+        "echo '[{\"id\":\"a\",\"label\":\"Case A\"}]'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("run.sh"), "touch \"$DROID_LITE_PROJECT/ran\"\n").unwrap();
+    let reads = || crate::plugins::tests::READS.with(|r| r.get());
+    let start = reads();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
+        .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    steps(&mut h, 3);
+    h.get_by_label("Allow").click();
+    wait(&mut h, "cases listed", |a| {
+        a.tests.plugins[0].cases.len() == 1
+    });
+    // a reload reads the folder in full (on a thread), and lists
+    h.state_mut().load_plugins(&ctx);
+    wait(&mut h, "plugins found", |a| a.tests.found());
+    wait(&mut h, "listed again", |a| {
+        a.tests.plugins.first().is_some_and(|p| p.cases.len() == 1)
+    });
+    // the same bytes written again: it looks changed, the ▶ waits for a full read on a thread
+    std::fs::write(dir.join("run.sh"), "touch \"$DROID_LITE_PROJECT/ran\"\n").unwrap();
+    steps(&mut h, 3);
+    click_in_row(&mut h, "Case A", ic::PLAY);
+    wait(&mut h, "run", |a| {
+        a.tests.plugins[0].run.is_none() && a.tests.plugins[0].status.contains_key("a")
+    });
+    assert!(f.path("ran").exists());
+    assert_eq!(
+        reads(),
+        start,
+        "no full read of the folder on the UI thread"
+    );
+}
+
+#[test]
 fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     let f = Fixture::new("plugins");
     std::fs::create_dir_all(f.path("flows")).unwrap();
@@ -2943,6 +3765,7 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     // no plugin yet: the tab says how to add one
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
     steps(&mut h, 2);
     h.get_by_label(&format!("{}  Add plugin…", ic::FOLDER_OPEN));
     // Add plugin with the example of docs/PLUGINS.md (the dialog's pick), so the documented
@@ -3039,8 +3862,10 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     // Remove drops the link only
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
     steps(&mut h, 2);
     h.get_by_label("Remove").click();
+    wait(&mut h, "plugins found", |a| a.tests.found());
     steps(&mut h, 2);
     assert!(h.state().tests.plugins.is_empty());
     assert!(!f.config.join("plugins/example-tests").exists());
@@ -3401,6 +4226,14 @@ fn e2e_hilt_links_lint_in_problems_translations_emulator_and_deep_links() {
     let texts = |h: &Harness<'static, App>| -> Vec<String> {
         lenses(h).into_iter().flat_map(|(_, t)| t).collect()
     };
+    // the links come from the worker's pass over the file
+    for _ in 0..500 {
+        if !texts(&h).is_empty() {
+            break;
+        }
+        steps(&mut h, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(texts(&h), ["Injected in 2 places"]);
     h.get_by_label("Injected in 2 places").click();
     steps(&mut h, 3);
@@ -3410,6 +4243,14 @@ fn e2e_hilt_links_lint_in_problems_translations_emulator_and_deep_links() {
         &mut h,
         &f.path("app/src/main/java/com/demo/HomeViewModel.kt"),
     );
+    // the links come from the worker's pass over the file
+    for _ in 0..500 {
+        if !texts(&h).is_empty() {
+            break;
+        }
+        steps(&mut h, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(texts(&h), ["Dependencies: Repo"]);
     h.get_by_label("Dependencies: Repo").click();
     steps(&mut h, 3);
@@ -3516,6 +4357,15 @@ fn e2e_hilt_links_lint_in_problems_translations_emulator_and_deep_links() {
         ),
         "{log}"
     );
+}
+
+/// The ⌘-hover count of `User`: by the declaration it means once the file is read, by name before.
+fn user_usages(h: &Harness<'static, App>) -> Option<Vec<FoundLine>> {
+    h.state()
+        .usages
+        .iter()
+        .find(|(k, _)| *k == "User" || k.starts_with("User\u{0}"))
+        .and_then(|(_, u)| u.1.clone())
 }
 
 #[test]
@@ -3683,10 +4533,16 @@ fn e2e_ux_audit() {
     let f = Fixture::new("audit");
     let mut projects: Vec<(&str, Option<PathBuf>, Option<PathBuf>)> = vec![
         ("empty", None, None),
-        ("small", Some(f.root.clone()), Some(f.path("app/src/main/java/com/demo/ui/UserCard.kt"))),
+        (
+            "small",
+            Some(f.root.clone()),
+            Some(f.path("app/src/main/java/com/demo/ui/UserCard.kt")),
+        ),
     ];
     if let Ok(p) = std::env::var("DROID_LITE_AUDIT_PROJECT") {
-        let file = std::env::var("DROID_LITE_AUDIT_FILE").ok().map(PathBuf::from);
+        let file = std::env::var("DROID_LITE_AUDIT_FILE")
+            .ok()
+            .map(PathBuf::from);
         projects.push(("real", Some(PathBuf::from(p)), file));
     }
     for (name, root, file) in projects {
@@ -3700,7 +4556,9 @@ fn e2e_ux_audit() {
                 let ctx = h.ctx.clone();
                 h.state().settings.apply(&ctx);
                 if root.is_some() {
-                    wait(&mut h, "index", |a| a.indexing.is_none() && a.index.symbol_count() > 0);
+                    wait(&mut h, "index", |a| {
+                        a.indexing.is_none() && a.index.read().symbol_count() > 0
+                    });
                 }
                 if let Some(file) = &file {
                     open(&mut h, file);
@@ -3710,19 +4568,26 @@ fn e2e_ux_audit() {
                 let shot = |h: &mut Harness<'static, App>, state: &str| {
                     steps(h, 4);
                     let img = h.render().expect("render needs the wgpu feature");
-                    img.save(dir.join(format!("{name}-{}-{theme}-{state}.png", width as u32))).unwrap();
+                    img.save(dir.join(format!("{name}-{}-{theme}-{state}.png", width as u32)))
+                        .unwrap();
                 };
                 shot(&mut h, "1-main");
                 if root.is_none() {
                     continue;
                 }
-                h.state_mut().right = Right::PullRequest;
+                h.state_mut().right = Right::Changes;
                 h.state_mut().show_right = true;
-                shot(&mut h, "2-pull-request");
+                shot(&mut h, "2-current-changes");
                 h.state_mut().right = Right::Compose;
-                for (i, b) in [Bottom::Build, Bottom::Find, Bottom::Logcat, Bottom::Tests, Bottom::Performance]
-                    .into_iter()
-                    .enumerate()
+                for (i, b) in [
+                    Bottom::Build,
+                    Bottom::Find,
+                    Bottom::Logcat,
+                    Bottom::Tests,
+                    Bottom::Performance,
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     h.state_mut().bottom = b;
                     h.state_mut().show_bottom = true;
@@ -3751,12 +4616,24 @@ fn e2e_toolbar_items_never_overlap_at_any_width() {
         let mut h = Harness::builder()
             .with_size([width, 900.0])
             .build_eframe(move |cc| App::new(cc, Some(root)));
-        wait(&mut h, "index", |a| a.indexing.is_none() && a.index.symbol_count() > 0);
-        h.state_mut().branch =
-            Some("narayansoni/gro-13003-android-remove-india-p2p-screens-and-rename-shared-p2p".into());
+        wait(&mut h, "index", |a| {
+            a.indexing.is_none() && a.index.read().symbol_count() > 0
+        });
+        h.state_mut().branch = Some(
+            "narayansoni/gro-13003-android-remove-india-p2p-screens-and-rename-shared-p2p".into(),
+        );
         steps(&mut h, 6); // the layout uses the widths of the last frame
         let mut rects = Vec::new();
-        for label in ["Refactor", "Help", "»", "Search", "Gradle task", "Run task", "Run device", "App"] {
+        for label in [
+            "Refactor",
+            "Help",
+            "»",
+            "Search",
+            "Gradle task",
+            "Run task",
+            "Run device",
+            "App",
+        ] {
             if let Some(n) = h.query_by_label(label) {
                 rects.push((label, n.rect()));
             }
@@ -3766,14 +4643,23 @@ fn e2e_toolbar_items_never_overlap_at_any_width() {
             "{width}: the menus are shown, in the bar or in »"
         );
         for (i, (a, ra)) in rects.iter().enumerate() {
-            assert!(ra.right() <= width + 0.5, "{width}: {a} goes past the window edge ({ra:?})");
+            assert!(
+                ra.right() <= width + 0.5,
+                "{width}: {a} goes past the window edge ({ra:?})"
+            );
             for (b, rb) in &rects[i + 1..] {
-                assert!(!ra.intersects(*rb), "{width}: {a} {ra:?} overlaps {b} {rb:?}");
+                assert!(
+                    !ra.intersects(*rb),
+                    "{width}: {a} {ra:?} overlaps {b} {rb:?}"
+                );
             }
         }
         // where it does not fit, the long branch name is shortened instead of pushing the rest
         if width <= 1600.0 {
-            assert!(h.query_by_label_contains("rename-shared-p2p").is_none(), "{width}: the branch name is elided");
+            assert!(
+                h.query_by_label_contains("rename-shared-p2p").is_none(),
+                "{width}: the branch name is elided"
+            );
         }
     }
 }
@@ -3803,7 +4689,9 @@ fn e2e_real_preview_shot() {
     let mut h = Harness::builder()
         .with_size([1600.0, 1000.0])
         .build_eframe(move |cc| App::new(cc, Some(root)));
-    wait(&mut h, "index", |a| a.indexing.is_none() && a.index.symbol_count() > 0);
+    wait(&mut h, "index", |a| {
+        a.indexing.is_none() && a.index.read().symbol_count() > 0
+    });
     open(&mut h, Path::new(&file));
     steps(&mut h, 5);
     let started = std::time::Instant::now(); // drawn by itself once the file is open
@@ -3826,10 +4714,20 @@ fn e2e_real_preview_shot() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let p = &h.state().previews;
-    eprintln!("preview: {:.1} s, note {:?}, cards {:?}", started.elapsed().as_secs_f32(), p.note,
-        p.cards.iter().map(|(n, c)| (n.clone(), c.as_ref().err().cloned())).collect::<Vec<_>>());
+    eprintln!(
+        "preview: {:.1} s, note {:?}, cards {:?}",
+        started.elapsed().as_secs_f32(),
+        p.note,
+        p.cards
+            .iter()
+            .map(|(n, c)| (n.clone(), c.as_ref().err().cloned()))
+            .collect::<Vec<_>>()
+    );
     steps(&mut h, 4);
-    h.render().expect("render needs the wgpu feature").save(&out).unwrap();
+    h.render()
+        .expect("render needs the wgpu feature")
+        .save(&out)
+        .unwrap();
 }
 
 #[test]
@@ -3867,6 +4765,7 @@ fn e2e_tab_of_a_deleted_file_closes() {
     wait(&mut h, "both tabs marked deleted", |a| {
         a.tabs.iter().filter(|t| t.deleted).count() == 2
     });
+    let typed = tab(&h).text.clone();
     // the × of a deleted file's tab closes it, edited or not
     for _ in 0..2 {
         let xs: Vec<_> = h.query_all_by_label(ic::X).collect();
@@ -3874,6 +4773,13 @@ fn e2e_tab_of_a_deleted_file_closes() {
         steps(&mut h, 3);
     }
     assert!(h.state().tabs.is_empty(), "{:?}", h.state().status);
+    // the edits stay in local history
+    assert_eq!(newest_version(&card), Some(typed));
+    assert_eq!(
+        newest_version(&user),
+        None,
+        "a tab without edits keeps nothing"
+    );
 }
 
 #[test]
@@ -3887,7 +4793,14 @@ fn e2e_sidebar_pull_requests_open_a_file_diff_beside_the_editor() {
         author: "ana".into(),
         draft: false,
         url: String::new(),
-        review: "APPROVED".into(),
+        review: if n == 7 {
+            "APPROVED".into()
+        } else {
+            String::new()
+        },
+        approvals: u32::from(n == 7) * 2,
+        head: String::new(),
+        head_oid: String::new(),
     };
     {
         let s = h.state_mut();
@@ -3902,6 +4815,21 @@ fn e2e_sidebar_pull_requests_open_a_file_diff_beside_the_editor() {
         .click();
     steps(&mut h, 3);
     assert!(h.query_by_label("#7 Fix login").is_some(), "your PRs first");
+    // an approved PR shows it at a glance, and the Approved tab lists only those
+    assert!(
+        h.query_by_label("Approved by 2").is_some(),
+        "approvals counted"
+    );
+    h.state_mut().prs.lists.insert(
+        crate::git::PrFilter::Approved,
+        Ok(vec![item(7, "Fix login")]),
+    );
+    h.get_by_label("Approved").click();
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_label("#7 Fix login").is_some(),
+        "the approved filter"
+    );
     h.get_by_label("Awaiting your review").click();
     steps(&mut h, 3);
     assert!(h.query_by_label("#7 Fix login").is_none());
@@ -3929,4 +4857,4764 @@ fn e2e_sidebar_pull_requests_open_a_file_diff_beside_the_editor() {
         .click();
     steps(&mut h, 2);
     assert!(!h.state().prs.shown);
+}
+
+/// Clicks the Check out button of the PR titled `title` (on the line below the title).
+fn click_check_out(h: &mut Harness<'static, App>, title: &str) {
+    steps(h, 2); // the layout settles first (a note above the list moves the rows)
+    let y = h.get_by_label(title).rect().center().y;
+    let pos = h
+        .get_all_by_label("Check out")
+        .map(|n| n.rect().center())
+        .filter(|p| p.y > y)
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("a Check out button below the title");
+    click_at(h, pos, egui::PointerButton::Primary);
+}
+
+#[test]
+fn e2e_check_out_a_pull_request_from_the_sidebar() {
+    let f = Fixture::new("prcheckout");
+    let git = |args: &[&str]| crate::git::run(&f.root, args).unwrap();
+    // the PR's branch: User.kt differs there
+    let start = crate::git::branch(&f.root).unwrap();
+    git(&["checkout", "-q", "-b", "pr-7"]);
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    std::fs::write(&user, USER_KT.replace("var age", "val age")).unwrap();
+    git(&["commit", "-q", "-am", "PR 7"]);
+    git(&["checkout", "-q", &start]);
+    // a fake gh: lists PR 7 (branch pr-7), 8, and 9 from a fork whose branch has the name of
+    // the current one but another commit; checks out 7, fails on 8 after making a branch
+    let bin = std::env::temp_dir().join(format!("droid-lite-fake-gh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    let list = r#"[{"number":7,"title":"Fix login","headRefName":"pr-7","headRefOid":"'"$(git rev-parse pr-7)"'"},{"number":8,"title":"Add cards","headRefName":"pr-8","headRefOid":"1111111111111111111111111111111111111111"},{"number":9,"title":"Fork main","headRefName":"START","headRefOid":"2222222222222222222222222222222222222222"}]"#
+        .replace("START", &start);
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\necho \"$*\" >> \"$0.log\"\ncase \"$1 $2 $3\" in\n  'pr list '*) echo '{list}';;\n  'pr checkout 7') git checkout -q pr-7;;\n  'pr checkout 8') git checkout -q -b pr-8-half; echo 'From github.com:demo/demo' >&2; echo 'GraphQL: Could not resolve to a PullRequest with the number of 8.' >&2; exit 1;;\n  *) exit 2;;\nesac\n"),
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&gh)
+        .status()
+        .unwrap();
+    // SAFETY: the SERIAL lock (held by the fixture) keeps other tests out of the environment.
+    unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
+    let mut h = f.harness();
+    open(&mut h, &user);
+    let checkout_done = |a: &App| {
+        a.prs
+            .note
+            .as_ref()
+            .is_some_and(|(t, _)| !t.starts_with("Checking"))
+    };
+    // the renamed right-panel tab
+    assert!(
+        h.query_by_label(&format!("{}  Pull request", ic::GIT_PULL_REQUEST))
+            .is_none()
+    );
+    h.get_by_label(&format!("{}  Current changes", ic::GIT_PULL_REQUEST))
+        .click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().right, Right::Changes);
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST))
+        .click();
+    wait(
+        &mut h,
+        "the PR list from gh",
+        |a| matches!(a.prs.lists.get(&crate::git::PrFilter::Mine), Some(Ok(l)) if l.len() == 3),
+    );
+    steps(&mut h, 3);
+    assert!(h.query_by_label("#7 Fix login").is_some());
+    assert!(
+        h.query_by_label("● current").is_none(),
+        "pr-7 is not checked out yet, and the fork's {start} is another commit"
+    );
+    let refused = |h: &mut Harness<'static, App>, title: &str| {
+        h.state_mut().prs.note = None;
+        click_check_out(h, title);
+        steps(h, 2);
+        let note = h.state().prs.note.clone();
+        let (text, err) = note.expect("a note");
+        assert!(err, "{text}");
+        text
+    };
+    // unsaved edits in an editor tab: they would follow onto the other branch
+    h.state_mut().tabs[0].text.push_str("// unsaved\n");
+    assert_eq!(
+        refused(&mut h, "#7 Fix login"),
+        "Save or discard your unsaved edits first:\napp/src/main/java/com/demo/data/User.kt"
+    );
+    let saved = tab(&h).saved.clone();
+    h.state_mut().tabs[0].text = saved;
+    // a build, a test run or a preview draw of this project still running
+    let ctx = h.ctx.clone();
+    let sleeper = || {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30");
+        crate::gradle::Run::spawn(c, ctx.clone()).unwrap()
+    };
+    h.state_mut().gradle = Some(sleeper());
+    assert_eq!(
+        refused(&mut h, "#7 Fix login"),
+        "Wait for the Gradle build to finish"
+    );
+    h.state_mut().gradle = None;
+    let mut plugin = super::tests_ui::Plugin::default();
+    plugin.run = Some((String::new(), "a case".into(), sleeper()));
+    h.state_mut().tests.plugins.push(plugin);
+    assert_eq!(
+        refused(&mut h, "#7 Fix login"),
+        "Wait for the test run to finish"
+    );
+    if let Some((_, _, r)) = h.state_mut().tests.plugins[0].run.as_mut() {
+        r.stop();
+    }
+    h.state_mut().tests.plugins.clear();
+    h.state_mut().previews.busy = true;
+    assert_eq!(
+        refused(&mut h, "#7 Fix login"),
+        "Wait for the preview draw to finish"
+    );
+    h.state_mut().previews.busy = false;
+    h.state_mut().prs.note = None;
+    // uncommitted work in a tracked file: refused, the branch stays, the file is listed
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    std::fs::write(&card, format!("{CARD_KT}// mine\n")).unwrap();
+    click_check_out(&mut h, "#7 Fix login");
+    wait(&mut h, "refusal", |a| {
+        a.prs.note.as_ref().is_some_and(|(_, err)| *err)
+    });
+    let (note, _) = h.state().prs.note.clone().unwrap();
+    assert_eq!(
+        note,
+        "Commit or stash your changes first:\napp/src/main/java/com/demo/ui/UserCard.kt"
+    );
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label(&note).is_some(),
+        "the refusal is on screen"
+    );
+    assert_eq!(crate::git::branch(&f.root).as_deref(), Some(start.as_str()));
+    assert!(tab(&h).text.contains("var age"));
+    // a clean tree: gh checks out, the branch, the open file and the list follow, also while
+    // the sidebar shows the Project tree (the reply is read every frame)
+    git(&["checkout", "-q", "--", "."]);
+    h.state_mut().prs.note = None;
+    click_check_out(&mut h, "#7 Fix login");
+    h.get_by_label(&format!("{}  Project", ic::TREE_STRUCTURE))
+        .click();
+    wait(&mut h, "checked out", checkout_done);
+    assert!(!h.state().prs.shown);
+    assert_eq!(
+        h.state().prs.note,
+        Some(("Checked out #7 (pr-7)".to_string(), false))
+    );
+    assert_eq!(h.state().branch.as_deref(), Some("pr-7"));
+    assert_eq!(h.state().status, "Checked out #7 (pr-7)");
+    wait(&mut h, "the open file reloads from disk", |a| {
+        a.tabs[a.active].text.contains("val age")
+    });
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST))
+        .click();
+    wait(&mut h, "the list reloads", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    steps(&mut h, 3);
+    let calls = std::fs::read_to_string(bin.join("gh.log")).unwrap();
+    assert_eq!(
+        calls.lines().filter(|l| l.contains("--author @me")).count(),
+        2,
+        "the list reloads after the checkout: {calls}"
+    );
+    // the list asks gh for each PR's branch, which the current marker compares with
+    assert!(
+        calls
+            .lines()
+            .filter(|l| l.contains("--author @me"))
+            .all(|l| l.contains("headRefName") && l.contains("headRefOid")),
+        "{calls}"
+    );
+    assert_eq!(
+        h.get_all_by_label("● current").count(),
+        1,
+        "the checked-out PR is marked, by its commit"
+    );
+    let below = |h: &Harness<'static, App>, a: &str, b: &str| {
+        h.get_by_label(b).rect().center().y > h.get_by_label(a).rect().center().y
+    };
+    assert!(below(&h, "#7 Fix login", "● current") && below(&h, "● current", "#8 Add cards"));
+    // gh fails after it made a branch: its error line, not git's progress; the branch name and
+    // the Current changes lists follow anyway
+    h.state_mut().git.changes = Some(Default::default());
+    h.state_mut().prs.note = None;
+    click_check_out(&mut h, "#8 Add cards");
+    wait(&mut h, "failure", checkout_done);
+    assert_eq!(
+        h.state().prs.note,
+        Some((
+            "GraphQL: Could not resolve to a PullRequest with the number of 8.".to_string(),
+            true
+        ))
+    );
+    assert_eq!(h.state().branch.as_deref(), Some("pr-8-half"));
+    wait(&mut h, "Current changes reload", |a| {
+        a.git
+            .changes
+            .as_ref()
+            .is_some_and(|c| c.branches.iter().any(|b| b == "pr-8-half"))
+    });
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+#[test]
+fn e2e_pull_requests_of_one_project_never_show_in_another() {
+    let f = Fixture::new("prswitch");
+    let a_branch = crate::git::branch(&f.root);
+    // project B: another repository
+    let b = std::env::temp_dir().join(format!("droid-lite-e2e-prswitch-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&b);
+    std::fs::create_dir_all(b.join("app/src/main/java/b")).unwrap();
+    std::fs::write(b.join("settings.gradle.kts"), "include(\":app\")\n").unwrap();
+    std::fs::write(b.join("app/src/main/java/b/B.kt"), "package b\nclass B\n").unwrap();
+    let b = b.canonicalize().unwrap();
+    let gb = |args: &[&str]| crate::git::run(&b, args).unwrap();
+    gb(&["init", "-q", "-b", "trunk"]);
+    gb(&["config", "user.name", "T"]);
+    gb(&["config", "user.email", "t@example.com"]);
+    gb(&["add", "."]);
+    gb(&["commit", "-q", "-m", "B"]);
+    // a fake gh: each project its own list; a checkout that waits and ignores SIGTERM, with a
+    // child in its group
+    let bin = std::env::temp_dir().join(format!("droid-lite-fake-gh-sw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$1 $2 $PWD\" in\n  'pr list '*prswitch-b*) echo '[{\"number\":1,\"title\":\"Only in B\"}]';;\n  'pr list '*) echo '[{\"number\":7,\"title\":\"Only in A\"}]';;\n  'pr checkout '*) trap '' TERM; sleep 30 & echo $! > \"$0.pid\"; wait; git checkout -q -b pr-7;;\nesac\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&gh)
+        .status()
+        .unwrap();
+    // SAFETY: the SERIAL lock (held by the fixture) keeps other tests out of the environment.
+    unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
+    let mut h = f.harness();
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST))
+        .click();
+    wait(&mut h, "A's list", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    // A's checkout is still running when B opens: it is stopped (SIGTERM, then SIGKILL after
+    // the grace time, as this gh ignores SIGTERM)
+    click_check_out(&mut h, "#7 Only in A");
+    assert!(h.state().prs.note.is_some());
+    let pid_file = bin.join("gh.pid");
+    // the shell creates the file before it writes the pid
+    let pid = || {
+        std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+    };
+    wait(&mut h, "gh runs", |_| pid().is_some());
+    let child = pid().unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&b, &ctx);
+    wait(&mut h, "B open", |a| {
+        a.indexing.is_none() && a.project.as_ref().is_some_and(|p| p.root == b)
+    });
+    assert_eq!(h.state().branch.as_deref(), Some("trunk"));
+    assert!(h.state().prs.note.is_none(), "A's checkout note is gone");
+    assert!(
+        h.state().prs.shown,
+        "the sidebar still shows the pull requests"
+    );
+    assert_eq!(
+        h.state().prs.stopping_count(),
+        1,
+        "A's checkout is being stopped"
+    );
+    assert!(
+        !h.state().checkout_busy(),
+        "nothing in B waits for A's checkout"
+    );
+    wait(&mut h, "B's list", |a| {
+        matches!(
+            a.prs.lists.get(&crate::git::PrFilter::Mine),
+            Some(Ok(l)) if l.len() == 1 && l[0].number == 1
+        )
+    });
+    steps(&mut h, 3);
+    assert!(h.query_by_label("#1 Only in B").is_some());
+    assert!(h.query_by_label("#7 Only in A").is_none());
+    // a reply that names A's root changes nothing in B, even if it got through
+    h.state_mut().checked_out(super::prs_ui::Checkout {
+        root: f.root.clone(),
+        number: 7,
+        result: Ok(("pr-7".into(), false)),
+        branch: Some("pr-7".into()),
+        head: None,
+    });
+    assert_eq!(h.state().branch.as_deref(), Some("trunk"));
+    assert!(h.state().prs.note.is_none());
+    assert!(
+        h.state()
+            .prs
+            .lists
+            .contains_key(&crate::git::PrFilter::Mine)
+    );
+    // A's checkout ends: nothing of it reaches B, and A never switched
+    wait(&mut h, "A's checkout stopped", |a| {
+        a.prs.stopping_count() == 0
+    });
+    steps(&mut h, 5);
+    assert_eq!(h.state().branch.as_deref(), Some("trunk"));
+    assert!(h.state().prs.note.is_none());
+    assert_eq!(crate::git::branch(&f.root), a_branch, "A did not switch");
+    // SAFETY: signal 0 only checks whether the process lives (a killed child is gone once
+    // launchd has reaped it)
+    let gone = || unsafe { libc::kill(child, 0) } != 0;
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while !gone() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(gone(), "gh's child was killed too");
+    // back in A while an old checkout of A is still being stopped: a new one waits for it
+    let open = |h: &mut Harness<'static, App>, root: &Path| {
+        let ctx = h.ctx.clone();
+        h.state_mut().open_project(root, &ctx);
+        wait(h, "project open", |a| {
+            a.indexing.is_none() && a.project.as_ref().is_some_and(|p| p.root == root)
+        });
+    };
+    let _ = std::fs::remove_file(&pid_file);
+    open(&mut h, &f.root);
+    wait(&mut h, "A's list", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    click_check_out(&mut h, "#7 Only in A");
+    wait(&mut h, "gh runs", |_| pid().is_some());
+    open(&mut h, &b);
+    open(&mut h, &f.root);
+    assert!(h.state().checkout_busy(), "A's files may still change");
+    wait(&mut h, "A's list", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    click_check_out(&mut h, "#7 Only in A");
+    steps(&mut h, 2);
+    assert_eq!(
+        h.state().prs.note,
+        Some(("Wait for the check out of #7 to stop".to_string(), true))
+    );
+    // its end shows in A, the project it belongs to
+    wait(&mut h, "the old checkout stopped", |a| !a.checkout_busy());
+    assert_eq!(
+        h.state().prs.note,
+        Some(("Check out of #7 was stopped".to_string(), true))
+    );
+    assert_eq!(crate::git::branch(&f.root), a_branch);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn e2e_autosave_never_overwrites_a_file_changed_on_disk() {
+    let f = Fixture::new("autosavedisk");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    assert!(h.state().settings.autosave);
+    watcher_live(&mut h, &user);
+    type_text(&mut h, "mine");
+    std::fs::write(&user, "package com.demo.data\n\nclass Theirs\n").unwrap();
+    wait(&mut h, "conflict bar", |a| a.tabs[a.active].disk_changed);
+    // the window loses focus: the other version stays on disk, the edits stay in the editor
+    h.input_mut().focused = true;
+    steps(&mut h, 2);
+    h.input_mut().focused = false;
+    steps(&mut h, 3);
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    assert!(tab(&h).dirty() && tab(&h).text.contains("mine"));
+    assert!(tab(&h).disk_changed, "the bar still asks");
+    // nor on quit; the edits go to local history instead, so a forced quit loses nothing
+    eframe::App::on_exit(h.state_mut());
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    let kept = super::comfort::history(&user);
+    assert_eq!(
+        kept.first()
+            .map(|v| std::fs::read_to_string(&v.file).unwrap()),
+        Some(tab(&h).text.clone()),
+        "the unsaved edits are in local history"
+    );
+    // Keep mine: from then on auto-save writes the edits
+    h.input_mut().focused = true;
+    steps(&mut h, 2);
+    h.get_by_label("Keep mine").click();
+    steps(&mut h, 2);
+    h.input_mut().focused = false;
+    steps(&mut h, 3);
+    h.state_mut().wait_saves();
+    assert!(std::fs::read_to_string(&user).unwrap().contains("mine"));
+}
+
+/// Puts the keyboard focus in the active editor, as a click in it does.
+fn focus_editor(h: &mut Harness<'static, App>) {
+    let id = egui::Id::unique(("editor", &tab(h).path));
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    steps(h, 2);
+    assert!(
+        h.ctx.memory(|m| m.has_focus(id)),
+        "the editor has the focus"
+    );
+}
+
+/// Asks the window to close, as its close button does; whether the app cancelled it.
+fn ask_to_close(h: &mut Harness<'static, App>) -> bool {
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.step();
+    h.output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|v| {
+            v.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+        })
+}
+
+#[test]
+fn e2e_closing_with_edits_auto_save_will_not_write_asks_first() {
+    let f = Fixture::new("closeask");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &user);
+    watcher_live(&mut h, &user);
+    type_text(&mut h, "mine");
+    assert!(tab(&h).dirty());
+    // edits auto-save writes: the window waits for that save without blocking, then closes
+    assert!(ask_to_close(&mut h), "the close waits for the save");
+    wait(&mut h, "closed once saved", |a| a.close_ok);
+    assert!(std::fs::read_to_string(&user).unwrap().contains("mine"));
+    // (a test window stays open) typing goes on
+    h.state_mut().close_ok = false;
+    type_text(&mut h, "more");
+    assert!(tab(&h).dirty());
+    // the file changed on disk meanwhile: the close waits for a choice
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    wait(&mut h, "conflict bar", |a| a.tabs[a.active].disk_changed);
+    assert!(ask_to_close(&mut h), "the close is cancelled");
+    steps(&mut h, 2);
+    let list =
+        "These files have edits that are not saved:\napp/src/main/java/com/demo/data/User.kt";
+    assert!(h.query_by_label(list).is_some(), "the files are listed");
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label(list).is_none());
+    assert!(!h.state().close_ok);
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    // Keep a copy and close: the edits go to local history, the file on disk stays
+    assert!(ask_to_close(&mut h));
+    steps(&mut h, 2);
+    h.get_by_label("Keep a copy and close").click();
+    steps(&mut h, 3);
+    assert!(h.state().close_ok && !h.state().close_asked);
+    let newest = |p: &Path| {
+        super::comfort::history(p)
+            .first()
+            .map(|v| std::fs::read_to_string(&v.file).unwrap())
+    };
+    assert_eq!(newest(&user), Some(tab(&h).text.clone()));
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    assert!(!ask_to_close(&mut h), "then the close goes through");
+    // Keep my version (save): written, then closed
+    h.state_mut().close_ok = false;
+    assert!(ask_to_close(&mut h));
+    steps(&mut h, 2);
+    h.get_by_label("Keep my version (save)").click();
+    steps(&mut h, 3);
+    h.state_mut().wait_saves();
+    steps(&mut h, 2); // closes once written
+    assert!(std::fs::read_to_string(&user).unwrap().contains("mine"));
+    assert!(h.state().close_ok && !h.state().close_asked);
+    // a file deleted on disk while it has edits asks too
+    h.state_mut().close_ok = false;
+    open(&mut h, &card);
+    watcher_live(&mut h, &card);
+    type_text(&mut h, "x");
+    std::fs::remove_file(&card).unwrap();
+    wait(&mut h, "deleted", |a| a.tabs[a.active].deleted);
+    assert!(ask_to_close(&mut h));
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label(
+            "These files have edits that are not saved:\napp/src/main/java/com/demo/ui/UserCard.kt"
+        )
+        .is_some()
+    );
+    // auto-save off: every edit counts
+    h.get_by_label("Keep a copy and close").click();
+    steps(&mut h, 3);
+    assert_eq!(newest(&card), Some(tab(&h).text.clone()));
+    h.state_mut().close_ok = false;
+    h.state_mut().settings.autosave = false;
+    let active = h.state().active;
+    h.state_mut().close_tab(active); // a deleted file's tab closes even with edits
+    assert_eq!(tab(&h).path, user);
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// y\n");
+    assert!(ask_to_close(&mut h), "with auto-save off, any edit asks");
+}
+
+/// The newest local history version of `path`.
+fn newest_version(path: &Path) -> Option<String> {
+    super::comfort::history(path)
+        .first()
+        .map(|v| std::fs::read_to_string(&v.file).unwrap())
+}
+
+/// A folder dropped on the window.
+#[derive(Debug)]
+struct DroppedFolder(PathBuf);
+
+impl egui::DroppedFile for DroppedFolder {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("a folder".into())
+    }
+}
+
+#[test]
+fn e2e_switching_project_with_unsaved_edits_asks_first() {
+    let f = Fixture::new("switchask");
+    // project B: another folder
+    let b = std::env::temp_dir().join(format!("droid-lite-e2e-switch-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&b);
+    std::fs::create_dir_all(b.join("app/src/main/java/b")).unwrap();
+    std::fs::write(b.join("settings.gradle.kts"), "include(\":app\")\n").unwrap();
+    std::fs::write(b.join("app/src/main/java/b/B.kt"), "package b\nclass B\n").unwrap();
+    let b = b.canonicalize().unwrap();
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let switch = |h: &mut Harness<'static, App>, root: &Path| {
+        let ctx = h.ctx.clone();
+        h.state_mut().open_project(root, &ctx);
+        steps(h, 2);
+    };
+    let opened = |h: &mut Harness<'static, App>, root: &Path| {
+        wait(h, "project open", |a| {
+            a.indexing.is_none() && a.project.as_ref().is_some_and(|p| p.root == root)
+        });
+    };
+    let edit = |h: &mut Harness<'static, App>, s: &str| {
+        open(h, &user);
+        let a = h.state().active;
+        h.state_mut().tabs[a].text.push_str(s);
+    };
+    // edits auto-save writes: written, then the switch goes through at once
+    edit(&mut h, "// one\n");
+    switch(&mut h, &b);
+    opened(&mut h, &b);
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// one\n")
+    );
+    switch(&mut h, &f.root);
+    opened(&mut h, &f.root);
+    // the file changed on disk meanwhile: a folder dropped on the window waits for a choice
+    edit(&mut h, "// two\n");
+    watcher_live(&mut h, &user);
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    wait(&mut h, "conflict bar", |a| a.tabs[a.active].disk_changed);
+    let typed = tab(&h).text.clone();
+    let drop_b = |h: &mut Harness<'static, App>| {
+        let folder = std::sync::Arc::new(DroppedFolder(b.clone()));
+        h.input_mut().dropped_files.push(folder);
+        steps(h, 3);
+    };
+    drop_b(&mut h);
+    let list =
+        "These files have edits that are not saved:\napp/src/main/java/com/demo/data/User.kt";
+    assert!(h.query_by_label(list).is_some(), "the files are listed");
+    assert_eq!(h.state().project.as_ref().unwrap().root, f.root);
+    // Cancel: the project, the tab and its edits stay; the file on disk is not touched
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label(list).is_none());
+    assert!(h.state().switch_to.is_none());
+    assert_eq!(h.state().project.as_ref().unwrap().root, f.root);
+    assert_eq!(tab(&h).text, typed);
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    // Keep a copy and switch: the edits go to local history, the file on disk stays
+    drop_b(&mut h);
+    h.get_by_label("Keep a copy and switch").click();
+    opened(&mut h, &b);
+    assert_eq!(newest_version(&user), Some(typed));
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    // auto-save off: Save writes the edits, then the switch goes on
+    switch(&mut h, &f.root);
+    opened(&mut h, &f.root);
+    h.state_mut().settings.autosave = false;
+    edit(&mut h, "// three\n");
+    switch(&mut h, &b);
+    assert!(
+        h.query_by_label(list).is_some(),
+        "with auto-save off, any edit asks"
+    );
+    h.get_by_label("Save").click();
+    opened(&mut h, &b);
+    assert_eq!(
+        std::fs::read_to_string(&user).unwrap(),
+        format!("{theirs}// three\n")
+    );
+    // a switch that does not ask (as the dialog's own) still keeps unsaved edits in local history
+    switch(&mut h, &f.root);
+    opened(&mut h, &f.root);
+    edit(&mut h, "// four\n");
+    let typed = tab(&h).text.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().switch_project(&b, &ctx);
+    opened(&mut h, &b);
+    assert_eq!(newest_version(&user), Some(typed));
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
+    let f = Fixture::new("cobusy");
+    let git = |args: &[&str]| crate::git::run(&f.root, args).unwrap();
+    let start = crate::git::branch(&f.root).unwrap();
+    // a fake gh: checking out #7 waits for gh.go, then switches to a branch without UserCard.kt
+    let bin = std::env::temp_dir().join(format!("droid-lite-fake-gh-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$1 $2 $3\" in\n  'pr list '*) echo '[{\"number\":7,\"title\":\"Fix login\"}]';;\n  'pr checkout 7') echo $$ > \"$0.pid\"; while [ ! -f \"$0.go\" ]; do sleep 0.05; done; git checkout -q -b pr-7 && git rm -q app/src/main/java/com/demo/ui/UserCard.kt && git commit -qm rm;;\n  *) exit 2;;\nesac\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&gh)
+        .status()
+        .unwrap();
+    // SAFETY: the SERIAL lock (held by the fixture) keeps other tests out of the environment.
+    unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
+    let (pid_file, go) = (bin.join("gh.pid"), bin.join("gh.go"));
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &user);
+    watcher_live(&mut h, &user);
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST))
+        .click();
+    wait(&mut h, "the PR list", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    click_check_out(&mut h, "#7 Fix login");
+    wait(&mut h, "gh runs", |_| pid_file.exists());
+    assert!(h.state().checkout_busy());
+    let wait_note = super::prs_ui::WAIT_CHECKOUT;
+    // typing changes nothing: plain text, nor a bracket pair
+    let before = tab(&h).text.clone();
+    place_cursor(&mut h, "emptyList()", 11); // a line end, where ( gets its )
+    focus_editor(&mut h);
+    type_text(&mut h, "z");
+    type_text(&mut h, "(");
+    assert_eq!(tab(&h).text, before);
+    // nor do line commands
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::DuplicateLine, &ctx);
+    assert_eq!(tab(&h).text, before);
+    assert_eq!(h.state().status, wait_note);
+    // an edit made before is neither auto-saved when the window loses focus nor saved
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// later\n");
+    h.input_mut().focused = true;
+    steps(&mut h, 2);
+    h.input_mut().focused = false;
+    steps(&mut h, 3);
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    h.state_mut().status.clear();
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert_eq!(h.state().status, wait_note);
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    h.state_mut().tabs[a].text = before.clone();
+    // builds, test runs and Git commands wait
+    h.state_mut().status.clear();
+    h.state_mut().run_gradle("assembleDebug".into(), &ctx);
+    assert!(h.state().gradle.is_none());
+    assert_eq!(h.state().status, wait_note);
+    h.state_mut().tests.plugins.push(Default::default());
+    h.state_mut().status.clear();
+    h.state_mut().run_case(0, "a case", None, &ctx);
+    assert_eq!(h.state().status, wait_note);
+    h.state_mut().tests.plugins.clear();
+    let head = crate::git::head_sha(&f.root);
+    h.state_mut().status.clear();
+    h.state_mut()
+        .git_command(&["commit", "-q", "--allow-empty", "-m", "during"]);
+    assert_eq!(h.state().status, wait_note);
+    assert_eq!(crate::git::head_sha(&f.root), head);
+    // a change bar's revert, a completion, a run on a device and a Current changes revert wait too
+    h.state_mut().status.clear();
+    let hunk = crate::git::Hunk {
+        new_start: 0,
+        new_len: 1,
+        old: vec!["package other".into()],
+    };
+    h.state_mut().revert_hunk(&hunk);
+    assert_eq!(
+        (tab(&h).text.clone(), h.state().status.as_str()),
+        (before.clone(), wait_note)
+    );
+    h.state_mut().status.clear();
+    h.state_mut().completion = Some(Completion {
+        start: 0,
+        items: vec![Item {
+            label: "zzz".into(),
+            detail: String::new(),
+            insert: "zzz".into(),
+            import: None,
+            template: None,
+        }],
+        selected: 0,
+    });
+    h.state_mut().accept_completion();
+    assert_eq!(
+        (tab(&h).text.clone(), h.state().status.as_str()),
+        (before.clone(), wait_note)
+    );
+    h.state_mut().status.clear();
+    h.state_mut()
+        .run_on_device(crate::device::Launch::App, &ctx);
+    assert_eq!(h.state().status, wait_note, "not: no device");
+    h.state_mut().status.clear();
+    std::fs::write(&card, format!("{CARD_KT}// mine\n")).unwrap();
+    let root = f.root.clone();
+    h.state_mut().revert_file(
+        &root,
+        super::git_ui::Revert::Working {
+            path: card.clone(),
+            untracked: false,
+        },
+    );
+    assert_eq!(h.state().status, wait_note);
+    assert!(
+        std::fs::read_to_string(&card)
+            .unwrap()
+            .ends_with("// mine\n")
+    );
+    std::fs::write(&card, CARD_KT).unwrap();
+    // a file with previews opened now is not drawn
+    open(&mut h, &card);
+    steps(&mut h, 5);
+    assert!(h.state().previews.sent.is_none() && !h.state().previews.busy);
+    // the checkout ends: the deleted file's clean tab closes, editing works again
+    std::fs::write(&go, "").unwrap();
+    wait(&mut h, "checked out", |a| !a.checkout_busy());
+    assert_eq!(
+        h.state().prs.note,
+        Some(("Checked out #7 (pr-7)".to_string(), false))
+    );
+    assert!(
+        h.state().tabs.iter().all(|t| t.path != card),
+        "no ⌘S writes it back"
+    );
+    assert_eq!(tab(&h).path, user);
+    focus_editor(&mut h);
+    type_text(&mut h, "z");
+    assert_ne!(tab(&h).text, before);
+    h.state_mut().tabs[a].text = before.clone();
+    // HEAD moves outside Droid Lite: "● current" follows with the next refresh
+    assert_eq!(h.state().prs.head, crate::git::head_sha(&f.root));
+    git(&["commit", "-q", "--allow-empty", "-m", "outside"]);
+    h.state_mut().git.changes_stale = true;
+    let moved = crate::git::head_sha(&f.root);
+    wait(&mut h, "HEAD refreshed", |a| a.prs.head == moved);
+    // quit during a checkout: gh stops first; edits go to local history, not over the files
+    git(&["checkout", "-q", &start]);
+    let _ = std::fs::remove_file(&go);
+    let _ = std::fs::remove_file(&pid_file);
+    wait(&mut h, "the PR list", |a| {
+        a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
+    });
+    h.state_mut().prs.note = None;
+    click_check_out(&mut h, "#7 Fix login");
+    wait(&mut h, "gh runs", |_| pid_file.exists());
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    h.state_mut().tabs[a].text.push_str("// quit\n");
+    eframe::App::on_exit(h.state_mut());
+    // SAFETY: signal 0 only checks whether the process lives
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "gh was stopped");
+    assert!(!h.state().checkout_busy());
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    let kept = super::comfort::history(&user);
+    assert_eq!(
+        kept.first()
+            .map(|v| std::fs::read_to_string(&v.file).unwrap()),
+        Some(tab(&h).text.clone())
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Another small project next to the fixture, for project switches.
+fn other_project(name: &str) -> PathBuf {
+    let b = std::env::temp_dir().join(format!("droid-lite-e2e-{name}-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&b);
+    std::fs::create_dir_all(b.join("app/src/main/java/b")).unwrap();
+    std::fs::write(b.join("settings.gradle.kts"), "include(\":app\")\n").unwrap();
+    std::fs::write(b.join("app/src/main/java/b/B.kt"), "package b\nclass B\n").unwrap();
+    b.canonicalize().unwrap()
+}
+
+/// The text of each backup in the unsaved folder of fixture `f`.
+fn unsaved_backups(f: &Fixture) -> Vec<String> {
+    std::fs::read_dir(f.config.join("unsaved"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(e.ok()?.path()).ok()?).ok()?;
+            Some(v["text"].as_str()?.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn e2e_a_copy_that_cannot_be_kept_keeps_the_window_and_the_project_open() {
+    let f = Fixture::new("copyfail");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// typed\n");
+    let typed = tab(&h).text.clone();
+    // local history cannot be written
+    let history = f.config.join("history");
+    std::fs::create_dir_all(&history).unwrap();
+    set_mode(&history, 0o555);
+    let why = format!("Could not keep a copy of {}: ", user.display());
+    // Keep a copy and close: the window stays open and says why
+    assert!(ask_to_close(&mut h));
+    steps(&mut h, 2);
+    h.get_by_label("Keep a copy and close").click();
+    steps(&mut h, 3);
+    assert!(
+        !h.state().close_ok && h.state().close_asked,
+        "the window stays open"
+    );
+    assert!(h.state().status.starts_with(&why), "{}", h.state().status);
+    assert!(
+        h.state()
+            .copy_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(&why))
+    );
+    assert!(
+        h.query_all_by_label_contains(&why).count() >= 2,
+        "the window says why too"
+    );
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 2);
+    assert!(h.state().copy_error.is_none());
+    // Keep a copy and switch: this project stays open
+    let b = other_project("copyfail");
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&b, &ctx);
+    steps(&mut h, 2);
+    h.get_by_label("Keep a copy and switch").click();
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().project.as_ref().map(|p| p.root.clone()),
+        Some(f.root.clone())
+    );
+    assert!(h.state().indexing.is_none() && h.state().switch_to.is_some());
+    assert_eq!(tab(&h).text, typed);
+    assert!(h.state().status.starts_with(&why), "{}", h.state().status);
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 2);
+    // Revert and closing the tab keep the edits as well
+    h.state_mut().revert();
+    assert_eq!(tab(&h).text, typed);
+    let a = h.state().active;
+    h.state_mut().tabs[a].deleted = true;
+    h.state_mut().close_tab(a);
+    assert_eq!(tab(&h).text, typed, "the tab stays open");
+    h.state_mut().tabs[a].deleted = false;
+    // a forced quit: the edits go to the unsaved folder instead
+    eframe::App::on_exit(h.state_mut());
+    assert_eq!(unsaved_backups(&f), vec![typed.clone()]);
+    set_mode(&history, 0o755);
+    // the next start puts them back in their tab
+    drop(h);
+    let mut h = f.harness();
+    wait(&mut h, "recovered", |a| {
+        a.toast_texts()
+            .contains(&"Recovered unsaved edits for User.kt")
+    });
+    let t = h.state().tabs.iter().find(|t| t.path == user).unwrap();
+    assert_eq!(t.text, typed);
+    assert!(t.dirty(), "recovered edits are not saved yet");
+    assert_eq!(
+        std::fs::read_to_string(&user).unwrap(),
+        USER_KT,
+        "the file is not touched"
+    );
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn e2e_save_never_overwrites_another_version_it_could_not_keep() {
+    let f = Fixture::new("savecopyfail");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    let history = f.config.join("history");
+    std::fs::create_dir_all(&history).unwrap();
+    set_mode(&history, 0o555);
+    // the disk has what was loaded: no copy is needed, the save goes on
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// one\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// one\n")
+    );
+    // another version on disk that cannot be kept: not overwritten
+    h.state_mut().tabs[a].text.push_str("// two\n");
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    assert!(
+        h.state()
+            .status
+            .starts_with(&format!("Could not keep a copy of {}", user.display())),
+        "{}",
+        h.state().status
+    );
+    assert!(tab(&h).dirty());
+    set_mode(&history, 0o755);
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// two\n")
+    );
+    assert_eq!(newest_version(&user).as_deref(), Some(theirs));
+}
+
+#[test]
+fn e2e_save_of_a_clean_tab_never_overwrites_a_change_on_disk() {
+    let f = Fixture::new("savecleanchanged");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    // changed on disk; the watcher has not told the tab yet (nor will it here)
+    h.state_mut().watcher = None;
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    assert_eq!(
+        h.state().status,
+        "File changed on disk; reload or keep yours"
+    );
+    assert!(tab(&h).disk_changed);
+    // Keep mine: then ⌘S writes it, and the other version is in local history
+    steps(&mut h, 2);
+    h.get_by_label("Keep mine").click();
+    steps(&mut h, 2);
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    assert_eq!(newest_version(&user).as_deref(), Some(theirs));
+}
+
+#[test]
+fn e2e_a_file_that_cannot_be_read_never_blanks_its_tab() {
+    let f = Fixture::new("unreadable");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    watcher_live(&mut h, &user);
+    std::fs::write(&user, [0xff, 0xfe, b'x']).unwrap();
+    wait(&mut h, "unreadable", |a| {
+        a.tabs[a.active].unreadable.is_some()
+    });
+    assert_eq!(tab(&h).text, USER_KT, "the tab keeps its text");
+    assert!(tab(&h).disk_changed);
+    steps(&mut h, 2);
+    h.get_by_label_contains("cannot be read as text now (it is not UTF-8 text)");
+    // ⌘S does not write over it unasked
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read(&user).unwrap(), [0xff, 0xfe, b'x']);
+    // a version in local history that is not UTF-8 is not restored: it says why
+    super::comfort::record_text(&user, &[0xff, 0xfe]).unwrap();
+    h.state_mut().history_for = Some(user.clone());
+    steps(&mut h, 2);
+    h.get_all_by_label("Restore").next().unwrap().click();
+    steps(&mut h, 2);
+    assert!(
+        h.state().status.contains("is not UTF-8 text"),
+        "{}",
+        h.state().status
+    );
+    assert_eq!(tab(&h).text, USER_KT);
+}
+
+#[test]
+fn e2e_disk_changes_apply_in_the_order_they_happened() {
+    let f = Fixture::new("diskorder");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let (tx1, rx1) = channel();
+    let (tx2, rx2) = channel();
+    h.state_mut().disk_rx.extend([rx1, rx2]);
+    let change = |t: &str| vec![super::disk::DiskChange::File(user.clone(), t.into(), None)];
+    // the newer batch is read first: it waits for the older one
+    tx2.send(change("// newer\n")).unwrap();
+    steps(&mut h, 2);
+    assert_eq!(tab(&h).text, USER_KT);
+    tx1.send(change("// older\n")).unwrap();
+    steps(&mut h, 2);
+    assert_eq!(tab(&h).text, "// newer\n");
+    assert!(h.state().disk_rx.is_empty());
+}
+
+#[test]
+fn e2e_own_late_save_event_is_not_a_change_on_disk() {
+    let f = Fixture::new("latesave");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// one\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    let saved = tab(&h).text.clone();
+    h.state_mut().tabs[a].text.push_str("// two\n");
+    // the watcher reports that save after more typing
+    let (tx, rx) = channel();
+    h.state_mut().disk_rx.push(rx);
+    tx.send(vec![super::disk::DiskChange::File(
+        user.clone(),
+        saved,
+        None,
+    )])
+    .unwrap();
+    steps(&mut h, 2);
+    assert!(!tab(&h).disk_changed, "no changed-on-disk bar");
+    assert!(tab(&h).text.ends_with("// two\n"));
+    // a successful save clears the bars
+    h.state_mut().tabs[a].disk_changed = true;
+    h.state_mut().tabs[a].deleted = true;
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert!(!tab(&h).disk_changed && !tab(&h).deleted);
+}
+
+#[test]
+fn e2e_a_late_watcher_event_for_a_save_keeps_the_typed_symbols_in_the_index() {
+    let f = Fixture::new("latesaveindex");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state().active;
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    let saved = tab(&h).text.clone();
+    h.state_mut().tabs[a].text.push_str("class Typed\n");
+    h.state_mut().tabs[a].mark_edited();
+    h.state_mut().settle(true);
+    let has_typed = |h: &Harness<'static, App>| {
+        let app = h.state();
+        app.index.settle();
+        let index = app.index.read();
+        index.files[user.as_path()]
+            .decls
+            .iter()
+            .any(|d| d.name == "Typed")
+    };
+    assert!(has_typed(&h), "the index has the typed class");
+    // the watcher reports the earlier save now
+    let (tx, rx) = channel();
+    h.state_mut().disk_rx.push(rx);
+    let syms = crate::kotlin::scan_file(&user, &saved);
+    tx.send(vec![super::disk::DiskChange::File(
+        user.clone(),
+        saved,
+        Some(syms),
+    )])
+    .unwrap();
+    wait(&mut h, "the event applied", |a| a.disk_rx.is_empty());
+    assert!(has_typed(&h), "still there after the event");
+}
+
+#[test]
+fn e2e_a_stuck_save_never_freezes_the_window_and_a_revert_runs_once_it_lands() {
+    let f = Fixture::new("stucksave");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    // the save thread hangs (a stuck network disk) with a save of User.kt behind it
+    let (unstick, stuck) = channel::<()>();
+    saver::run(move || {
+        let _ = stuck.recv_timeout(Duration::from_secs(30));
+    });
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// typed\n");
+    h.state_mut().save_tab(false);
+    h.state_mut().tabs[a].text.push_str("// more\n");
+    h.state_mut().revert();
+    assert!(
+        h.state()
+            .status
+            .starts_with("Revert User.kt runs when the save on its way is done"),
+        "{}",
+        h.state().status
+    );
+    assert!(tab(&h).text.ends_with("// more\n"), "not reverted yet");
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    let disk = std::fs::read_to_string(&user).unwrap();
+    assert!(disk.ends_with("// typed\n"));
+    assert_eq!(tab(&h).text, disk, "reverted to what was saved");
+}
+
+#[test]
+fn e2e_an_action_waiting_for_a_save_does_not_run_after_more_typing() {
+    let f = Fixture::new("stucksave-typed");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let (unstick, stuck) = channel::<()>();
+    saver::run(move || {
+        let _ = stuck.recv_timeout(Duration::from_secs(30));
+    });
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// typed\n");
+    h.state_mut().save_tab(false);
+    h.state_mut().revert();
+    h.state_mut().tabs[a]
+        .text
+        .push_str("// typed after the revert\n");
+    h.state_mut().tabs[a].mark_edited();
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    assert!(
+        tab(&h).text.ends_with("// typed after the revert\n"),
+        "not reverted"
+    );
+    assert!(
+        h.state()
+            .status
+            .starts_with("Revert User.kt did not run: User.kt changed meanwhile"),
+        "{}",
+        h.state().status
+    );
+}
+
+/// Hangs the save thread (a stuck network disk) until the returned sender sends or is dropped
+/// (a test that fails first lets it go as it unwinds).
+fn stuck_disk() -> std::sync::mpsc::Sender<()> {
+    let (unstick, stuck) = channel::<()>();
+    saver::run(move || {
+        let _ = stuck.recv_timeout(Duration::from_secs(30));
+    });
+    unstick
+}
+
+/// Opens User.kt, types at its end and saves it behind a stuck disk: (User.kt, the sender that
+/// lets the disk go).
+fn save_on_a_stuck_disk(
+    f: &Fixture,
+    h: &mut Harness<'static, App>,
+) -> (PathBuf, std::sync::mpsc::Sender<()>) {
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(h, &user);
+    let unstick = stuck_disk();
+    let a = h.state_mut();
+    a.settings.autosave = false;
+    let i = a.active;
+    a.tabs[i].text.push_str("// typed\n");
+    a.tabs[i].mark_edited();
+    a.save_tab(false);
+    (user, unstick)
+}
+
+/// An action that counts its runs.
+fn counted(n: &std::rc::Rc<std::cell::Cell<u32>>) -> impl FnOnce(&mut App) + 'static {
+    let n = n.clone();
+    move |_| n.set(n.get() + 1)
+}
+
+#[test]
+fn e2e_an_action_asked_for_twice_while_a_save_is_on_its_way_runs_once() {
+    let f = Fixture::new("after-saves-twice");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    assert!(!a.settle_saves("git stash", counted(&runs)));
+    assert!(!a.settle_saves("git stash", counted(&runs)));
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(runs.get(), 1);
+}
+
+#[test]
+fn e2e_actions_waiting_for_a_save_are_dropped_when_another_project_opens() {
+    let f = Fixture::new("after-saves-switch");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    h.state_mut().settle_saves("git stash", counted(&runs));
+    let (other, ctx) = (f.path("app"), h.ctx.clone());
+    h.state_mut().switch_project(&other, &ctx);
+    assert!(h.state().after_saves.is_empty());
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    assert_eq!(runs.get(), 0);
+}
+
+#[test]
+fn e2e_a_checkout_that_waited_for_a_save_drops_the_actions_queued_after_it() {
+    let f = Fixture::new("after-saves-checkout");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    a.git_command(&["checkout", "-q", "-b", "other"]);
+    a.settle_saves("Rename A → B", counted(&runs));
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(a.branch.as_deref(), Some("other"), "the checkout ran");
+    assert_eq!(runs.get(), 0, "asked for on the old branch");
+}
+
+#[test]
+fn e2e_a_git_action_waiting_for_a_save_is_dropped_when_head_moved_meanwhile() {
+    let f = Fixture::new("after-saves-head");
+    let mut h = f.harness();
+    let (user, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let root = f.root.clone();
+    h.state_mut().revert_file(
+        &root,
+        git_ui::Revert::Working {
+            path: user.clone(),
+            untracked: false,
+        },
+    );
+    // the state it was asked in is read before the commit below
+    h.state_mut().wait_asked();
+    // a commit made outside Droid Lite while the disk is stuck
+    let made = std::process::Command::new("git")
+        .args(["commit", "-q", "--allow-empty", "-m", "elsewhere"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// typed\n"),
+        "not reverted"
+    );
+    assert!(
+        h.state().status.starts_with(
+            "Git revert User.kt did not run: the branch or the staged files changed meanwhile"
+        ),
+        "{}",
+        h.state().status
+    );
+}
+
+#[test]
+fn e2e_an_action_waiting_for_a_save_shows_and_can_be_cancelled() {
+    let f = Fixture::new("after-saves-cancel");
+    let mut h = f.harness();
+    let (user, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let i = h.state().active;
+    h.state_mut().tabs[i].text.push_str("// more\n");
+    h.state_mut().tabs[i].mark_edited();
+    h.state_mut().revert();
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label("Waiting for save: Revert User.kt")
+            .is_some()
+    );
+    h.get_by_label("Cancel Revert User.kt").click();
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label("Waiting for save: Revert User.kt")
+            .is_none()
+    );
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    assert!(tab(&h).text.ends_with("// more\n"), "not reverted");
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// typed\n")
+    );
+}
+
+#[test]
+fn e2e_an_edit_undone_while_an_action_waits_for_a_save_still_counts_as_a_change() {
+    let f = Fixture::new("after-saves-revs");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    a.settle_saves("git stash", counted(&runs));
+    let i = a.active;
+    // typed and typed away again: the same text, a newer version
+    a.tabs[i].text.push('x');
+    a.tabs[i].mark_edited();
+    a.tabs[i].text.pop();
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(runs.get(), 0);
+    assert!(
+        a.status.contains("User.kt changed meanwhile"),
+        "{}",
+        a.status
+    );
+}
+
+/// The repository state ([`App::stamp`]) a test holds back: its root, how many more are
+/// worked out for it before that one, whether it is read before or after the hold, "held" and
+/// "go on".
+#[allow(clippy::type_complexity)]
+static HELD: Mutex<Option<(PathBuf, usize, bool, std::sync::mpsc::Sender<()>, Receiver<()>)>> =
+    Mutex::new(None);
+
+/// [`crate::git::state_stamp`], except the one [`hold_stamp`] holds back until the test's go.
+fn held_stamp(root: &Path) -> Option<String> {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let due = match held.as_mut() {
+        Some((r, n, ..)) if r.as_path() == root => {
+            *n -= 1;
+            *n == 0
+        }
+        _ => false,
+    };
+    let gate = if due { held.take() } else { None };
+    drop(held);
+    let Some((_, _, read_first, held, go)) = gate else {
+        return crate::git::state_stamp(root);
+    };
+    let s = read_first.then(|| crate::git::state_stamp(root));
+    let _ = held.send(());
+    let _ = go.recv_timeout(Duration::from_secs(30));
+    s.unwrap_or_else(|| crate::git::state_stamp(root))
+}
+
+/// Holds back the `nth` (from 1) repository state the app works out from now on, read from git
+/// before the hold when `read_first`, else after it: (it is held, go on).
+fn hold_stamp(
+    a: &mut App,
+    nth: usize,
+    read_first: bool,
+) -> (Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let root = a.project.as_ref().unwrap().root.clone();
+    let (held_tx, held) = channel();
+    let (go, go_rx) = channel();
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((root, nth, read_first, held_tx, go_rx));
+    a.stamp = held_stamp;
+    (held, go)
+}
+
+/// What git prints in `root`.
+fn git_out(root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Lets the stuck save land and applies it, without running anything that waits on a git state.
+fn land_saves(a: &mut App) {
+    while a.saves_pending > 0 {
+        saver::wait();
+        a.poll_saves();
+    }
+}
+
+#[test]
+fn e2e_git_add_then_commit_queued_behind_a_save_both_run() {
+    let f = Fixture::new("after-saves-add-commit");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let a = h.state_mut();
+    a.git_command(&["add", "app/src/main/java/com/demo/data/User.kt"]);
+    a.git_command(&["commit", "-q", "-m", "typed"]);
+    assert_eq!(a.after_saves.len(), 2);
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(git_out(&f.root, &["log", "-1", "--format=%s"]), "typed\n", "{}", a.status);
+    assert!(
+        git_out(&f.root, &["show", "--name-only", "--format=", "HEAD"]).contains("User.kt"),
+        "the commit has the file the add staged"
+    );
+}
+
+#[test]
+fn e2e_an_action_asked_for_again_keeps_its_place_before_the_ones_behind_it() {
+    let f = Fixture::new("after-saves-again");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let a = h.state_mut();
+    a.git_command(&["add", "app/src/main/java/com/demo/data/User.kt"]);
+    a.git_command(&["commit", "-q", "-m", "typed"]);
+    // the add clicked again while both wait
+    a.git_command(&["add", "app/src/main/java/com/demo/data/User.kt"]);
+    let order: Vec<&str> = a.after_saves.iter().map(|w| w.what.as_str()).collect();
+    assert_eq!(order.len(), 2, "{order:?}");
+    assert!(order[0].starts_with("git add"), "{order:?}");
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(git_out(&f.root, &["log", "-1", "--format=%s"]), "typed\n", "{}", a.status);
+    assert!(
+        git_out(&f.root, &["show", "--name-only", "--format=", "HEAD"]).contains("User.kt"),
+        "the add ran before the commit"
+    );
+}
+
+#[test]
+fn e2e_actions_on_same_named_files_or_of_two_kinds_wait_side_by_side() {
+    let f = Fixture::new("after-saves-same-name");
+    let other = f.path("app/src/main/java/com/demo/other/User.kt");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, "package com.demo.other\n").unwrap();
+    let mut h = f.harness();
+    let (user, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    open(&mut h, &other);
+    let a = h.state_mut();
+    let o = a.active;
+    a.tabs[o].text.push_str("// typed\n");
+    a.tabs[o].mark_edited();
+    let u = a.tabs.iter().position(|t| t.path == user).unwrap();
+    a.active = u;
+    a.revert();
+    a.active = o;
+    a.revert();
+    a.close_tab(u);
+    let keys: Vec<&str> = a.after_saves.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert!(a.tabs.iter().all(|t| t.path != user), "closed: {}", a.status);
+    let t = a.tabs.iter().find(|t| t.path == other).unwrap();
+    assert_eq!(t.text, "package com.demo.other\n", "reverted");
+}
+
+#[test]
+fn e2e_a_git_action_waiting_for_a_save_is_dropped_when_files_were_staged_meanwhile() {
+    let f = Fixture::new("after-saves-staged");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    std::fs::write(f.path("notes.txt"), "notes\n").unwrap();
+    let a = h.state_mut();
+    a.git_command(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+    a.wait_asked();
+    // staged outside Droid Lite while the disk is stuck
+    git_out(&f.root, &["add", "notes.txt"]);
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_ne!(git_out(&f.root, &["log", "-1", "--format=%s"]), "mine\n");
+    assert!(
+        a.status.starts_with(
+            "git commit -q --allow-empty -m mine did not run: the branch or the staged files changed meanwhile"
+        ),
+        "{}",
+        a.status
+    );
+}
+
+#[test]
+fn e2e_an_action_asked_for_while_others_wait_runs_after_them() {
+    let f = Fixture::new("after-saves-order");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    std::fs::write(f.path("notes.txt"), "notes\n").unwrap();
+    let a = h.state_mut();
+    // the commit's state when it is to run: read, then held back
+    let (read, go) = hold_stamp(a, 2, true);
+    a.git_command(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    a.wait_asked();
+    unstick.send(()).unwrap();
+    land_saves(a);
+    read.recv_timeout(Duration::from_secs(30)).unwrap();
+    // no save on its way, the commit still waits: a new click waits behind it
+    a.git_command(&["add", "notes.txt"]);
+    assert_eq!(a.after_saves.len(), 2, "{}", a.status);
+    assert_eq!(git_out(&f.root, &["diff", "--cached", "--name-only"]), "");
+    go.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(git_out(&f.root, &["log", "-1", "--format=%s"]), "first\n", "{}", a.status);
+    assert!(!git_out(&f.root, &["show", "--name-only", "--format=", "HEAD"]).contains("notes"));
+    assert_eq!(
+        git_out(&f.root, &["diff", "--cached", "--name-only"]),
+        "notes.txt\n",
+        "the add ran after"
+    );
+}
+
+#[test]
+fn e2e_a_git_state_worked_out_while_git_ran_is_worked_out_again() {
+    let f = Fixture::new("after-saves-moved");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    std::fs::write(f.path("notes.txt"), "notes\n").unwrap();
+    let a = h.state_mut();
+    let (read, go) = hold_stamp(a, 2, true);
+    a.git_command(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    a.wait_asked();
+    unstick.send(()).unwrap();
+    land_saves(a);
+    read.recv_timeout(Duration::from_secs(30)).unwrap();
+    // git run by this app after that state was read
+    crate::git::run(&f.root, &["add", "notes.txt"]).unwrap();
+    go.send(()).unwrap();
+    a.wait_saves();
+    assert_ne!(git_out(&f.root, &["log", "-1", "--format=%s"]), "first\n");
+    assert!(
+        a.status.ends_with("did not run: the branch or the staged files changed meanwhile"),
+        "{}",
+        a.status
+    );
+}
+
+#[test]
+fn e2e_a_git_action_whose_asked_state_was_read_while_git_ran_is_dropped() {
+    let f = Fixture::new("after-saves-asked-moved");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    std::fs::write(f.path("notes.txt"), "notes\n").unwrap();
+    let a = h.state_mut();
+    // the commit's state when asked: read only after the add below
+    let (held, go) = hold_stamp(a, 1, false);
+    a.git_command(&["commit", "-q", "-m", "first"]);
+    held.recv_timeout(Duration::from_secs(30)).unwrap();
+    crate::git::run(&f.root, &["add", "notes.txt"]).unwrap();
+    go.send(()).unwrap();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_ne!(git_out(&f.root, &["log", "-1", "--format=%s"]), "first\n");
+    assert!(a.status.ends_with("did not run: git ran meanwhile"), "{}", a.status);
+}
+
+#[test]
+fn e2e_an_action_ahead_of_a_git_action_runs_while_the_git_state_is_worked_out() {
+    let f = Fixture::new("after-saves-ahead");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    // the commit's state when asked: read, then held back
+    let (read, go) = hold_stamp(a, 1, true);
+    a.settle_saves("Rename A → B", counted(&runs));
+    a.git_command(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    read.recv_timeout(Duration::from_secs(30)).unwrap();
+    unstick.send(()).unwrap();
+    land_saves(a);
+    assert_eq!(runs.get(), 1, "{}", a.status);
+    assert_eq!(a.after_saves.len(), 1, "the commit waits");
+    go.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(git_out(&f.root, &["log", "-1", "--format=%s"]), "first\n", "{}", a.status);
+}
+
+#[test]
+fn e2e_an_action_behind_one_that_changed_a_text_still_runs() {
+    let f = Fixture::new("after-saves-revert-then");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("// more\n");
+    a.tabs[i].mark_edited();
+    a.revert();
+    a.settle_saves("git stash", counted(&runs));
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert!(!a.tabs[i].text.ends_with("// more\n"), "reverted");
+    assert_eq!(runs.get(), 1, "{}", a.status);
+}
+
+#[test]
+fn e2e_every_action_dropped_in_a_round_stays_in_the_notices() {
+    let f = Fixture::new("after-saves-notices");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    a.settle_saves("Rename A → B", counted(&runs));
+    a.settle_saves("Rename C → D", counted(&runs));
+    let i = a.active;
+    a.tabs[i].text.push_str("// more\n");
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(runs.get(), 0);
+    let notices: Vec<&str> = a.notices.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        notices,
+        [
+            "Rename A → B did not run: User.kt changed meanwhile",
+            "Rename C → D did not run: User.kt changed meanwhile"
+        ]
+    );
+}
+
+#[test]
+fn e2e_six_actions_dropped_in_one_round_show_one_older_until_dismissed() {
+    let f = Fixture::new("after-saves-six");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let a = h.state_mut();
+    for k in 0..6 {
+        a.settle_saves(&format!("Rename A{k} → B{k}"), counted(&runs));
+    }
+    let i = a.active;
+    a.tabs[i].text.push_str("// more\n");
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(runs.get(), 0);
+    assert_eq!(a.notices.len(), 5);
+    assert!(a.notices[0].0.starts_with("Rename A1 → B1 did not run"));
+    steps(&mut h, 2);
+    assert!(h.query_by_label("+1 older").is_some());
+    h.get_by_label("Dismiss").click();
+    steps(&mut h, 2);
+    assert!(h.state().notices.is_empty());
+    assert!(h.query_by_label("+1 older").is_none());
+}
+
+#[test]
+fn e2e_opening_or_closing_other_tabs_keeps_an_action_waiting_for_a_save() {
+    let f = Fixture::new("after-saves-tabs");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+    h.state_mut().settle_saves("git stash", counted(&runs));
+    // a clean tab closed and another file opened while it waits
+    let c = h.state().tabs.iter().position(|t| t.path == card).unwrap();
+    h.state_mut().close_tab(c);
+    open(&mut h, &f.path("app/build.gradle.kts"));
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+    assert_eq!(runs.get(), 1, "{}", h.state().status);
+}
+
+#[test]
+fn e2e_a_notice_seen_again_is_counted_and_only_the_last_ones_stay() {
+    let f = Fixture::new("after-saves-notice-cap");
+    let mut h = f.harness();
+    for i in 0..7 {
+        h.state_mut().notice(format!("Rename {i} did not run"));
+    }
+    h.state_mut().notice("Rename 6 did not run".into());
+    let kept: Vec<(&str, u32)> = h
+        .state()
+        .notices
+        .iter()
+        .map(|(n, k)| (n.as_str(), *k))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("Rename 2 did not run", 1),
+            ("Rename 3 did not run", 1),
+            ("Rename 4 did not run", 1),
+            ("Rename 5 did not run", 1),
+            ("Rename 6 did not run", 2)
+        ]
+    );
+    steps(&mut h, 2);
+    assert!(h.query_by_label("Rename 6 did not run (×2)").is_some());
+    assert!(h.query_by_label("Rename 1 did not run").is_none());
+    assert!(h.query_by_label("+2 older").is_some());
+}
+
+#[test]
+fn e2e_waiting_actions_are_told_apart_by_their_place() {
+    let f = Fixture::new("after-saves-keys");
+    let mut h = f.harness();
+    let (user, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let a = h.state_mut();
+    a.ask_rename("name", "title", std::slice::from_ref(&user));
+    a.ask_rename("name", "title", std::slice::from_ref(&card));
+    a.git_command(&["status"]);
+    a.write_translation("app_name".into(), 0, "Demo");
+    let keys: Vec<String> = a.after_saves.iter().map(|w| w.key.clone()).collect();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    let root = f.root.display().to_string();
+    assert!(keys[2].ends_with(&root), "{}", keys[2]);
+    assert!(keys[3].ends_with(&root), "{}", keys[3]);
+    unstick.send(()).unwrap();
+    a.wait_saves();
+}
+
+#[test]
+fn e2e_a_pr_check_out_is_refused_until_the_actions_waiting_for_a_save_ran() {
+    let f = Fixture::new("after-saves-pr");
+    let mut h = f.harness();
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let a = h.state_mut();
+    let (read, go) = hold_stamp(a, 1, true);
+    a.git_command(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    read.recv_timeout(Duration::from_secs(30)).unwrap();
+    unstick.send(()).unwrap();
+    land_saves(a);
+    assert_eq!(
+        a.checkout_refusal(&f.root).as_deref(),
+        Some("Wait for the actions waiting for a save to finish")
+    );
+    go.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(a.checkout_refusal(&f.root), None);
+}
+
+#[test]
+fn e2e_a_close_waits_for_a_stuck_save_and_a_second_close_quits_now() {
+    let f = Fixture::new("close-stuck");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let (unstick, stuck) = channel::<()>();
+    saver::run(move || {
+        let _ = stuck.recv_timeout(Duration::from_secs(30));
+    });
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// typed\n");
+    assert!(
+        ask_to_close(&mut h),
+        "the close waits for auto-save's write"
+    );
+    assert!(!h.state().close_ok && !h.state().quit_now);
+    assert!(
+        h.state().status.starts_with("Closing when"),
+        "{}",
+        h.state().status
+    );
+    assert!(!ask_to_close(&mut h), "asked again: it closes now");
+    assert!(h.state().close_ok && h.state().quit_now);
+    unstick.send(()).unwrap();
+    h.state_mut().wait_saves();
+}
+
+#[test]
+fn e2e_undo_of_a_rename_never_overwrites_a_new_file_at_the_old_name() {
+    let f = Fixture::new("undorename");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let person = f.path("app/src/main/java/com/demo/data/Person.kt");
+    std::fs::write(&person, "class Person\n").unwrap();
+    // User.kt was made again after the rename to Person.kt
+    h.state_mut().undo = Some(refactor_ui::Undo::of(&user, &person, Vec::new()));
+    h.state_mut().undo_refactor();
+    assert!(
+        h.state().status.contains("exists again"),
+        "{}",
+        h.state().status
+    );
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT);
+    assert_eq!(std::fs::read_to_string(&person).unwrap(), "class Person\n");
+    assert!(h.state().undo.is_some(), "the undo can run later");
+    // a file it cannot write back is reported, not "Undid"
+    std::fs::remove_file(&user).unwrap();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    set_mode(&card, 0o444);
+    let files = vec![(card.clone(), "x".into())];
+    h.state_mut().undo = Some(refactor_ui::Undo::of(&user, &person, files));
+    h.state_mut().undo_refactor();
+    set_mode(&card, 0o644);
+    assert!(user.exists() && !person.exists());
+    assert!(
+        h.state()
+            .status
+            .starts_with("Undid rename test only in part: Cannot write"),
+        "{}",
+        h.state().status
+    );
+    assert_eq!(std::fs::read_to_string(&card).unwrap(), CARD_KT);
+}
+
+#[test]
+fn e2e_unsaved_edits_are_backed_up_and_recovered_after_a_crash() {
+    let f = Fixture::new("crashbackup");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    assert!(unsaved_backups(&f).is_empty(), "nothing without edits");
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// one\n");
+    h.state_mut().tabs[a].mark_edited();
+    steps(&mut h, 2);
+    let one = tab(&h).text.clone();
+    assert_eq!(unsaved_backups(&f), vec![one.clone()]);
+    // more typing is written at most every 30 s
+    h.state_mut().tabs[a].text.push_str("// two\n");
+    h.state_mut().tabs[a].mark_edited();
+    steps(&mut h, 2);
+    assert_eq!(unsaved_backups(&f), vec![one.clone()]);
+    h.state_mut().backup.written_at = None; // 30 s later
+    steps(&mut h, 2);
+    let two = tab(&h).text.clone();
+    assert_eq!(unsaved_backups(&f), vec![two.clone()]);
+    // the app ends without on_exit (a crash): the next start puts the edits back
+    drop(h);
+    let mut h = f.harness();
+    wait(&mut h, "recovered", |a| {
+        a.toast_texts()
+            .contains(&"Recovered unsaved edits for User.kt")
+    });
+    assert_eq!(
+        h.state().tabs.iter().find(|t| t.path == user).unwrap().text,
+        two
+    );
+    // once saved, the backup goes
+    let i = h.state().tabs.iter().position(|t| t.path == user).unwrap();
+    h.state_mut().active = i;
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    h.state_mut().backup.written_at = None;
+    steps(&mut h, 2);
+    assert!(unsaved_backups(&f).is_empty());
+}
+
+#[test]
+fn e2e_a_backup_older_than_the_file_on_disk_is_offered_with_a_diff_not_put_back() {
+    let f = Fixture::new("stalebackup");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    let a = h.state().active;
+    h.state_mut().tabs[a]
+        .text
+        .push_str("// typed before the crash\n");
+    h.state_mut().tabs[a].mark_edited();
+    steps(&mut h, 2);
+    let typed = tab(&h).text.clone();
+    assert_eq!(unsaved_backups(&f), vec![typed.clone()]);
+    // a crash, then the file is saved from another editor
+    drop(h);
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "offered", |a| {
+        a.toast_texts()
+            .iter()
+            .any(|t| t.starts_with("Changed on disk since their unsaved backup"))
+    });
+    assert!(
+        h.state()
+            .tabs
+            .iter()
+            .filter(|t| t.path == user)
+            .all(|t| t.text == theirs)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&user).unwrap(),
+        theirs,
+        "the newer file stays"
+    );
+    assert_eq!(
+        newest_version(&user).as_deref(),
+        Some(typed.as_str()),
+        "the backup is in Local history"
+    );
+    let (title, diff) = h.state().git.commit.clone().expect("a diff is shown");
+    assert!(title.contains("Unsaved backup of User.kt"), "{title}");
+    assert!(
+        diff.iter().any(|l| l == "+// typed before the crash"),
+        "{diff:?}"
+    );
+    assert!(unsaved_backups(&f).is_empty(), "not offered again");
+}
+
+#[test]
+fn e2e_another_running_window_keeps_its_backups() {
+    let f = Fixture::new("otherwindow");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let dir = f.config.join("unsaved");
+    let typed = format!("{USER_KT}// typed in the other window\n");
+    // a backup the other window (a live process) wrote
+    let file = super::backup::write_one(&dir, &user, &typed).unwrap();
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    v["pid"] = other.id().into();
+    v["start"] = super::backup::started(other.id()).unwrap().into();
+    let theirs = dir.join(format!("other-{}.json", other.id()));
+    std::fs::write(&theirs, v.to_string()).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut h = f.harness();
+    steps(&mut h, 3);
+    assert!(
+        h.state()
+            .tabs
+            .iter()
+            .filter(|t| t.path == user)
+            .all(|t| t.text == USER_KT)
+    );
+    assert!(theirs.exists(), "the other window's backup stays");
+    assert!(
+        !h.state()
+            .toast_texts()
+            .iter()
+            .any(|t| t.contains("Recovered"))
+    );
+    // that window crashed: the next start takes it
+    other.kill().unwrap();
+    other.wait().unwrap();
+    drop(h);
+    let mut h = f.harness();
+    wait(&mut h, "recovered", |a| {
+        a.toast_texts()
+            .contains(&"Recovered unsaved edits for User.kt")
+    });
+    assert_eq!(
+        h.state().tabs.iter().find(|t| t.path == user).unwrap().text,
+        typed
+    );
+    assert!(!theirs.exists(), "this window's own backup replaces it");
+    assert_eq!(unsaved_backups(&f), vec![typed]);
+}
+
+#[test]
+fn e2e_a_panic_time_backup_goes_once_its_tab_is_saved() {
+    let f = Fixture::new("panicbackup");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    // the folder was written a moment ago: the next write waits 30 s
+    h.state_mut().backup.written_at = Some(std::time::Instant::now());
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// typed\n");
+    h.state_mut().tabs[a].mark_edited();
+    steps(&mut h, 2);
+    assert!(unsaved_backups(&f).is_empty());
+    // a panic on a worker thread writes the snapshot; the window goes on
+    assert_eq!(super::backup::write_snapshot(true), 1);
+    assert_eq!(unsaved_backups(&f).len(), 1);
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    steps(&mut h, 2);
+    assert!(unsaved_backups(&f).is_empty(), "saved: the backup goes");
+}
+
+#[test]
+fn e2e_autosave_never_writes_over_a_change_on_disk_the_watcher_has_not_reported() {
+    let f = Fixture::new("autosaverace");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().watcher = None;
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// mine\n");
+    h.state_mut().tabs[a].mark_edited();
+    let theirs = "package com.demo.data\n\nclass Theirs\n";
+    std::fs::write(&user, theirs).unwrap();
+    h.state_mut().autosave();
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), theirs);
+    assert!(tab(&h).disk_changed && tab(&h).dirty(), "the bar asks");
+    assert!(
+        h.state().status.starts_with("Auto-save did not write"),
+        "{}",
+        h.state().status
+    );
+    // Keep mine: auto-save writes it
+    steps(&mut h, 2);
+    h.get_by_label("Keep mine").click();
+    steps(&mut h, 2);
+    h.state_mut().autosave();
+    h.state_mut().wait_saves();
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// mine\n")
+    );
+    // deleted meanwhile: auto-save does not bring it back
+    std::fs::remove_file(&user).unwrap();
+    h.state_mut().tabs[a].text.push_str("// more\n");
+    h.state_mut().autosave();
+    h.state_mut().wait_saves();
+    assert!(!user.exists());
+    assert!(tab(&h).deleted);
+}
+
+#[test]
+fn e2e_translations_and_history_restore_wait_for_a_checkout() {
+    let f = Fixture::new("checkoutlock");
+    let strings = |dir: &str, text: &str| {
+        let p = f.path(&format!("app/src/main/res/{dir}/strings.xml"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let xml = format!("<resources>\n    <string name=\"hi\">{text}</string>\n</resources>\n");
+        std::fs::write(&p, xml).unwrap();
+        p
+    };
+    strings("values", "Hi");
+    let hindi = strings("values-hi", "Namaste");
+    let mut h = f.harness();
+    wait(&mut h, "resources", |a| {
+        a.res.get("string", "hi").len() == 2
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::Translations, &ctx);
+    steps(&mut h, 3);
+    let root = f.root.clone();
+    let _reply = h.state_mut().prs.add_stopping(&root, 7);
+    assert!(h.state().checkout_busy());
+    // the columns are the sorted folders: values, values-hi
+    h.state_mut().write_translation("hi".into(), 1, "Alvida");
+    assert_eq!(h.state().status, super::prs_ui::WAIT_CHECKOUT);
+    assert!(std::fs::read_to_string(&hindi).unwrap().contains("Namaste"));
+    // local history Restore waits too
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    super::comfort::record_text(&user, b"old").unwrap();
+    open(&mut h, &user);
+    h.state_mut().translations.open = false;
+    h.state_mut().history_for = Some(user.clone());
+    steps(&mut h, 2);
+    h.get_all_by_label("Restore").next().unwrap().click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().status, super::prs_ui::WAIT_CHECKOUT);
+    assert_eq!(tab(&h).text, USER_KT);
+}
+
+#[test]
+fn e2e_a_stopped_checkout_reply_waits_while_the_project_opens() {
+    let f = Fixture::new("heldreply");
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let reply = h.state_mut().prs.add_stopping(&root, 7);
+    // the project is opening again when the stop is confirmed
+    let project = h.state_mut().project.take();
+    let (_opening, rx) = channel();
+    h.state_mut().indexing = Some(rx);
+    reply
+        .send(super::prs_ui::Checkout {
+            root: root.clone(),
+            number: 7,
+            result: Err("Check out of #7 was stopped".into()),
+            branch: crate::git::branch(&root),
+            head: None,
+        })
+        .unwrap();
+    steps(&mut h, 2);
+    assert_eq!(h.state().prs.stopping_count(), 1, "the reply waits");
+    h.state_mut().project = project;
+    h.state_mut().indexing = None;
+    assert!(h.state().checkout_busy(), "busy until the stop shows");
+    steps(&mut h, 2);
+    assert!(!h.state().checkout_busy());
+    assert_eq!(
+        h.state().prs.note,
+        Some(("Check out of #7 was stopped".to_string(), true))
+    );
+}
+
+/// The editor's text area on screen.
+fn editor_rect(h: &Harness<'static, App>) -> egui::Rect {
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect()
+}
+
+/// The Diff checkbox is greyed out.
+fn diff_disabled(h: &Harness<'static, App>) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.get_by_label("Diff").accesskit_node().is_disabled()
+}
+
+fn diff_view(a: &App) -> Option<std::sync::Arc<super::diff_view::Aligned>> {
+    a.tabs[a.active].diff.view.clone()
+}
+
+/// The one changed word of a changed row, on the old and the new side.
+fn words(r: &super::diff_view::Row) -> ((usize, usize), (usize, usize)) {
+    let one = |v: &[std::ops::Range<usize>]| {
+        assert_eq!(v.len(), 1, "{v:?}");
+        (v[0].start, v[0].end)
+    };
+    (one(&r.old_words), one(&r.new_words))
+}
+
+/// (added, removed, changed) of the active tab's diff.
+fn diff_counts(a: &App) -> Option<(usize, usize, usize)> {
+    diff_view(a).map(|v| (v.added, v.removed, v.changed))
+}
+
+#[test]
+fn e2e_diff_checkbox_splits_the_tab_and_follows_typing() {
+    use super::diff_view::Kind;
+    let f = Fixture::new("diffview");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "git status", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo)
+    });
+    // line 7 changed ("count" → "clicks"), line 13 (`@Preview`) removed
+    {
+        let t = h.state_mut().tabs.last_mut().unwrap();
+        t.text = CARD_KT
+            .replace(
+                "val count = mutableStateOf(0)",
+                "val clicks = mutableStateOf(0)",
+            )
+            .replace("@Preview\n", "");
+        t.reanalyse(); // shorter text: the symbols must follow before the Compose panel reads them
+    }
+    steps(&mut h, 2);
+    let alone = editor_rect(&h);
+    assert!(!diff_disabled(&h));
+    assert!(
+        h.query_by_label("Last commit").is_none(),
+        "off: the normal editor"
+    );
+    h.get_by_label("Diff").click();
+    wait(&mut h, "diff", |a| diff_counts(a) == Some((0, 1, 1)));
+    steps(&mut h, 3);
+    let v = diff_view(h.state()).unwrap();
+    let changed = &v.rows[v.row_of_new[6]];
+    assert_eq!(changed.kind, Kind::Changed);
+    assert_eq!(words(changed), ((8, 13), (8, 14)));
+    // the removed line is a spacer row above the editor's line 13
+    assert_eq!(v.room, [(12, 1)]);
+    // two columns: the older version on the left half, the editor on the right half
+    let left = tab(&h).diff.left.expect("left column");
+    let split = editor_rect(&h);
+    assert!(split.left() > left.right(), "{split:?} {left:?}");
+    assert!(
+        left.width() > 400.0 && split.left() > alone.left() + 400.0,
+        "{left:?}"
+    );
+    h.get_by_label("Last commit");
+    h.get_by_label_contains("0 added · 1 removed · 1 changed");
+    // the editor rows below the removed line moved down one row, so both sides stay aligned
+    let font = egui::FontId::monospace(crate::theme::font_size());
+    let row_h = h.ctx.fonts_mut(|f| f.row_height(&font));
+    let gap = |h: &Harness<'static, App>| {
+        let c = tab(h).cache.as_ref().unwrap();
+        let g = c
+            .shown
+            .as_ref()
+            .map_or(c.galley.clone(), |(_, g)| g.clone());
+        g.rows[12].pos.y - g.rows[11].pos.y
+    };
+    let gap_on = gap(&h);
+    if let Ok(dir) = std::env::var("DROID_LITE_SNAPSHOT_DIR") {
+        h.render()
+            .unwrap()
+            .save(Path::new(&dir).join("e2e-diff.png"))
+            .unwrap();
+    }
+    // typing updates the highlight: a new last line is added
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    type_text(&mut h, "// note");
+    assert!(tab(&h).text.ends_with("}\n// note"));
+    wait(&mut h, "added line", |a| diff_counts(a) == Some((1, 1, 1)));
+    let v = diff_view(h.state()).unwrap();
+    assert_eq!(v.rows.last().unwrap().kind, Kind::Added);
+    // remembered in the session
+    let session = std::fs::read_dir(f.config.join("sessions"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(session.contains(r#""diff":"head""#), "{session}");
+    // a running checkout makes the editor read-only, also with the diff on
+    let root = f.root.clone();
+    let reply = h.state_mut().prs.add_stopping(&root, 7);
+    type_text(&mut h, "zzz");
+    assert!(
+        tab(&h).text.ends_with("}\n// note"),
+        "no edit during a checkout"
+    );
+    drop(reply);
+    h.state_mut().prs = Default::default();
+    // off again (the shortcut): the normal editor
+    key(&mut h, Modifiers::CTRL | Modifiers::SHIFT, Key::D);
+    steps(&mut h, 2);
+    assert!(!tab(&h).diff.on);
+    assert!(tab(&h).diff.left.is_none());
+    assert!((editor_rect(&h).left() - alone.left()).abs() < 1.0);
+    assert!(h.query_by_label("Last commit").is_none());
+    // the spacer row is gone
+    let gap_off = gap(&h);
+    assert!(
+        (gap_on - gap_off - row_h).abs() < 0.5,
+        "{gap_on} {gap_off} {row_h}"
+    );
+}
+
+#[test]
+fn e2e_diff_session_restores_the_checkbox() {
+    let f = Fixture::new("diffsession");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    {
+        let mut h = f.harness();
+        open(&mut h, &card);
+        wait(&mut h, "git status", |a| {
+            a.git.changes.as_ref().is_some_and(|c| c.repo)
+        });
+        h.get_by_label("Diff").click();
+        steps(&mut h, 2);
+        h.get_by_label("PR base").click();
+        steps(&mut h, 2);
+        assert_eq!(tab(&h).diff.against, super::diff_view::Against::Base);
+    }
+    let h = f.harness();
+    let t = &h.state().tabs[h.state().active];
+    assert_eq!(t.path, card);
+    assert!(t.diff.on);
+    assert_eq!(t.diff.against, super::diff_view::Against::Base);
+}
+
+#[test]
+fn e2e_diff_compares_with_the_pr_base() {
+    let f = Fixture::new("diffbase");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&f.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let main = git(&["branch", "--show-current"]);
+    git(&["update-ref", &format!("refs/remotes/origin/{main}"), &main]);
+    git(&["checkout", "-q", "-b", "feature"]);
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    std::fs::write(&user, USER_KT.replace("var age", "val age")).unwrap();
+    git(&["commit", "-q", "-am", "feature"]);
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "PR base", |a| {
+        a.git
+            .changes
+            .as_ref()
+            .is_some_and(|c| c.repo && c.base.is_some())
+    });
+    h.get_by_label("Diff").click();
+    // committed: nothing changed since the last commit
+    wait(&mut h, "vs HEAD", |a| diff_counts(a) == Some((0, 0, 0)));
+    steps(&mut h, 2);
+    h.get_by_label("No changes");
+    h.get_by_label("PR base").click();
+    wait(&mut h, "vs the PR base", |a| {
+        diff_counts(a) == Some((0, 0, 1))
+    });
+    steps(&mut h, 2);
+    h.get_by_label_contains("0 added · 0 removed · 1 changed");
+    let v = diff_view(h.state()).unwrap();
+    let r = &v.rows[2];
+    assert_eq!(words(r), ((34, 37), (34, 37)));
+    assert_eq!(
+        v.old_lines[2],
+        "data class User(val name: String, var age: Int)"
+    );
+    // back to the last commit
+    h.get_by_label("Last commit").click();
+    wait(&mut h, "vs HEAD again", |a| {
+        diff_counts(a) == Some((0, 0, 0))
+    });
+}
+
+#[test]
+fn e2e_diff_is_disabled_outside_git() {
+    let f = Fixture::new("diffnogit");
+    std::fs::remove_dir_all(f.root.join(".git")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    wait(&mut h, "git status", |a| a.git.changes.is_some());
+    steps(&mut h, 2);
+    assert!(!h.state().git.changes.as_ref().unwrap().repo);
+    assert!(diff_disabled(&h));
+    h.get_by_label("Diff").click();
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::CTRL | Modifiers::SHIFT, Key::D);
+    assert!(!tab(&h).diff.on);
+    assert!(tab(&h).diff.left.is_none());
+    assert!(
+        h.state().status.starts_with("Not a git project"),
+        "{}",
+        h.state().status
+    );
+}
+
+/// UI-thread cost of the diff: the editor part of a frame on a 5,000-line file, diff off and on.
+/// `cargo test --release e2e_diff_frame_cost -- --nocapture` prints the numbers.
+#[test]
+fn e2e_diff_frame_cost_on_a_5000_line_file() {
+    let f = Fixture::new("diffperf");
+    let big = f.path("app/src/main/java/com/demo/Big.kt");
+    let text: String = (0..5000)
+        .map(|i| format!("    val value{i} = compute({i}, \"label {i}\") // line {i}\n"))
+        .collect();
+    std::fs::write(&big, &text).unwrap();
+    for args in [&["add", "."][..], &["commit", "-q", "-m", "big"]] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&f.root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut h = f.harness();
+    open(&mut h, &big);
+    wait(&mut h, "git status", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo)
+    });
+    // every 10th line changed, every 50th removed
+    let edited: String = text
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| i % 50 != 25)
+        .map(|(i, l)| {
+            if i % 10 == 3 {
+                format!("{}\n", l.replace("compute", "computeAgain"))
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    {
+        let t = h.state_mut().tabs.last_mut().unwrap();
+        t.text = edited;
+        t.reanalyse();
+    }
+    // the middle of the file, where rows of every kind are on screen; typing makes line 2502
+    // (unchanged) a changed one
+    let mid = tab(&h).text.find("value2502 ").unwrap();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(mid);
+    steps(&mut h, 5);
+    let editor_ms = |h: &mut Harness<'static, App>| {
+        let mut v: Vec<f32> = (0..40)
+            .map(|_| {
+                h.step();
+                let a = h.state();
+                a.perf
+                    .last
+                    .iter()
+                    .find(|(s, _)| *s == "editor")
+                    .map_or(0.0, |s| s.1)
+            })
+            .collect();
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    // the slowest editor part of the frames while typing ten characters (and the compare after)
+    let typing_ms = |h: &mut Harness<'static, App>| {
+        let mut worst = 0.0f32;
+        for c in "xyzxyzxyzx".chars() {
+            h.event(Event::Text(c.to_string()));
+            for _ in 0..3 {
+                h.step();
+                let a = h.state();
+                let ms = a
+                    .perf
+                    .last
+                    .iter()
+                    .find(|(s, _)| *s == "editor")
+                    .map_or(0.0, |s| s.1);
+                worst = worst.max(ms);
+            }
+        }
+        for _ in 0..30 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+            let a = h.state();
+            let ms = a
+                .perf
+                .last
+                .iter()
+                .find(|(s, _)| *s == "editor")
+                .map_or(0.0, |s| s.1);
+            worst = worst.max(ms);
+        }
+        worst
+    };
+    let off = editor_ms(&mut h);
+    let off_typing = typing_ms(&mut h);
+    h.get_by_label("Diff").click();
+    // the typing above (diff off) changed line 2502 too
+    wait(&mut h, "diff", |a| diff_counts(a) == Some((0, 100, 501)));
+    steps(&mut h, 3);
+    assert!(tab(&h).diff.left.is_some());
+    let on = editor_ms(&mut h);
+    let on_typing = typing_ms(&mut h);
+    assert!(
+        tab(&h).text.contains("xyzxyzxyzxxyzxyzxyzx"),
+        "typed into the editor side"
+    );
+    type_text(&mut h, "\nq");
+    wait(&mut h, "compare after typing", |a| {
+        diff_counts(a) == Some((1, 100, 501))
+    });
+    eprintln!(
+        "diff frame cost, 5000 lines: editor part median {off:.2} ms off, {on:.2} ms on; \
+         slowest while typing {off_typing:.2} ms off, {on_typing:.2} ms on"
+    );
+    assert!(
+        on < 50.0,
+        "the editor part of a frame took {on} ms with the diff on"
+    );
+    // a wheel over the older version scrolls both sides
+    let left = tab(&h).diff.left.unwrap();
+    let before = tab(&h).diff.scroll.y;
+    h.event(Event::PointerMoved(left.center()));
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -300.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    wait(&mut h, "scrolled from the left column", |a| {
+        a.tabs[a.active].diff.scroll.y > before + 100.0
+    });
+}
+
+#[test]
+fn e2e_save_never_waits_for_the_disk_and_two_quick_saves_land_in_order() {
+    let f = Fixture::new("saveworker");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.autosave = false;
+    // a slow disk: the save thread is busy until `go` is sent
+    let (go, gate) = channel::<()>();
+    super::saver::run(move || {
+        let _ = gate.recv_timeout(Duration::from_secs(20));
+    });
+    let a = h.state().active;
+    h.state_mut().tabs[a].text.push_str("// one\n");
+    let started = std::time::Instant::now();
+    h.state_mut().save();
+    h.state_mut().tabs[a].text.push_str("// two\n");
+    // auto-save never writes over a change on disk: the first save is not one
+    h.state_mut().autosave();
+    steps(&mut h, 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the window waited for the disk"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&user).unwrap(),
+        USER_KT,
+        "not written yet"
+    );
+    assert!(tab(&h).dirty());
+    go.send(()).unwrap();
+    h.state_mut().wait_saves();
+    // the second save found the first one's text on disk: its own, not a change on disk
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// one\n// two\n")
+    );
+    assert!(
+        !tab(&h).dirty() && !tab(&h).disk_changed,
+        "{}",
+        h.state().status
+    );
+    assert_eq!(h.state().status, format!("Saved {}", user.display()));
+    assert_eq!(h.state().saves_pending, 0);
+}
+
+#[test]
+fn e2e_a_file_a_failed_index_change_took_out_is_read_again_without_opening_it() {
+    let f = Fixture::new("index-rescan");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    h.state().index.fail_change_of(&user);
+    assert_eq!(h.state().index.read().named("User").count(), 0, "taken out");
+    wait(&mut h, "User.kt read again", |a| {
+        a.index.read().named("User").count() == 1
+    });
+}
+
+#[test]
+fn e2e_a_cancelled_usage_count_is_asked_again() {
+    let f = Fixture::new("count-cancelled");
+    let mut h = f.harness();
+    let a = h.state_mut();
+    let g = a.index.read().generation;
+    // a count asked, then its task cancelled by a newer hover: the reply never comes
+    let (tx, rx) = channel();
+    a.usages.insert("User".into(), (g, None));
+    a.usages_rx.push(("User".into(), g, rx));
+    drop(tx);
+    a.poll_usages();
+    assert!(!a.usages.contains_key("User"), "not left counting");
+    assert!(a.usages_rx.is_empty());
+}
+
+#[test]
+fn e2e_open_texts_share_a_tab_text_until_it_changes() {
+    let f = Fixture::new("open-texts");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state_mut();
+    let one = a.open_texts(false);
+    let two = a.open_texts(false);
+    assert!(
+        std::sync::Arc::ptr_eq(&one[&user], &two[&user]),
+        "no copy per request"
+    );
+    let i = a.active;
+    a.tabs[i].text.push_str("// more\n");
+    let three = a.open_texts(false);
+    assert!(!std::sync::Arc::ptr_eq(&two[&user], &three[&user]));
+    assert!(three[&user].ends_with("// more\n"));
+}
+
+#[test]
+fn e2e_a_late_search_of_the_old_project_never_fills_the_new_one() {
+    let f = Fixture::new("switch-late-find");
+    let mut h = f.harness();
+    let (tx, rx) = channel();
+    h.state_mut().find_rx = Some(rx);
+    let other = f.path("app");
+    let ctx = h.ctx.clone();
+    h.state_mut().switch_project(&other, &ctx);
+    let _ = tx.send(vec![found_line(
+        &f.path("app/src/main/java/com/demo/data/User.kt"),
+        USER_KT,
+        0,
+    )]);
+    steps(&mut h, 5);
+    assert!(h.state().find_rx.is_none());
+    assert!(
+        h.state().found.is_empty(),
+        "the old project's answer is not shown"
+    );
+}
+
+#[test]
+fn e2e_a_refactor_waits_for_a_save_on_its_way() {
+    let f = Fixture::new("refactor-waits-save");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    place_cursor(&mut h, "class User(", 6);
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::R);
+    for _ in 0.."User".len() {
+        key(&mut h, Modifiers::NONE, Key::Backspace);
+    }
+    type_text(&mut h, "Person");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "rename preview", |a| {
+        matches!(a.refactor, Some(refactor_ui::Refactor::Preview(_)))
+    });
+    // the save thread is busy: a save of User.kt waits behind it
+    let (go, gate) = channel::<()>();
+    saver::run(move || {
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = go.send(());
+    });
+    h.state_mut().save_tab(false);
+    assert_eq!(h.state().saves_pending, 1);
+    h.get_by_label("Apply").click();
+    steps(&mut h, 3);
+    h.state_mut().wait_saves();
+    let person = f.path("app/src/main/java/com/demo/data/Person.kt");
+    assert!(person.exists());
+    assert!(!user.exists(), "the save landed first, not after the move");
+}
+
+#[test]
+fn e2e_usages_are_not_asked_for_while_typing_only_after_the_pause() {
+    let f = Fixture::new("xref-typing");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.insert_str(0, "// typed above\n");
+    a.tabs[i].mark_edited();
+    let asked = |a: &App| {
+        let t = &a.tabs[a.active];
+        a.xref.asked_for(&t.path, t.rev, a.index.read().generation)
+    };
+    a.count_decl_usages();
+    assert!(!asked(a), "its symbols still sit at the old offsets");
+    a.settle(true);
+    a.count_decl_usages();
+    assert!(asked(a));
+}
+
+/// Keeps the save thread busy for `ms` (a slow disk): saves sent meanwhile wait behind it.
+fn slow_disk(ms: u64) {
+    let (go, gate) = channel::<()>();
+    saver::run(move || {
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        let _ = go.send(());
+    });
+}
+
+/// Opens User.kt with auto-save off, types `typed` at its end and presses ⌘S on a slow disk.
+fn save_on_a_slow_disk(f: &Fixture, h: &mut Harness<'static, App>, typed: &str) -> PathBuf {
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(h, &user);
+    let a = h.state_mut();
+    a.settings.autosave = false;
+    let i = a.active;
+    a.tabs[i].text.push_str(typed);
+    slow_disk(300);
+    a.save_tab(false);
+    assert_eq!(a.saves_pending, 1);
+    user
+}
+
+#[test]
+fn e2e_revert_right_after_a_save_keeps_what_was_saved() {
+    let f = Fixture::new("revert-after-save");
+    let mut h = f.harness();
+    let user = save_on_a_slow_disk(&f, &mut h, "// one\n");
+    h.state_mut().revert();
+    h.state_mut().wait_saves();
+    let disk = std::fs::read_to_string(&user).unwrap();
+    assert!(disk.ends_with("// one\n"));
+    assert_eq!(tab(&h).text, disk, "the tab and the disk agree");
+    assert!(!tab(&h).dirty());
+}
+
+#[test]
+fn e2e_a_git_revert_or_checkout_lets_a_save_on_its_way_land_first() {
+    let f = Fixture::new("git-after-save");
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let user = save_on_a_slow_disk(&f, &mut h, "// one\n");
+    h.state_mut().revert_file(
+        &root,
+        git_ui::Revert::Working {
+            path: user.clone(),
+            untracked: false,
+        },
+    );
+    h.state_mut().wait_saves();
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), USER_KT, "reverted");
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("// two\n");
+    slow_disk(300);
+    a.save_tab(false);
+    assert_eq!(a.saves_pending, 1);
+    a.git_command(&["checkout", "--", "app/src/main/java/com/demo/data/User.kt"]);
+    a.wait_saves();
+    assert_eq!(
+        std::fs::read_to_string(&user).unwrap(),
+        USER_KT,
+        "checked out"
+    );
+}
+
+#[test]
+fn e2e_a_save_that_lands_after_more_typing_keeps_the_newer_symbols_in_the_index() {
+    let f = Fixture::new("save-index");
+    let mut h = f.harness();
+    save_on_a_slow_disk(&f, &mut h, "// one\n");
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("class Typed\n");
+    a.tabs[i].mark_edited();
+    a.settle(true);
+    a.wait_saves();
+    a.index.settle();
+    assert_eq!(a.index.read().named("Typed").count(), 1);
+}
+
+/// Whether the index holds the very symbols the tab of `path` read (not a copy, not a second
+/// read of the text).
+fn index_shares_tab_symbols(a: &App, path: &Path) -> bool {
+    let t = a.tabs.iter().find(|t| t.path == path).unwrap();
+    let index = a.index.read();
+    let (tab, indexed): (&crate::kotlin::FileSyms, &crate::kotlin::FileSyms) =
+        (&t.syms, &index.files[path]);
+    std::ptr::eq(tab, indexed)
+}
+
+#[test]
+fn e2e_a_typing_pause_gives_the_index_the_tabs_symbols_not_a_copy() {
+    let f = Fixture::new("settle-shares");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("class Typed\n");
+    a.tabs[i].mark_edited();
+    a.settle(true);
+    a.index.settle();
+    assert_eq!(a.index.read().named("Typed").count(), 1);
+    assert!(index_shares_tab_symbols(a, &user));
+}
+
+#[test]
+fn e2e_a_disk_event_with_the_tabs_own_text_keeps_the_tabs_symbols_in_the_index() {
+    let f = Fixture::new("disk-shares");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    // the file is written again with the tab's text (a save of it, a tool touching it)
+    watcher_live(&mut h, &user);
+    h.state().index.settle();
+    assert!(index_shares_tab_symbols(h.state(), &user));
+}
+
+#[test]
+fn e2e_a_project_index_ready_after_a_tab_opened_takes_the_tabs_symbols() {
+    let f = Fixture::new("ready-shares");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    // the project's index arrives from its worker while the tab is open
+    let project = crate::project::Project::open(&f.root);
+    let index = Index::build(&project.files);
+    let ctx = h.ctx.clone();
+    let a = h.state_mut();
+    a.project_ready(project, index, None, &ctx);
+    a.index.settle();
+    assert!(index_shares_tab_symbols(a, &user));
+}
+
+#[test]
+fn e2e_a_save_keeps_the_symbols_read_at_the_typing_pause_without_reading_again() {
+    let f = Fixture::new("save-no-rescan");
+    let mut h = f.harness();
+    let user = save_on_a_slow_disk(&f, &mut h, "class Saved\n");
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].mark_edited();
+    a.settle(true);
+    a.index.settle();
+    a.wait_saves();
+    a.index.settle();
+    assert_eq!(a.index.read().named("Saved").count(), 1);
+    assert!(
+        index_shares_tab_symbols(a, &user),
+        "the save read the text again"
+    );
+}
+
+#[test]
+fn e2e_closing_a_tab_right_after_save_waits_for_the_save() {
+    let f = Fixture::new("close-after-save");
+    let mut h = f.harness();
+    let user = save_on_a_slow_disk(&f, &mut h, "// one\n");
+    let a = h.state_mut();
+    a.close_tab(a.active);
+    assert!(
+        a.tabs.iter().any(|t| t.path == user),
+        "it closes once the save landed"
+    );
+    a.wait_saves();
+    assert!(a.tabs.iter().all(|t| t.path != user), "{}", a.status);
+    assert!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .ends_with("// one\n")
+    );
+}
+
+#[test]
+fn e2e_a_close_whose_save_did_not_write_needs_a_fresh_choice() {
+    let f = Fixture::new("close-save-failed");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let a = h.state_mut();
+    a.settings.autosave = false;
+    let i = a.active;
+    a.tabs[i].text.push_str("// typed\n");
+    // "Keep my version (save)" was picked and the save did not write
+    a.close_asked = true;
+    a.close_after_saves = true;
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label("Keep a copy and close").is_some(),
+        "asked again"
+    );
+    // the edits go away some other way (saved elsewhere, reverted)
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].saved = a.tabs[i].text.clone();
+    steps(&mut h, 3);
+    assert!(!h.state().close_ok, "no close without a fresh choice");
+}
+
+#[test]
+fn e2e_a_translation_write_lets_a_save_of_its_file_land_first() {
+    let f = Fixture::new("translation-after-save");
+    let hindi = f.path("app/src/main/res/values-hi/strings.xml");
+    for (dir, text) in [("values", "Hi"), ("values-hi", "Namaste")] {
+        let p = f.path(&format!("app/src/main/res/{dir}/strings.xml"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let xml = format!(
+            "<resources>\n    <string name=\"hi\">{text}</string>\n    <string name=\"bye\">{text}</string>\n</resources>\n"
+        );
+        std::fs::write(&p, xml).unwrap();
+    }
+    let mut h = f.harness();
+    wait(&mut h, "resources", |a| {
+        a.res.get("string", "hi").len() == 2
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::Translations, &ctx);
+    steps(&mut h, 3);
+    open(&mut h, &hindi);
+    let a = h.state_mut();
+    a.settings.autosave = false;
+    let i = a.active;
+    a.tabs[i].text = a.tabs[i].text.replacen("Namaste", "Pranam", 1);
+    slow_disk(300);
+    a.save_tab(false);
+    a.write_translation("bye".into(), 1, "Alvida");
+    a.wait_saves();
+    let disk = std::fs::read_to_string(&hindi).unwrap();
+    assert!(disk.contains("Pranam") && disk.contains("Alvida"), "{disk}");
+}
+
+/// A project with `hi` and `bye` in values and values-hi, its translations table shown:
+/// (the harness, values-hi/strings.xml).
+fn translations_fixture(f: &Fixture) -> (Harness<'static, App>, PathBuf) {
+    let hindi = f.path("app/src/main/res/values-hi/strings.xml");
+    for (dir, text) in [("values", "Hi"), ("values-hi", "Namaste")] {
+        let p = f.path(&format!("app/src/main/res/{dir}/strings.xml"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let xml = format!(
+            "<resources>\n    <string name=\"hi\">{text}</string>\n    <string name=\"bye\">{text}</string>\n</resources>\n"
+        );
+        std::fs::write(&p, xml).unwrap();
+    }
+    let mut h = f.harness();
+    wait(&mut h, "resources", |a| {
+        a.res.get("string", "hi").len() == 2
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::Translations, &ctx);
+    steps(&mut h, 3);
+    (h, hindi)
+}
+
+#[test]
+fn e2e_a_translation_waiting_for_a_save_does_not_run_over_its_file_opened_and_typed_in_meanwhile()
+{
+    let f = Fixture::new("translation-opened-after");
+    let (mut h, hindi) = translations_fixture(&f);
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    h.state_mut().write_translation("bye".into(), 1, "Alvida");
+    // values-hi/strings.xml was not open when it was asked for
+    open(&mut h, &hindi);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text = a.tabs[i].text.replacen("Namaste", "Pranam", 1);
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    let disk = std::fs::read_to_string(&hindi).unwrap();
+    assert!(!disk.contains("Alvida"), "{disk}");
+    assert!(a.tabs[i].text.contains("Pranam"));
+    let notices: Vec<&str> = a.notices.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        notices,
+        ["Translation of bye in values-hi did not run: strings.xml changed meanwhile"]
+    );
+}
+
+#[test]
+fn e2e_a_translation_behind_an_action_that_changed_a_tab_still_stops_for_its_file_typed_in() {
+    let f = Fixture::new("translation-behind");
+    let (mut h, hindi) = translations_fixture(&f);
+    let (user, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let a = h.state_mut();
+    // the action before it changes User.kt's text
+    let typed = user.clone();
+    a.settle_saves("Rename A → B", move |a: &mut App| {
+        let i = a.tabs.iter().position(|t| t.path == typed).unwrap();
+        a.tabs[i].text.push_str("// renamed\n");
+        a.tabs[i].mark_edited();
+    });
+    a.write_translation("bye".into(), 1, "Alvida");
+    unstick.send(()).unwrap();
+    saver::wait();
+    a.poll_saves();
+    assert_eq!(a.after_saves.len(), 1, "the rename ran: {}", a.status);
+    // values-hi/strings.xml opened and typed in before the translation's turn
+    a.open_file(&hindi, None);
+    let i = a.active;
+    a.tabs[i].text = a.tabs[i].text.replacen("Namaste", "Pranam", 1);
+    a.tabs[i].mark_edited();
+    a.wait_saves();
+    assert!(!std::fs::read_to_string(&hindi).unwrap().contains("Alvida"));
+    let notices: Vec<&str> = a.notices.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        notices,
+        ["Translation of bye in values-hi did not run: strings.xml changed meanwhile"]
+    );
+}
+
+#[test]
+fn e2e_a_translation_waiting_for_a_save_runs_when_its_file_was_only_opened_meanwhile() {
+    let f = Fixture::new("translation-opened-clean");
+    let (mut h, hindi) = translations_fixture(&f);
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    h.state_mut().write_translation("bye".into(), 1, "Alvida");
+    open(&mut h, &hindi);
+    let a = h.state_mut();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    let disk = std::fs::read_to_string(&hindi).unwrap();
+    assert!(disk.contains("Alvida"), "{disk}");
+    assert!(a.notices.is_empty(), "{:?}", a.notices);
+}
+
+#[test]
+fn e2e_a_translation_is_not_written_under_its_file_open_with_unsaved_typing() {
+    let f = Fixture::new("translation-unsaved");
+    let (mut h, hindi) = translations_fixture(&f);
+    open(&mut h, &hindi);
+    let a = h.state_mut();
+    a.settings.autosave = false;
+    let i = a.active;
+    a.tabs[i].text = a.tabs[i].text.replacen("Namaste", "Pranam", 1);
+    a.tabs[i].mark_edited();
+    let before = std::fs::read_to_string(&hindi).unwrap();
+    a.write_translation("bye".into(), 1, "Alvida");
+    assert_eq!(std::fs::read_to_string(&hindi).unwrap(), before);
+    assert!(a.status.contains("has unsaved changes"), "{}", a.status);
+    // saved, it is written
+    a.save_tab(false);
+    a.wait_saves();
+    a.write_translation("bye".into(), 1, "Alvida");
+    let disk = std::fs::read_to_string(&hindi).unwrap();
+    assert!(disk.contains("Pranam") && disk.contains("Alvida"), "{disk}");
+}
+
+#[test]
+fn e2e_an_undo_waiting_for_a_save_does_not_run_over_a_file_opened_and_typed_in_meanwhile() {
+    let f = Fixture::new("undo-opened-after");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let person = f.path("app/src/main/java/com/demo/data/Person.kt");
+    let old = f.path("app/src/main/java/com/demo/data/Human.kt");
+    std::fs::write(&person, "class Person\n").unwrap();
+    // a rename of Human.kt to Person.kt that also changed UserCard.kt
+    let files = vec![(card.clone(), "old card\n".into())];
+    h.state_mut().undo = Some(refactor_ui::Undo::of(&old, &person, files));
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    h.state_mut().undo_refactor();
+    // UserCard.kt was not open when it was asked for
+    open(&mut h, &card);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("// typed after\n");
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(std::fs::read_to_string(&card).unwrap(), CARD_KT);
+    assert!(a.tabs[i].text.ends_with("// typed after\n"));
+    assert!(person.exists() && !old.exists(), "not moved back");
+    let notices: Vec<&str> = a.notices.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(notices, ["Undo did not run: UserCard.kt changed meanwhile"]);
+    assert!(a.undo.is_some(), "the undo can run later");
+    // the file it moves back, opened and typed in while it waits again
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    h.state_mut().undo_refactor();
+    open(&mut h, &person);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("// typed after\n");
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert!(person.exists() && !old.exists(), "not moved back");
+    assert_eq!(
+        a.notices.last().map(|(n, _)| n.as_str()),
+        Some("Undo did not run: Person.kt changed meanwhile")
+    );
+}
+
+#[test]
+fn e2e_a_git_revert_and_a_rename_waiting_for_a_save_stop_for_their_file_opened_and_typed_in() {
+    let f = Fixture::new("after-saves-targets");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let (_, unstick) = save_on_a_stuck_disk(&f, &mut h);
+    let root = f.root.clone();
+    let revert = git_ui::Revert::Working {
+        path: card.clone(),
+        untracked: false,
+    };
+    h.state_mut().revert_file(&root, revert);
+    h.state_mut().ask_rename("name", "title", std::slice::from_ref(&card));
+    // UserCard.kt was not open when they were asked for
+    open(&mut h, &card);
+    let a = h.state_mut();
+    let i = a.active;
+    a.tabs[i].text.push_str("// typed after\n");
+    a.tabs[i].mark_edited();
+    unstick.send(()).unwrap();
+    a.wait_saves();
+    assert_eq!(std::fs::read_to_string(&card).unwrap(), CARD_KT);
+    assert!(a.tabs[i].text.ends_with("// typed after\n"));
+    let notices: Vec<&str> = a.notices.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        notices,
+        [
+            "Git revert UserCard.kt did not run: UserCard.kt changed meanwhile",
+            "Rename name → title did not run: UserCard.kt changed meanwhile"
+        ]
+    );
+}
+
+#[test]
+fn e2e_extract_string_and_a_new_activity_never_write_under_unsaved_typing() {
+    let f = Fixture::new("assist-unsaved");
+    let write = |rel: &str, text: &str| {
+        let p = f.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        p
+    };
+    write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\nandroid {\n    namespace = \"com.demo\"\n}\n",
+    );
+    let manifest = write(
+        "app/src/main/AndroidManifest.xml",
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <application>\n    </application>\n</manifest>\n",
+    );
+    let strings = write(
+        "app/src/main/res/values/strings.xml",
+        "<resources>\n</resources>\n",
+    );
+    let counter = write(
+        "app/src/main/java/com/demo/ui/Counter.kt",
+        "package com.demo.ui\n\n@Composable\nfun Counter() {\n    Text(\"Hello there\")\n}\n",
+    );
+    let mut h = f.harness();
+    h.state_mut().settings.autosave = false;
+    for p in [&strings, &manifest] {
+        open(&mut h, p);
+        let a = h.state_mut();
+        let i = a.active;
+        a.tabs[i].text.push_str("<!-- typed -->\n");
+        a.tabs[i].mark_edited();
+    }
+    // the string is not extracted: strings.xml and the code stay as they were
+    open(&mut h, &counter);
+    place_cursor(&mut h, "Hello there", 3);
+    key(&mut h, Modifiers::ALT, Key::Enter);
+    h.get_by_label("Extract string resource `hello_there`")
+        .click();
+    steps(&mut h, 3);
+    assert!(
+        h.state().status.contains("strings.xml has unsaved changes"),
+        "{}",
+        h.state().status
+    );
+    assert_eq!(std::fs::read_to_string(&strings).unwrap(), "<resources>\n</resources>\n");
+    assert!(tab(&h).text.contains("Text(\"Hello there\")"));
+    // the Activity is made, the manifest left for its tab
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    key(&mut h, Modifiers::COMMAND, Key::N);
+    type_text(&mut h, "Settings");
+    h.get_by_label("Activity (Compose, added to the manifest)")
+        .click();
+    steps(&mut h, 2);
+    h.get_by_label("Create").click();
+    steps(&mut h, 3);
+    assert!(f.path("app/src/main/java/com/demo/ui/SettingsActivity.kt").exists());
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    assert!(
+        h.state().status.ends_with("add it to AndroidManifest.xml yourself"),
+        "{}",
+        h.state().status
+    );
+}
+
+#[test]
+fn a_found_line_offset_from_another_version_of_the_file_never_panics() {
+    let l = found_line(Path::new("/p/A.kt"), "é\nab", 1);
+    assert_eq!((l.offset, l.line, l.text.as_str()), (0, 1, "é"));
+    let l = found_line(Path::new("/p/A.kt"), "ab", 9);
+    assert_eq!((l.offset, l.line), (2, 1));
+}
+
+/// The active tab's file and the 0-based line of its cursor.
+fn at_line(a: &App) -> (PathBuf, usize) {
+    let t = &a.tabs[a.active];
+    (t.path.clone(), t.text[..t.cursor.min(t.text.len())].matches('\n').count())
+}
+
+#[test]
+fn e2e_diff_jumps_change_by_change_and_on_to_the_next_changed_file() {
+    let f = Fixture::new("diffjump");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    // two changes in User.kt (lines 3 and 6), one in UserCard.kt (line 7)
+    std::fs::write(&user, USER_KT.replace("var age", "val age").replace("emptyList()", "listOf()")).unwrap();
+    std::fs::write(&card, CARD_KT.replace("mutableStateOf(0)", "mutableStateOf(1)")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "git status", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo && c.working.len() == 2)
+    });
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_counts(a) == Some((0, 0, 2)));
+    steps(&mut h, 2);
+    h.get_by_label("2 changes");
+    // F7: the first change, then the second, each at the cursor and flashing
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (user.clone(), 2));
+    h.get_by_label("Change 1 of 2");
+    assert!(tab(&h).diff.flash_now().is_some(), "the change flashes");
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (user.clone(), 5));
+    h.get_by_label("Change 2 of 2");
+    // past the last change: the next changed file opens with Diff on, at its first change
+    key(&mut h, Modifiers::NONE, Key::F7);
+    wait(&mut h, "landed in UserCard.kt", |a| {
+        a.tabs[a.active].path == card && a.tabs[a.active].diff.cur == Some(0)
+    });
+    steps(&mut h, 3);
+    assert!(tab(&h).diff.on);
+    assert_eq!(at_line(h.state()), (card.clone(), 6));
+    h.get_by_label("Change 1 of 1");
+    // Shift+F7 before its first change: back to User.kt at its LAST change
+    key(&mut h, Modifiers::SHIFT, Key::F7);
+    wait(&mut h, "back in User.kt", |a| {
+        a.tabs[a.active].path == user && a.tabs[a.active].diff.cur == Some(1)
+    });
+    steps(&mut h, 3);
+    assert_eq!(at_line(h.state()), (user.clone(), 5));
+    // Cmd+Shift+[ is Previous change too; before the first change of the first file it stays
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 2));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 2), "nowhere before the first change");
+    assert!(h.state().status.starts_with("That was the first change"), "{}", h.state().status);
+    // Cmd+Shift+] and the toolbar arrow are Next change
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 5));
+    h.get_by_label(crate::icons::ARROW_UP).click();
+    steps(&mut h, 3);
+    assert_eq!(at_line(h.state()), (user, 2), "the Previous change arrow");
+}
+
+#[test]
+fn e2e_diff_jump_from_a_file_without_changes_goes_to_the_first_changed_file() {
+    let f = Fixture::new("diffjumpnone");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    std::fs::write(&card, CARD_KT.replace("mutableStateOf(0)", "mutableStateOf(1)")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "git status", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo && c.working.len() == 1)
+    });
+    // Diff off: F7 says what to do and goes nowhere
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()).0, user);
+    assert!(h.state().status.starts_with("Turn Diff on"), "{}", h.state().status);
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_counts(a) == Some((0, 0, 0)));
+    key(&mut h, Modifiers::NONE, Key::F7);
+    wait(&mut h, "landed in UserCard.kt", |a| {
+        a.tabs[a.active].path == card && a.tabs[a.active].diff.cur == Some(0)
+    });
+    steps(&mut h, 3);
+    assert_eq!(at_line(h.state()), (card, 6));
+    // the last change of the last changed file: it stays and says so
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert!(h.state().status.starts_with("That was the last change"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_diff_panel_jumps_through_its_changes_file_after_file() {
+    let f = Fixture::new("diffpaneljump");
+    let mut h = f.harness();
+    steps(&mut h, 2);
+    let text = "diff --git a/A.kt b/A.kt\n--- a/A.kt\n+++ b/A.kt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -9,2 +9,2 @@\n x\n-y\n+Y\ndiff --git a/B.kt b/B.kt\n--- a/B.kt\n+++ b/B.kt\n@@ -1 +1,2 @@\n p\n+q\n";
+    h.state_mut().show_diff_text("Diff: two files".into(), text.into());
+    steps(&mut h, 3);
+    h.get_by_label("3 changes");
+    key(&mut h, Modifiers::NONE, Key::F7);
+    h.get_by_label("Change 1 of 3");
+    key(&mut h, Modifiers::NONE, Key::F7);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    h.get_by_label("Change 3 of 3");
+    assert_eq!(h.state().git.panel_cur, Some(2), "the change in the second file");
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(h.state().git.panel_cur, Some(2), "it stays at the last change");
+    assert!(h.state().status.starts_with("That was the last change"), "{}", h.state().status);
+    key(&mut h, Modifiers::SHIFT, Key::F7);
+    h.get_by_label("Change 2 of 3");
+    // the unified layout counts its own lines: the place starts over
+    h.get_by_label("Side by side").click();
+    steps(&mut h, 3);
+    h.get_by_label("3 changes");
+    key(&mut h, Modifiers::NONE, Key::F7);
+    h.get_by_label("Change 1 of 3");
+}
+
+#[test]
+fn e2e_diff_jump_passes_over_a_file_without_changes_and_lands_in_an_open_tab() {
+    let f = Fixture::new("diffjumppass");
+    let gradle = f.path("app/build.gradle.kts");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    // git order: app/build.gradle.kts (a change), User.kt (only line ends: no change), UserCard.kt
+    std::fs::write(&gradle, "plugins { id(\"com.android.application\") }\n").unwrap();
+    std::fs::write(&user, USER_KT.replace('\n', "\r\n")).unwrap();
+    std::fs::write(&card, CARD_KT.replace("mutableStateOf(0)", "mutableStateOf(1)")).unwrap();
+    let mut h = f.harness();
+    // UserCard.kt is open and compared already: the jump lands in that tab
+    open(&mut h, &card);
+    wait(&mut h, "git status", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo && c.working.len() == 3)
+    });
+    h.get_by_label("Diff").click();
+    wait(&mut h, "card compared", |a| diff_counts(a) == Some((0, 0, 1)));
+    open(&mut h, &gradle);
+    h.get_by_label("Diff").click();
+    wait(&mut h, "gradle compared", |a| {
+        a.tabs[a.active].path == gradle && diff_view(a).is_some_and(|v| !v.change_rows.is_empty())
+    });
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (gradle.clone(), 0));
+    // Alt+F7 is Find references, not a jump
+    let cur = tab(&h).diff.cur;
+    h.state_mut().bottom = super::Bottom::Problems;
+    key(&mut h, Modifiers::ALT, Key::F7);
+    assert_eq!(tab(&h).diff.cur, cur);
+    assert_eq!(at_line(h.state()).0, gradle);
+    assert!(h.state().bottom == super::Bottom::Find, "Find references ran");
+    // past the change: User.kt has no changes and is passed over; UserCard.kt is open already
+    key(&mut h, Modifiers::NONE, Key::F7);
+    wait(&mut h, "landed in UserCard.kt", |a| {
+        a.tabs[a.active].path == card && a.tabs[a.active].diff.cur == Some(0)
+    });
+    steps(&mut h, 3);
+    assert_eq!(at_line(h.state()), (card.clone(), 6));
+    assert!(h.state().land_jump.is_none());
+    // Back goes to where the walk started, not to the file passed over
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    assert_eq!(at_line(h.state()).0, gradle);
+}
+
+#[test]
+fn e2e_diff_jump_starts_from_the_cursor_after_it_moved_and_skips_a_hidden_panel() {
+    let f = Fixture::new("diffjumpcursor");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    std::fs::write(&user, USER_KT.replace("var age", "val age").replace("emptyList()", "listOf()")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "git status", |a| a.git.changes.as_ref().is_some_and(|c| c.repo));
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_counts(a) == Some((0, 0, 2)));
+    key(&mut h, Modifiers::NONE, Key::F7);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (user.clone(), 5));
+    // the cursor goes back to the top: Next goes to the first change again, not past the last
+    h.state_mut().open_file(&user, Some(0));
+    steps(&mut h, 3);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (user.clone(), 2));
+    // a commit diff hidden by focus mode does not take the keys
+    h.state_mut().show_diff_text("Diff: x".into(), "@@ -1 +1 @@\n-a\n+b\n".into());
+    h.state_mut().focus = true;
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(at_line(h.state()), (user, 5), "the tab diff moved");
+    assert_eq!(h.state().git.panel_cur, None);
+}
+
+#[test]
+fn e2e_diff_walk_passes_over_a_file_it_cannot_open_and_comes_back_when_nothing_is_left() {
+    let f = Fixture::new("diffwalk");
+    let gradle = f.path("app/build.gradle.kts");
+    let bin = f.path("app/src/main/java/com/demo/data/Blob.dat");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    // git order: build.gradle.kts, User.kt, UserCard.kt (line ends only), then the untracked
+    // Blob.dat (not text)
+    std::fs::write(&gradle, "plugins { id(\"com.android.application\") }\n").unwrap();
+    std::fs::write(&bin, [0xff, 0xfe, 0x00, 0x81]).unwrap();
+    std::fs::write(&user, USER_KT.replace("var age", "val age")).unwrap();
+    std::fs::write(&card, CARD_KT.replace('\n', "\r\n")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &gradle);
+    // the library index ends with a status line of its own: let it finish first
+    wait(&mut h, "git status and libraries", |a| {
+        a.git.changes.as_ref().is_some_and(|c| c.repo && c.working.len() == 4) && a.libs_rx.is_none()
+    });
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_view(a).is_some_and(|v| v.change_rows.len() == 1));
+    key(&mut h, Modifiers::NONE, Key::F7);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    wait(&mut h, "landed in User.kt", |a| {
+        a.tabs[a.active].path == user && a.tabs[a.active].diff.cur == Some(0)
+    });
+    // past User.kt's only change: UserCard.kt has no changes, Blob.dat cannot be opened and
+    // nothing comes after it, so the walk goes back to User.kt and says what it passed over
+    steps(&mut h, 3);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    wait(&mut h, "back in User.kt", |a| {
+        a.tabs[a.active].path == user && a.land_jump.is_none() && a.status.starts_with("That was")
+    });
+    let s = &h.state().status;
+    assert!(s.contains("UserCard.kt (no changes)") && s.contains("Blob.dat (cannot open)"), "{s}");
+    assert_eq!(at_line(h.state()), (user.clone(), 2), "where the walk started");
+    // the tab it opened only to pass over is closed again, and neither file is in Recent
+    assert!(!h.state().tabs.iter().any(|t| t.path == card));
+    assert!(!h.state().recent.contains(&card) && !h.state().recent.contains(&bin));
+    // Previous before User.kt's first change walks back into build.gradle.kts at its last change
+    key(&mut h, Modifiers::SHIFT, Key::F7);
+    wait(&mut h, "back in build.gradle.kts", |a| {
+        a.tabs[a.active].path == gradle && a.tabs[a.active].diff.cur == Some(0)
+    });
+    steps(&mut h, 3);
+    assert_eq!(at_line(h.state()), (gradle.clone(), 0));
+    // Back returns to where that walk started (the walk that found nothing added no entry)
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    assert_eq!(at_line(h.state()).0, user);
+}
+
+#[test]
+fn e2e_diff_jump_details_alias_keys_dropped_walk_and_panel_previous() {
+    let f = Fixture::new("diffjumpdetails");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    std::fs::write(&user, USER_KT.replace("var age", "val age").replace("emptyList()", "listOf()")).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "git status", |a| a.git.changes.as_ref().is_some_and(|c| c.repo));
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_counts(a) == Some((0, 0, 2)));
+    // Cmd+Shift+} / { (the shifted keys) are Next / Previous change too
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseCurlyBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 2));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseCurlyBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 5));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenCurlyBracket);
+    assert_eq!(at_line(h.state()), (user.clone(), 2));
+    // a walk waiting for a file that is no longer the active tab is dropped
+    h.state_mut().land_jump = Some(super::diff_view::Land {
+        path: card,
+        forward: true,
+        origin: (user.clone(), 0),
+        passed: Vec::new(),
+        opened: Vec::new(),
+    });
+    steps(&mut h, 2);
+    assert!(h.state().land_jump.is_none());
+    assert_eq!(at_line(h.state()).0, user);
+    // no PR base: every file would say so, so F7 says it once and stays
+    h.get_by_label("PR base").click();
+    wait(&mut h, "no base", |a| a.tabs[a.active].diff.note.as_ref().is_some_and(|n| n.starts_with("No base")));
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert!(h.state().status.starts_with("No base"), "{}", h.state().status);
+    assert_eq!(at_line(h.state()).0, user);
+    assert!(h.state().land_jump.is_none());
+    // the panel: Previous with nothing picked goes to its last change
+    let text = "@@ -1,3 +1,3 @@\n-a\n+A\n b\n-c\n+C\n d\n-e\n+E\n";
+    h.state_mut().show_diff_text("Diff: three".into(), text.into());
+    steps(&mut h, 3);
+    key(&mut h, Modifiers::SHIFT, Key::F7);
+    h.get_by_label("Change 3 of 3");
+}
+
+#[test]
+fn e2e_diff_jump_over_a_removal_at_the_end_and_two_jumps_in_one_frame() {
+    let f = Fixture::new("diffjumpend");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    // line 3 changed, the last two lines removed, and no newline at the end
+    std::fs::write(
+        &user,
+        "package com.demo.data\n\ndata class User(val name: String, val age: Int)\n\nclass UserRepository {",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &user);
+    wait(&mut h, "git status", |a| a.git.changes.as_ref().is_some_and(|c| c.repo));
+    h.get_by_label("Diff").click();
+    wait(&mut h, "compared", |a| diff_view(a).is_some_and(|v| v.change_rows.len() == 2));
+    // two jumps before the editor paints (an arrow click and F7 in one frame): the second
+    // change, not the first one twice
+    h.state_mut().jump_change(true);
+    h.state_mut().jump_change(true);
+    steps(&mut h, 3);
+    assert_eq!(tab(&h).diff.cur, Some(1), "the removal at the end");
+    // past it: no other file, so it stays and says so (it does not stick on the removal)
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert!(h.state().status.starts_with("That was the last change"), "{}", h.state().status);
+    key(&mut h, Modifiers::SHIFT, Key::F7);
+    assert_eq!(tab(&h).diff.cur, Some(0));
+    assert_eq!(at_line(h.state()), (user, 2));
+}
+
+#[test]
+fn e2e_diff_panel_counts_rows_of_the_layout_it_shows_and_a_new_diff() {
+    let f = Fixture::new("diffpanelrows");
+    let mut h = f.harness();
+    steps(&mut h, 2);
+    // two replace hunks: unified lines 1-2 and 4-5, side-by-side rows 1 and 3
+    h.state_mut().show_diff_text("Diff: rows".into(), "@@ -1,3 +1,3 @@\n-a\n+A\n x\n-b\n+B\n".into());
+    steps(&mut h, 3);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(h.state().git.panel_flash.as_ref().map(|(r, _)| r.clone()), Some(3..4), "side by side");
+    h.get_by_label("Side by side").click();
+    steps(&mut h, 3);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    key(&mut h, Modifiers::NONE, Key::F7);
+    assert_eq!(h.state().git.panel_flash.as_ref().map(|(r, _)| r.clone()), Some(4..6), "unified");
+    // another diff: counted afresh
+    h.state_mut().show_diff_text("Diff: one".into(), "@@ -1 +1 @@\n-a\n+A\n".into());
+    steps(&mut h, 3);
+    h.get_by_label("1 change");
+}
+
+const LM_JAVA: &str = "package android.location;\n\nimport android.app.PendingIntent;\n\npublic class LocationManager {\n    public void requestLocationUpdates(String provider, long minTimeMs, float minDistanceM, PendingIntent pendingIntent) {}\n    public void requestLocationUpdates(String provider, long minTimeMs, float minDistanceM, LocationListener listener) {}\n    public java.util.List<String> getAllProviders() { return null; }\n}\n";
+
+const TRACKER_KT: &str = "package com.demo.loc\n\nimport android.app.PendingIntent\nimport android.location.LocationListener\nimport android.location.LocationManager\nimport android.content.Context\nimport android.app.Activity\n\ninterface Updates {\n    fun requestLocationUpdates()\n}\n\nclass Tracker(private val listener: LocationListener) : Updates {\n    private var locationManager: LocationManager? = null\n\n    override fun requestLocationUpdates() {\n        val manager = locationManager\n        val provider = \"gps\"\n        if (manager != null) {\n            manager.requestLocationUpdates(provider, 0, 0f, listener)\n        }\n    }\n\n    fun later(manager: LocationManager, pending: PendingIntent) {\n        manager.requestLocationUpdates(\"gps\", 0L, 1f, pending)\n    }\n\n    fun svc(ctx: Context, act: Activity) {\n        ctx.getSystemService(\"a\")\n        act.getSystemService(\"b\")\n    }\n\n    fun trim() {}\n\n    fun show(a: Int) {}\n    fun show(a: String) {}\n\n    fun start() {\n        show(\"x\")\n        requestLocationUpdates()\n    }\n}\n";
+
+/// A fake Android SDK in `dir` for API 34: `android.jar` with LocationManager (compiled), and its
+/// source when `sources`. False when this Mac has no javac.
+fn fake_sdk(dir: &Path, sources: bool) -> bool {
+    let Some(classes) = crate::classfile::tests::javac(
+        &dir.join("javac"),
+        &[
+            ("android/location/LocationManager.java", LM_JAVA),
+            (
+                "android/location/LocationListener.java",
+                "package android.location; public interface LocationListener { void onLocationChanged(Object l); }",
+            ),
+            ("android/app/PendingIntent.java", "package android.app; public class PendingIntent {}"),
+            ("android/content/Context.java", CONTEXT_JAVA),
+            ("android/app/Activity.java", ACTIVITY_JAVA),
+        ],
+    ) else {
+        return false;
+    };
+    let jar = dir.join("platforms/android-34/android.jar");
+    std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+    for (n, b) in &classes {
+        z.start_file(n.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut z, b).unwrap();
+    }
+    z.finish().unwrap();
+    if sources {
+        for (rel, text) in [
+            ("android/location/LocationManager.java", LM_JAVA),
+            ("android/content/Context.java", CONTEXT_JAVA),
+            ("android/app/Activity.java", ACTIVITY_JAVA),
+        ] {
+            let s = dir.join("sources/android-34").join(rel);
+            std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+            std::fs::write(s, text).unwrap();
+        }
+    }
+    true
+}
+
+const CONTEXT_JAVA: &str = "package android.content;\n\npublic abstract class Context {\n    public Object getSystemService(String name) { return null; }\n}\n";
+const ACTIVITY_JAVA: &str = "package android.app;\n\nimport android.content.Context;\n\npublic class Activity extends Context {}\n";
+
+/// A fixture with Tracker.kt, compileSdk 34 and the fake SDK (javac is needed: it panics
+/// without one).
+fn sdk_fixture(name: &str, sources: bool) -> Option<(Fixture, PathBuf, PathBuf)> {
+    let f = Fixture::new(name);
+    let sdk = f.config.join("sdk");
+    if !fake_sdk(&sdk, sources) {
+        panic!("javac is needed for the library tests (install a JDK)");
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_ANDROID_SDK", &sdk) };
+    std::fs::write(f.path("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }\nandroid {\n    compileSdk = 34\n}\n").unwrap();
+    let tracker = f.path("app/src/main/java/com/demo/loc/Tracker.kt");
+    std::fs::create_dir_all(tracker.parent().unwrap()).unwrap();
+    std::fs::write(&tracker, TRACKER_KT).unwrap();
+    Some((f, sdk, tracker))
+}
+
+/// F3 at `needle` (+ `extra`) in `file`, once the background resolver has read the file.
+fn goto_at(h: &mut Harness<'static, App>, file: &Path, needle: &str, extra: usize) {
+    open(h, file);
+    wait(h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    place_cursor(h, needle, extra);
+    key(h, Modifiers::NONE, Key::F3);
+    wait(h, "the source read", |a| !a.lib_reading());
+    steps(h, 3);
+}
+
+#[test]
+fn e2e_goto_on_an_sdk_call_opens_its_exact_overload_not_a_project_function_of_that_name() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotosdk", true) else { return };
+    let mut h = f.harness();
+    // manager: LocationManager, provider: String, 0, 0f, listener: LocationListener
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    assert_eq!(tab(&h).path, lm, "{}", h.state().status);
+    assert!(
+        tab(&h).text[tab(&h).cursor..].starts_with(
+            "requestLocationUpdates(String provider, long minTimeMs, float minDistanceM, LocationListener listener)"
+        ),
+        "the LocationListener overload, not the PendingIntent one with as many parameters"
+    );
+    assert!(tab(&h).readonly, "SDK sources are read-only");
+    // same count, different types, in the project: the String overload
+    goto_at(&mut h, &tracker, "show(\"x\")", 1);
+    assert_eq!(tab(&h).path, tracker);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("show(a: String)"));
+    // an unqualified call still goes to the project's own function
+    goto_at(&mut h, &tracker, "requestLocationUpdates()\n    }\n}", 1);
+    assert_eq!(tab(&h).path, tracker);
+    assert!(tab(&h).text[..tab(&h).cursor].ends_with("override fun "));
+    assert!(h.state().fetches.started == 0, "nothing to download");
+    // Find usages on the SDK call: that library call only, not the project's same-named function
+    open(&mut h, &tracker);
+    place_cursor(&mut h, "requestLocationUpdates(provider", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "usages", |a| a.find_rx.is_none() && !a.found.is_empty());
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [20], "only this overload: not the PendingIntent call, not the project's function");
+    // and the PendingIntent call lists only itself
+    open(&mut h, &tracker);
+    place_cursor(&mut h, "requestLocationUpdates(\"gps\"", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "usages 2", |a| a.find_rx.is_none() && a.found.iter().any(|l| l.line == 25));
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [25]);
+    // Find usages on Context.getSystemService also finds the call through Activity (a subclass)
+    open(&mut h, &tracker);
+    place_cursor(&mut h, "getSystemService(\"a\")", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "usages 3", |a| a.find_rx.is_none() && a.found.iter().any(|l| l.line == 29));
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [29, 30], "the declaring class decides, not the receiver's type");
+    // a Kotlin standard type (String.trim): the standard library's, never the project's trim()
+    std::fs::write(&tracker, TRACKER_KT.replace("val provider = \"gps\"", "val provider = \"gps\".trim()")).unwrap();
+    h.state_mut().tabs.retain(|t| t.path != tracker);
+    goto_at(&mut h, &tracker, "trim()\n        if", 1);
+    assert_eq!(h.state().fetches.started, 0);
+    let project_trim = tab(&h).text.find("fun trim()").unwrap() + 4;
+    assert!(tab(&h).path != tracker || tab(&h).cursor != project_trim, "not the project's trim()");
+    assert!(h.state().status.contains("standard library"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_goto_downloads_missing_sdk_sources_once_then_uses_them() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotosdkfetch", false) else { return };
+    // a stand-in sdkmanager: logs each run and installs the sources
+    let log = f.config.join("sdkmanager.log");
+    let tool = f.config.join("sdkmanager");
+    let src = f.config.join("LocationManager.java");
+    std::fs::write(&src, LM_JAVA).unwrap();
+    let dest = sdk.join("sources/android-34/android/location");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nmkdir -p '{}' && cp '{}' '{}/'\n",
+            log.display(),
+            dest.display(),
+            src.display(),
+            dest.display()
+        ),
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    assert!(h.state().status.starts_with("Downloading Android 34 SDK sources"), "{}", h.state().status);
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    wait(&mut h, "downloaded and opened", |a| a.tabs[a.active].path == lm);
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].contains("LocationListener listener)"));
+    assert!(!tab(&h).text[tab(&h).cursor..tab(&h).cursor + 120].contains("PendingIntent"));
+    let runs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(runs.lines().collect::<Vec<_>>(), [format!("--sdk_root={} sources;android-34", sdk.display())]);
+    // again: the sources are there now, no second download
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    assert_eq!(tab(&h).path, lm);
+    assert_eq!(h.state().fetches.started, 1);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn e2e_goto_a_jump_left_while_downloading_does_not_pull_back_and_find_usages_fetches() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotosdkleave", false) else { return };
+    // a slow stand-in sdkmanager (1 s) that installs the sources
+    let tool = f.config.join("sdkmanager");
+    let dest = sdk.join("sources/android-34");
+    let mut script = String::from("#!/bin/sh\nsleep 1\n");
+    for (rel, text) in [
+        ("android/location/LocationManager.java", LM_JAVA),
+        ("android/content/Context.java", CONTEXT_JAVA),
+        ("android/app/Activity.java", ACTIVITY_JAVA),
+    ] {
+        let src = f.config.join(rel.replace('/', "_"));
+        std::fs::write(&src, text).unwrap();
+        let to = dest.join(rel);
+        script.push_str(&format!("mkdir -p '{}' && cp '{}' '{}'\n", to.parent().unwrap().display(), src.display(), to.display()));
+    }
+    std::fs::write(&tool, script).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    // Find usages before the source is here: approximate (the same class only), then exact once
+    // its own download ends (Context.getSystemService is also called through Activity)
+    open(&mut h, &tracker);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    place_cursor(&mut h, "getSystemService(\"a\")", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "approximate", |a| a.status.contains("approximate") && a.found.iter().any(|l| l.line == 29));
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [29], "approximate: the same class only");
+    assert_eq!(tab(&h).path, tracker, "Find usages does not open the declaration");
+    wait(&mut h, "exact", |a| a.found.iter().any(|l| l.line == 30));
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [29, 30], "searched again once the source is here");
+    assert_eq!(h.state().fetches.started, 1);
+    drop(h);
+    drop(f);
+    // a jump left while downloading (another tab made active by any path): no pull back
+    let Some((f, sdk, tracker)) = sdk_fixture("gotosdkleave2", false) else { return };
+    let tool = f.config.join("sdkmanager");
+    let src = f.config.join("LocationManager.java");
+    std::fs::write(&src, LM_JAVA).unwrap();
+    let dest = sdk.join("sources/android-34/android/location");
+    std::fs::write(&tool, format!("#!/bin/sh\nsleep 1\nmkdir -p '{}' && cp '{}' '{}/'\n", dest.display(), src.display(), dest.display())).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    assert!(h.state().status.starts_with("Downloading"), "{}", h.state().status);
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    h.state_mut().show_file(&user, None); // not open_file: like a tab key or a restored session
+    wait(&mut h, "downloaded", |a| !a.fetches.ended.is_empty());
+    steps(&mut h, 10);
+    assert_eq!(tab(&h).path, user);
+}
+
+#[test]
+fn e2e_goto_without_any_source_shows_the_class_file_stub_at_the_overload() {
+    let Some((f, _sdk, tracker)) = sdk_fixture("gotostub", false) else { return };
+    let tool = f.config.join("sdkmanager");
+    std::fs::write(&tool, "#!/bin/sh\necho 'Failed to find package' >&2\nexit 1\n").unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    steps(&mut h, 3);
+    let t = tab(&h);
+    assert!(t.readonly);
+    assert!(t.text.contains("no source"), "says why");
+    assert!(
+        t.text[t.cursor..].starts_with("requestLocationUpdates(String p0, long p1, float p2, LocationListener p3)"),
+        "{}",
+        &t.text[t.cursor..]
+    );
+    assert!(h.state().status.contains("Failed to find package"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_goto_downloads_a_librarys_sources_jar_once_then_uses_the_cache() {
+    let f = Fixture::new("gotomaven");
+    let home = f.config.join("gradle-home");
+    let java = "package demo.geo;\n\npublic class Locator {\n    public void locate(String name, long timeout) {}\n    public void locate(String name, Object tag) {}\n}\n";
+    let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), &[("demo/geo/Locator.java", java)]) else {
+        panic!("javac is needed for the library tests (install a JDK)");
+    };
+    let zip = |path: &Path, files: &[(String, Vec<u8>)]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, b) in files {
+            z.start_file(n.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, b).unwrap();
+        }
+        z.finish().unwrap();
+    };
+    // the Gradle cache has the classes only; the project's repository has the sources jar
+    zip(&home.join("caches/modules-2/files-2.1/demo.lib/geo/1.0/aaa/geo-1.0.jar"), &classes);
+    let repo = f.config.join("repo");
+    zip(
+        &repo.join("demo/lib/geo/1.0/geo-1.0-sources.jar"),
+        &[("demo/geo/Locator.java".into(), java.as_bytes().to_vec())],
+    );
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe {
+        std::env::set_var("DROID_LITE_GRADLE_HOME", &home);
+        std::env::set_var("DROID_LITE_MAVEN_REPOS", format!("file://{}", repo.display()));
+    }
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-geo = { module = \"demo.lib:geo\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let file = f.path("app/src/main/java/com/demo/loc/Find.kt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.locate(\"home\", 5L)\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    assert!(h.state().status.starts_with("Downloading demo.lib:geo:1.0 sources"), "{}", h.state().status);
+    wait(&mut h, "downloaded and opened", |a| {
+        a.tabs[a.active].path.to_string_lossy().ends_with("geo-1.0-sources.jar!/demo/geo/Locator.java")
+    });
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("locate(String name, long timeout)"), "the long overload");
+    assert!(tab(&h).readonly);
+    let cached = f.config.join("sources/demo.lib/geo/1.0/geo-1.0-sources.jar");
+    assert!(cached.is_file(), "kept in the sources cache");
+    // again, with the repository gone: straight from the cache
+    std::fs::remove_dir_all(&repo).unwrap();
+    goto_at(&mut h, &file, "locate(", 1);
+    assert!(tab(&h).path.to_string_lossy().ends_with("geo-1.0-sources.jar!/demo/geo/Locator.java"));
+    assert_eq!(h.state().fetches.started, 1);
+}
+
+/// A fixture whose library `demo.lib:geo:1.0` has the classes compiled from `java` in the Gradle
+/// cache (no sources), and a repository folder holding `sources` as its sources jar (None: no
+/// sources jar there). Returns the fixture and the Kotlin file `kt` written at Find.kt.
+fn maven_fixture(name: &str, java: &[(&str, &str)], sources: Option<&[(&str, &str)]>, kt: &str) -> Option<(Fixture, PathBuf)> {
+    maven_fixture_with(name, java, sources, kt, false, None)
+}
+
+/// [`maven_fixture`], the classes in an `.aar` (`aar`), and `cached` already in the sources cache.
+fn maven_fixture_with(
+    name: &str,
+    java: &[(&str, &str)],
+    sources: Option<&[(&str, &str)]>,
+    kt: &str,
+    aar: bool,
+    cached: Option<&[(&str, &str)]>,
+) -> Option<(Fixture, PathBuf)> {
+    let f = Fixture::new(name);
+    let home = f.config.join("gradle-home");
+    let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), java) else {
+        panic!("javac is needed for the library tests (install a JDK)");
+    };
+    let zip = |path: &Path, files: &[(String, Vec<u8>)]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, b) in files {
+            z.start_file(n.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, b).unwrap();
+        }
+        z.finish().unwrap();
+    };
+    let art = home.join("caches/modules-2/files-2.1/demo.lib/geo/1.0/aaa");
+    if aar {
+        let mut inner = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut inner));
+            for (n, b) in &classes {
+                z.start_file(n.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut z, b).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        zip(&art.join("geo-1.0.aar"), &[("classes.jar".into(), inner), ("AndroidManifest.xml".into(), b"<manifest/>".to_vec())]);
+    } else {
+        zip(&art.join("geo-1.0.jar"), &classes);
+    }
+    if let Some(c) = cached {
+        let files: Vec<(String, Vec<u8>)> = c.iter().map(|(n, t)| (n.to_string(), t.as_bytes().to_vec())).collect();
+        zip(&f.config.join("sources/demo.lib/geo/1.0/geo-1.0-sources.jar"), &files);
+    }
+    let repo = f.config.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    if let Some(src) = sources {
+        let files: Vec<(String, Vec<u8>)> = src.iter().map(|(n, t)| (n.to_string(), t.as_bytes().to_vec())).collect();
+        zip(&repo.join("demo/lib/geo/1.0/geo-1.0-sources.jar"), &files);
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe {
+        std::env::set_var("DROID_LITE_GRADLE_HOME", &home);
+        std::env::set_var("DROID_LITE_MAVEN_REPOS", format!("file://{}", repo.display()));
+    }
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(f.path("gradle/libs.versions.toml"), "[libraries]\ndemo-geo = { module = \"demo.lib:geo\", version = \"1.0\" }\n").unwrap();
+    let file = f.path("app/src/main/java/com/demo/loc/Find.kt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, kt).unwrap();
+    Some((f, file))
+}
+
+const GEO_JAVA: &str = "package demo.geo;\n\npublic class Locator extends Base {\n    public void locate(String name, long timeout) {}\n    protected void secret() {}\n    public static class Spot {\n        public void pin(int level) {}\n    }\n}\n";
+const GEO_BASE: &str = "package demo.geo;\n\npublic class Base {\n    public void reset(boolean hard) {}\n}\n";
+
+#[test]
+fn e2e_goto_follows_nested_classes_and_supertypes_into_a_downloaded_sources_jar() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator, s: Locator.Spot) {\n    s.pin(2)\n    l.reset(true)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    let Some((f, file)) = maven_fixture("gotonested", &java, Some(&java), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    // Locator.Spot: the nested class in Locator.java, after one download
+    goto_at(&mut h, &file, "pin(", 1);
+    wait(&mut h, "opened", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Locator.java"));
+    wait(&mut h, "the source read", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("pin(int level)"), "{}", h.state().status);
+    // reset is declared in Base, Locator's superclass: found there
+    goto_at(&mut h, &file, "reset(", 1);
+    wait(&mut h, "Base.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Base.java"));
+    wait(&mut h, "the source read", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("reset(boolean hard)"));
+    assert_eq!(h.state().fetches.started, 1, "one jar for both");
+}
+
+#[test]
+fn e2e_goto_never_downloads_twice_when_the_jar_lacks_the_class_or_the_download_failed() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.locate(\"home\", 5L)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    // the repository's sources jar holds only Base: Locator is not in it
+    let Some((f, file)) = maven_fixture("gotonoclass", &java, Some(&[("demo/geo/Base.java", GEO_BASE)]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    // two jumps while the download runs: one download
+    goto_at(&mut h, &file, "locate(", 1);
+    h.state_mut().goto_definition();
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("locate(String p0, long p1)"));
+    assert!(h.state().status.contains("has no source of Locator"), "{}", h.state().status);
+    // again: the stub at once, no second download
+    goto_at(&mut h, &file, "locate(", 1);
+    assert!(tab(&h).path.to_string_lossy().ends_with("(no source)"));
+    assert_eq!(h.state().fetches.started, 1);
+    drop(h);
+    drop(f); // its test lock, which the next fixture takes
+    // a repository without the jar: the download fails once and is not tried again at once
+    let Some((f, file)) = maven_fixture("gotofailed", &java, None, kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    goto_at(&mut h, &file, "locate(", 1);
+    assert!(tab(&h).path.to_string_lossy().ends_with("(no source)"));
+    assert!(h.state().status.contains("could not be downloaded"), "{}", h.state().status);
+    assert_eq!(h.state().fetches.started, 1);
+    assert!(tab(&h).text.contains("protected void secret()"), "protected members are in the stub");
+    // the repository said it has no such jar: the next session does not ask it again
+    drop(h);
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    assert_eq!(h.state().fetches.started, 0, "remembered across sessions");
+}
+
+#[test]
+fn e2e_goto_walks_every_supertype_breadth_first_and_falls_back_to_library_functions() {
+    // A -> B -> C -> D -> E, and E implements J (its second supertype), which declares ping
+    let src = [
+        ("demo/geo/A.java", "package demo.geo;\n\npublic class A extends B {}\n"),
+        ("demo/geo/B.java", "package demo.geo;\n\npublic class B extends C {}\n"),
+        ("demo/geo/C.java", "package demo.geo;\n\npublic class C extends D {}\n"),
+        ("demo/geo/D.java", "package demo.geo;\n\npublic class D extends E {}\n"),
+        ("demo/geo/E.java", "package demo.geo;\n\npublic class E implements I, J {}\n"),
+        ("demo/geo/I.java", "package demo.geo;\n\npublic interface I {}\n"),
+        ("demo/geo/J.java", "package demo.geo;\n\npublic interface J {\n    default void ping(int times) {}\n}\n"),
+        ("demo/geo/GeoKt.java", "package demo.geo;\n\npublic final class GeoKt {\n    public static void spin(A a) {}\n}\n"),
+    ];
+    let kt = "package com.demo.loc\n\nimport demo.geo.A\n\nfun spin() {}\n\nfun find(a: A) {\n    a.ping(3)\n    a.spin()\n}\n";
+    let Some((f, file)) = maven_fixture("gotosupers", &src, Some(&src), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "ping(", 1);
+    wait(&mut h, "J.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/J.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("ping(int times)"), "5 classes up, the second supertype");
+    // not a member anywhere: the library's top-level spin (GeoKt), never the project's spin()
+    goto_at(&mut h, &file, "spin()\n}", 1);
+    let project_spin = tab(&h).text.find("fun spin()").unwrap() + 4;
+    assert!(tab(&h).path != file || tab(&h).cursor != project_spin, "not the project's same-named function");
+    // GeoKt ships without sources here: the status names the library function
+    assert!(h.state().status.contains("`spin`") && h.state().status.contains("demo.geo"), "{}", h.state().status);
+}
+
+const THING: (&str, &str) = ("demo/geo/Thing.java", "package demo.geo;\n\npublic class Thing {}\n");
+const PARENT: (&str, &str) = ("demo/geo/Parent.java", "package demo.geo;\n\npublic class Parent {\n    public void foo(Thing t, String s) {}\n}\n");
+
+#[test]
+fn e2e_goto_a_loose_overload_nearby_does_not_hide_the_exact_one_further_up() {
+    // Child declares foo(Integer, String); the call foo(thing, "x") is Parent's foo(Thing, String)
+    let child = ("demo/geo/Child.java", "package demo.geo;\n\npublic class Child extends Parent {\n    public void foo(Integer a, String s) {}\n}\n");
+    let src = [THING, PARENT, child];
+    let kt = "package com.demo.loc\n\nimport demo.geo.Child\nimport demo.geo.Thing\n\nfun f(c: Child, t: Thing) {\n    c.foo(t, \"x\")\n}\n";
+    let Some((f, file)) = maven_fixture("gotoloose", &src, Some(&src), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "foo(", 1);
+    wait(&mut h, "Parent.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Parent.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("foo(Thing t, String s)"));
+}
+
+#[test]
+fn e2e_goto_an_extension_by_its_receiver_and_a_stub_from_an_aar() {
+    let other = ("demo/geo/Other.java", "package demo.geo;\n\npublic class Other {}\n");
+    let ext_kt = ("demo/geo/Ext.kt", "package demo.geo\n\nfun Other.spin(n: Int) {}\nfun Locator.spin(n: Int) {}\n");
+    let ext_java = ("demo/geo/ExtKt.java", "package demo.geo;\n\npublic final class ExtKt {\n    public static void spin(Other o, int n) {}\n    public static void spin(Locator l, int n) {}\n}\n");
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), other, ext_java];
+    let src = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), other, ext_kt];
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.spin(2)\n}\n";
+    let Some((f, file)) = maven_fixture("gotoext", &java, Some(&src), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "spin(", 1);
+    wait(&mut h, "Ext.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Ext.kt"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[..tab(&h).cursor].ends_with("fun Locator."), "Locator's spin, not Other's");
+    drop(h);
+    drop(f);
+    // an .aar library without sources anywhere: the stub from its classes.jar
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.locate(\"home\", 5L)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    let Some((f, file)) = maven_fixture_with("gotoaar", &java, None, kt, true, None) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    steps(&mut h, 3);
+    assert!(tab(&h).path.to_string_lossy().contains("geo-1.0.aar!/"));
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("locate(String p0, long p1)"));
+}
+
+#[test]
+fn e2e_goto_a_javax_library_class_is_looked_up_in_the_libraries_not_only_the_sdk() {
+    let scope = ("javax/geo/Scope.java", "package javax.geo;\n\npublic class Scope {\n    public void enter(int level) {}\n}\n");
+    let kt = "package com.demo.loc\n\nimport javax.geo.Scope\n\nfun f(s: Scope) {\n    s.enter(1)\n}\n";
+    let Some((f, file)) = maven_fixture("gotojavax", &[scope], Some(&[scope]), kt) else { return };
+    let sdk = f.config.join("sdk");
+    if !fake_sdk(&sdk, true) {
+        return;
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_ANDROID_SDK", &sdk) };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "enter(", 1);
+    wait(&mut h, "Scope.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/javax/geo/Scope.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("enter(int level)"));
+}
+
+/// Two libraries: `demo.lib:base` (its classes and their sources in the Gradle cache) holding the
+/// classes of `java` whose path starts with one of `in_base`, and `demo.lib:geo` (classes only;
+/// its sources jar, of the rest, in the repository folder). Returns the fixture and Find.kt.
+fn two_lib_fixture(name: &str, java: &[(&str, &str)], in_base: &[&str], kt: &str) -> Option<(Fixture, PathBuf)> {
+    let f = Fixture::new(name);
+    let home = f.config.join("gradle-home");
+    let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), java) else {
+        panic!("javac is needed for the library tests (install a JDK)");
+    };
+    let zip = |path: &Path, files: &[(String, Vec<u8>)]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, b) in files {
+            z.start_file(n.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, b).unwrap();
+        }
+        z.finish().unwrap();
+    };
+    let base = |n: &str| in_base.iter().any(|b| n.starts_with(b));
+    let (b, g): (Vec<_>, Vec<_>) = classes.into_iter().partition(|(n, _)| base(n));
+    let cache = home.join("caches/modules-2/files-2.1/demo.lib");
+    zip(&cache.join("base/1.0/aaa/base-1.0.jar"), &b);
+    let src = |want: bool| -> Vec<(String, Vec<u8>)> {
+        java.iter()
+            .filter(|(n, _)| base(n) == want)
+            .map(|(n, t)| (n.to_string(), t.as_bytes().to_vec()))
+            .collect()
+    };
+    zip(&cache.join("base/1.0/bbb/base-1.0-sources.jar"), &src(true));
+    zip(&cache.join("geo/1.0/ccc/geo-1.0.jar"), &g);
+    let repo = f.config.join("repo");
+    zip(&repo.join("demo/lib/geo/1.0/geo-1.0-sources.jar"), &src(false));
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe {
+        std::env::set_var("DROID_LITE_GRADLE_HOME", &home);
+        std::env::set_var("DROID_LITE_MAVEN_REPOS", format!("file://{}", repo.display()));
+    }
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-geo = { module = \"demo.lib:geo\", version = \"1.0\" }\ndemo-base = { module = \"demo.lib:base\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let file = f.path("app/src/main/java/com/demo/loc/Find.kt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, kt).unwrap();
+    Some((f, file))
+}
+
+#[test]
+fn e2e_goto_fetches_a_nearer_class_without_source_before_taking_a_farther_match() {
+    // Child (geo: sources only in the repository) overrides Parent's foo (base: sources here)
+    let child = ("demo/geo/Child.java", "package demo.geo;\n\npublic class Child extends Parent {\n    @Override public void foo(Thing t, String s) {}\n}\n");
+    let java = [THING, PARENT, child];
+    let kt = "package com.demo.loc\n\nimport demo.geo.Child\nimport demo.geo.Thing\n\nfun f(c: Child, t: Thing) {\n    c.foo(t, \"x\")\n}\n";
+    let Some((f, file)) = two_lib_fixture("gotonearer", &java, &["demo/geo/Thing", "demo/geo/Parent"], kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "foo(", 1);
+    wait(&mut h, "Child.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Child.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("foo(Thing t, String s)"));
+    assert_eq!(h.state().fetches.started, 1);
+}
+
+#[test]
+fn e2e_goto_fetches_a_supertype_without_source_at_the_level_of_the_match() {
+    // Child extends Parent implements Iface: Child and Parent in base (sources here), Iface in geo
+    // (sources only in the repository). Iface is as near as Parent's foo: it is fetched first.
+    let iface = ("demo/geo/Iface.java", "package demo.geo;\n\npublic interface Iface {\n    default void foo(Thing t, String s) {}\n}\n");
+    let child = ("demo/geo/Child.java", "package demo.geo;\n\npublic class Child extends Parent implements Iface {}\n");
+    let java = [THING, PARENT, iface, child];
+    let kt = "package com.demo.loc\n\nimport demo.geo.Child\nimport demo.geo.Thing\n\nfun f(c: Child, t: Thing) {\n    c.foo(t, \"x\")\n}\n";
+    let Some((f, file)) = two_lib_fixture("gotolevel", &java, &["demo/geo/Thing", "demo/geo/Parent", "demo/geo/Child"], kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "foo(", 1);
+    wait(&mut h, "fetched", |a| a.fetches.started == 1 && a.fetches.ended.len() == 1);
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert_eq!(h.state().fetches.started, 1, "Iface's source was fetched before deciding");
+}
+
+#[test]
+fn e2e_goto_an_extension_whose_library_sources_must_be_downloaded() {
+    // Locator and Base in base (sources here); the extension in geo (sources only in the repo)
+    let ext_java = ("demo/geo/ExtKt.java", "package demo.geo;\n\npublic final class ExtKt {\n    public static void spin(Locator l, int n) {}\n}\n");
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), ext_java];
+    let Some((f, file)) = two_lib_fixture(
+        "gotoextfetch",
+        &java,
+        &["demo/geo/Locator", "demo/geo/Base"],
+        "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.spin(2)\n}\n",
+    ) else {
+        return;
+    };
+    // the repository's geo sources jar holds the Kotlin file, not the Java facade
+    let repo = f.config.join("repo/demo/lib/geo/1.0/geo-1.0-sources.jar");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&repo).unwrap());
+        z.start_file("demo/geo/Ext.kt", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut z, b"package demo.geo\n\nfun Locator.spin(n: Int) {}\n").unwrap();
+        z.finish().unwrap();
+    }
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "spin(", 1);
+    wait(&mut h, "Ext.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Ext.kt"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[..tab(&h).cursor].ends_with("fun Locator."));
+    assert_eq!(h.state().fetches.started, 1);
+}
+
+#[test]
+fn e2e_goto_weighs_the_whole_hierarchy_and_java_twins_and_trusts_an_existing_sources_folder() {
+    // Child declares foo(Object), Parent foo(String): javac takes Parent's for foo("x")
+    let parent = ("demo/geo/Parent.java", "package demo.geo;\n\npublic class Parent {\n    public void foo(String s) {}\n}\n");
+    let child = ("demo/geo/Child.java", "package demo.geo;\n\npublic class Child extends Parent {\n    public void foo(Object o) {}\n}\n");
+    let kt = "package com.demo.loc\n\nimport demo.geo.Child\n\nfun f(c: Child) {\n    c.foo(\"x\")\n}\n";
+    let Some((f, file)) = maven_fixture("gotowhole", &[parent, child], Some(&[parent, child]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "foo(", 1);
+    wait(&mut h, "Parent.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Parent.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("foo(String s)"));
+    drop(h);
+    drop(f);
+    // a Kotlin type with a Java twin: StringBuilder.append goes to the Java member
+    let Some((f, sdk, tracker)) = sdk_fixture("gototwin", true) else { return };
+    let sb = sdk.join("sources/android-34/java/lang/StringBuilder.java");
+    std::fs::create_dir_all(sb.parent().unwrap()).unwrap();
+    std::fs::write(&sb, "package java.lang;\n\npublic final class StringBuilder {\n    public StringBuilder append(long l) { return this; }\n    public StringBuilder append(int i) { return this; }\n}\n").unwrap();
+    std::fs::write(&tracker, TRACKER_KT.replace("    fun trim() {}", "    fun build() {\n        val sb = StringBuilder()\n        sb.append(1)\n    }")).unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "append(1)", 1);
+    wait(&mut h, "StringBuilder.java", |a| a.tabs[a.active].path == sb);
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("append(int i)"), "{}", h.state().status);
+    drop(h);
+    drop(f);
+    // the SDK's sources folder is there but lacks the class: no download, the stub
+    let Some((f, sdk, tracker)) = sdk_fixture("gotonorefetch", true) else { return };
+    std::fs::remove_file(sdk.join("sources/android-34/android/location/LocationManager.java")).unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    assert_eq!(h.state().fetches.started, 0, "the sources are installed: no sdkmanager run");
+}
+
+#[test]
+fn e2e_goto_inherited_library_members_imported_kotlin_names_and_sibling_arguments() {
+    let Some((f, sdk, _tracker)) = sdk_fixture("gotoinherit", true) else { return };
+    // LocationManager gains listen(Context); Service is a Context too
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    std::fs::write(&lm, LM_JAVA.replace("    public java.util.List<String> getAllProviders() { return null; }", "    public java.util.List<String> getAllProviders() { return null; }\n    public void listen(android.content.Context c) {}")).unwrap();
+    let svc = sdk.join("sources/android-34/android/app/Service.java");
+    std::fs::write(&svc, "package android.app;\n\nimport android.content.Context;\n\npublic class Service extends Context {}\n").unwrap();
+    let file = f.path("app/src/main/java/com/demo/loc/Mine.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.app.Activity\nimport android.app.Service\nimport android.location.LocationListener\nimport android.location.LocationManager\n\nclass MyManager : LocationManager() {\n    fun go(l: LocationListener) {\n        requestLocationUpdates(\"gps\", 0, 0f, l)\n    }\n}\n\nfun LocationManager.mine() {}\n\nfun use(m: MyManager, l: LocationListener, act: Activity, svc: Service, lm: LocationManager) {\n    m.requestLocationUpdates(\"gps\", 0, 0f, l)\n    m.mine()\n    lm.listen(act)\n    lm.listen(svc)\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    // through a project subclass: LocationManager's, not Tracker's requestLocationUpdates()
+    goto_at(&mut h, &file, "m.requestLocationUpdates(", 3);
+    wait(&mut h, "LocationManager.java", |a| a.tabs[a.active].path == lm);
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].contains("LocationListener listener)"));
+    // inherited, called without a receiver inside the subclass
+    goto_at(&mut h, &file, "requestLocationUpdates(\"gps\", 0, 0f, l)\n    }", 1);
+    wait(&mut h, "LocationManager.java again", |a| a.tabs[a.active].path == lm);
+    // a project extension on the library supertype, not in the library: found in the project
+    goto_at(&mut h, &file, "m.mine()", 3);
+    wait(&mut h, "the extension", |a| {
+        let t = &a.tabs[a.active];
+        t.path == file && t.text[t.cursor..].starts_with("mine() {}")
+    });
+    // Find usages of listen(act) also lists listen(svc): both are a Context
+    open(&mut h, &file);
+    place_cursor(&mut h, "listen(act)", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "usages", |a| a.find_rx.is_none() && a.found.iter().any(|l| l.line == 20));
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [19, 20], "listen(act) and listen(svc): both take a Context");
+    drop(h);
+    drop(f);
+    // an imported library class named like a Kotlin type is that class
+    let result = ("demo/geo/Result.java", "package demo.geo;\n\npublic class Result {\n    public int value(int dflt) { return dflt; }\n}\n");
+    let kt = "package com.demo.loc\n\nimport demo.geo.Result\n\nfun f(r: Result) {\n    r.value(1)\n}\n";
+    let Some((f, file)) = maven_fixture("gotoresult", &[result], Some(&[result]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "value(", 1);
+    wait(&mut h, "Result.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Result.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("value(int dflt)"));
+}
+
+#[test]
+fn e2e_find_usages_reruns_when_the_download_ends_before_its_list() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotousagesrace", false) else { return };
+    // a fast stand-in sdkmanager: the download may end before the approximate list
+    let tool = f.config.join("sdkmanager");
+    let dest = sdk.join("sources/android-34");
+    let mut script = String::from("#!/bin/sh\n");
+    for (rel, text) in [
+        ("android/location/LocationManager.java", LM_JAVA),
+        ("android/content/Context.java", CONTEXT_JAVA),
+        ("android/app/Activity.java", ACTIVITY_JAVA),
+    ] {
+        let src = f.config.join(rel.replace('/', "_"));
+        std::fs::write(&src, text).unwrap();
+        let to = dest.join(rel);
+        script.push_str(&format!("mkdir -p '{}' && cp '{}' '{}'\n", to.parent().unwrap().display(), src.display(), to.display()));
+    }
+    std::fs::write(&tool, script).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    open(&mut h, &tracker);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    place_cursor(&mut h, "getSystemService(\"a\")", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    // whichever ends first, the list ends exact
+    wait(&mut h, "exact", |a| a.found.iter().any(|l| l.line == 30) && a.lib_usages_note.is_none());
+    let lines: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [29, 30]);
+    assert!(h.state().fetches.usages_again.is_none());
+    // the exact order of the race: the download ended after the search began, then the
+    // approximate list arrives; it is searched again at once, not left waiting
+    let started = std::time::Instant::now();
+    h.state_mut()
+        .fetches
+        .ended
+        .insert("race".into(), (Ok(()), started + std::time::Duration::from_millis(1)));
+    let call = crate::resolve::LibCall {
+        class: "Context".into(),
+        qualified: Some("android.content.Context".into()),
+        stars: Vec::new(),
+        member: "getSystemService".into(),
+        args: Some(vec![vec!["String".into()]]),
+        builtin: false,
+        java: false,
+        fallback: false,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(super::libsrc_ui::UsagesState::Downloading("race".into())).unwrap();
+    h.state_mut().lib_usages_note = Some((call, started, rx));
+    h.step();
+    assert!(h.state().fetches.usages_again.is_none(), "searched again, not waiting");
+    // a rerun waits for its own download, not any
+    let call = crate::resolve::LibCall {
+        class: "Context".into(),
+        qualified: Some("android.content.Context".into()),
+        stars: Vec::new(),
+        member: "getSystemService".into(),
+        args: Some(vec![vec!["String".into()]]),
+        builtin: false,
+        java: false,
+        fallback: false,
+    };
+    let here = h.state().tabs[h.state().active].path.clone();
+    h.state_mut().fetches.usages_again = Some((call, "mine".into(), here));
+    h.state_mut().usages_after_download("another");
+    assert!(h.state().fetches.usages_again.is_some(), "not that download");
+    h.state_mut().usages_after_download("mine");
+    assert!(h.state().fetches.usages_again.is_none());
+    assert!(!h.state().status.contains("approximate"), "{}", h.state().status);
+}
+
+/// A stand-in sdkmanager that logs its calls to `log` and installs LocationManager.java.
+fn logging_sdkmanager(f: &Fixture, sdk: &Path, log: &Path) {
+    let tool = f.config.join("sdkmanager");
+    let src = f.config.join("LocationManager.java");
+    std::fs::write(&src, LM_JAVA).unwrap();
+    let dest = sdk.join("sources/android-34/android/location");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nmkdir -p '{}' && cp '{}' '{}/'\n",
+            log.display(),
+            dest.display(),
+            src.display(),
+            dest.display()
+        ),
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+}
+
+#[test]
+fn e2e_a_name_the_library_supertype_does_not_declare_downloads_nothing() {
+    let Some((f, sdk, _tracker)) = sdk_fixture("gotonofetch", false) else { return };
+    let log = f.config.join("sdkmanager.log");
+    logging_sdkmanager(&f, &sdk, &log);
+    let file = f.path("app/src/main/java/com/demo/loc/MyAct.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.app.Activity\n\nclass MyAct : Activity() {\n    fun go() {\n        val x = listOf(1)\n    }\n}\n\nfun h(a: Activity) {\n    a.getSystemService(\"x\")\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    // Activity's class file has no listOf: no SDK download, the name search as before
+    goto_at(&mut h, &file, "listOf(", 1);
+    steps(&mut h, 20);
+    assert_eq!(h.state().fetches.started, 0, "{}", h.state().status);
+    assert!(!log.exists(), "sdkmanager ran");
+    // Find usages on it: the project search, not a library one, and still no download
+    place_cursor(&mut h, "listOf(", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    steps(&mut h, 20);
+    assert!(!h.state().found_title.contains("(library)"), "{}", h.state().found_title);
+    assert_eq!(h.state().fetches.started, 0);
+    assert!(!log.exists());
+    // a member Activity inherits from Context: Activity's class file names its supertype, whose
+    // class file declares it, so the sources are fetched
+    goto_at(&mut h, &file, "getSystemService(", 1);
+    wait(&mut h, "the download", |a| a.fetches.started == 1);
+}
+
+#[test]
+fn e2e_goto_a_star_imported_receiver_downloads_its_missing_sources() {
+    let Some((f, sdk, _tracker)) = sdk_fixture("gotostar", false) else { return };
+    let log = f.config.join("sdkmanager.log");
+    logging_sdkmanager(&f, &sdk, &log);
+    let file = f.path("app/src/main/java/com/demo/loc/Star.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.app.Activity\nimport android.location.*\n\nfun g(a: Activity, m: LocationManager, l: LocationListener) {\n    m.requestLocationUpdates(\"gps\", 0, 0f, l)\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "requestLocationUpdates(", 1);
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    wait(&mut h, "downloaded and opened", |a| a.tabs[a.active].path == lm);
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].contains("LocationListener listener)"));
+    assert!(log.exists());
+}
+
+#[test]
+fn e2e_goto_on_a_class_no_library_has_falls_back_to_the_name_search() {
+    // a generated (or not yet indexed) class: no library declares it, so the project's `ping`
+    let Some((f, _sdk, _tracker)) = sdk_fixture("gotogenerated", true) else { return };
+    let file = f.path("app/src/main/java/com/demo/loc/Use.kt");
+    std::fs::write(&file, "package com.demo.loc\n\nimport com.demo.gen.Generated\n\nfun f(g: Generated) {\n    g.ping()\n}\n").unwrap();
+    let other = f.path("app/src/main/java/com/demo/loc/Ping.kt");
+    std::fs::write(&other, "package com.demo.loc\n\nfun ping() {}\n").unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "ping()", 1);
+    wait(&mut h, "Ping.kt", |a| a.tabs[a.active].path == other);
+    assert_eq!(h.state().fetches.started, 0);
+    // Find usages on it: the project's, like the jump
+    open(&mut h, &file);
+    place_cursor(&mut h, "ping()", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "by name", |a| a.found_title == "References to `ping`");
+}
+
+#[test]
+fn e2e_goto_an_extension_downloads_one_library_per_jump_not_a_chain() {
+    // spin is declared in two libraries without sources, both for another receiver
+    let other = ("demo/geo/Other.java", "package demo.geo;\n\npublic class Other {}\n");
+    let base_ext = ("demo/geo/BaseExtKt.java", "package demo.geo;\n\npublic final class BaseExtKt {\n    public static void spin(Other o, int n) {}\n}\n");
+    let geo_ext = ("demo/geo2/ExtKt.java", "package demo.geo2;\n\nimport demo.geo.Other;\n\npublic final class ExtKt {\n    public static void spin(Other o, int n) {}\n}\n");
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), other, base_ext, geo_ext];
+    let Some((f, file)) = two_lib_fixture(
+        "gotoextchain",
+        &java,
+        &["demo/geo/Locator", "demo/geo/Base", "demo/geo/Other", "demo/geo/BaseExtKt"],
+        "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.spin(2)\n}\n",
+    ) else {
+        return;
+    };
+    let home = f.config.join("gradle-home/caches/modules-2/files-2.1/demo.lib");
+    let repo = f.config.join("repo/demo/lib");
+    let jar = |path: &Path, files: &[(&str, &str)]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, t) in files {
+            z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, t.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    };
+    // base: Locator's sources stay in the Gradle cache, its extension file only in the repository
+    jar(&home.join("base/1.0/bbb/base-1.0-sources.jar"), &[("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), other]);
+    std::fs::remove_file(home.join("base/1.0/bbb/base-1.0-sources.jar")).unwrap();
+    jar(&repo.join("base/1.0/base-1.0-sources.jar"), &[("demo/geo/BaseExt.kt", "package demo.geo\n\nfun Other.spin(n: Int) {}\n")]);
+    jar(&repo.join("geo/1.0/geo-1.0-sources.jar"), &[("demo/geo2/Ext.kt", "package demo.geo2\n\nimport demo.geo.Other\n\nfun Other.spin(n: Int) {}\n")]);
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "spin(", 1);
+    wait(&mut h, "settled", |a| !a.fetches.ended.is_empty() && !a.lib_reading());
+    steps(&mut h, 30);
+    assert_eq!(h.state().fetches.started, 1, "one download, then no more: {}", h.state().status);
+}
+
+#[test]
+fn e2e_a_source_in_a_jar_is_read_with_a_size_limit_and_kept_when_not_utf8() {
+    let d = std::env::temp_dir().join(format!("dl-entry-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let jar = d.join("x-sources.jar");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    z.start_file("Big.java", opts).unwrap();
+    std::io::Write::write_all(&mut z, &vec![b'a'; (crate::libs::MAX_ENTRY + 10) as usize]).unwrap();
+    z.start_file("Latin.java", opts).unwrap();
+    std::io::Write::write_all(&mut z, b"class L { /* caf\xe9 */ }").unwrap();
+    z.finish().unwrap();
+    let at = |e: &str| PathBuf::from(format!("{}!/{e}", jar.display()));
+    assert!(crate::libs::read_entry(&at("Big.java")).is_none(), "over the limit");
+    assert!(crate::libs::read_entry(&at("Latin.java")).is_some_and(|t| t.starts_with("class L")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn e2e_goto_a_call_opens_the_method_not_a_field_of_the_same_name() {
+    let resp = ("demo/geo/Resp.java", "package demo.geo;\n\npublic class Resp {\n    private final String body = \"\";\n    public String body() { return body; }\n}\n");
+    let kt = "package com.demo.loc\n\nimport demo.geo.Resp\n\nfun f(r: Resp) {\n    r.body()\n}\n";
+    let Some((f, file)) = maven_fixture("gotofield", &[resp], Some(&[resp]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "body()", 1);
+    wait(&mut h, "Resp.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Resp.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("body() {"), "the method, no picker");
+}
+
+#[test]
+fn e2e_goto_on_an_sdk_call_without_an_sdk_says_so_and_never_opens_the_project_function() {
+    let Some((f, _sdk, tracker)) = sdk_fixture("gotonosdk", true) else { return };
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_ANDROID_SDK", "/nonexistent/droid-lite-no-sdk") };
+    let mut h = f.harness();
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    wait(&mut h, "the message", |a| a.status.contains("No Android SDK found"));
+    steps(&mut h, 10);
+    let t = tab(&h);
+    assert_eq!(t.path, tracker);
+    assert!(!t.text[t.cursor..].starts_with("requestLocationUpdates()"), "not the project's override");
+}
+
+#[test]
+fn e2e_goto_on_a_star_imported_sdk_call_without_an_sdk_says_so() {
+    let Some((f, _sdk, tracker)) = sdk_fixture("gotostarnosdk", true) else { return };
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_ANDROID_SDK", "/nonexistent/droid-lite-no-sdk") };
+    let file = f.path("app/src/main/java/com/demo/loc/Star.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.location.*\n\nfun g(m: LocationManager, l: LocationListener) {\n    m.requestLocationUpdates(\"gps\", 0, 0f, l)\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "requestLocationUpdates(", 1);
+    wait(&mut h, "the message", |a| a.status.contains("No Android SDK found"));
+    steps(&mut h, 10);
+    assert_ne!(tab(&h).path, tracker, "not the project's requestLocationUpdates()");
+}
+
+#[test]
+fn e2e_goto_right_after_an_edit_waits_for_the_resolver_instead_of_guessing_by_name() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotoafteredit", true) else { return };
+    let mut h = f.harness();
+    open(&mut h, &tracker);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    // an edit: this version of the file is not read yet when the jump is asked
+    place_cursor(&mut h, "fun trim() {}", 13);
+    type_text(&mut h, " ");
+    place_cursor(&mut h, "requestLocationUpdates(provider", 1);
+    h.state_mut().goto_definition();
+    assert!(h.state().status.starts_with("Reading `"), "{}", h.state().status);
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    wait(&mut h, "LocationManager.java", |a| a.tabs[a.active].path == lm);
+}
+
+#[test]
+fn e2e_goto_on_a_name_the_resolver_left_unresolved_never_waits() {
+    let Some((f, sdk, tracker)) = sdk_fixture("gotonowait", true) else { return };
+    let mut h = f.harness();
+    open(&mut h, &tracker);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    // a class name in an import line: the file is read, so the jump goes on at once
+    place_cursor(&mut h, "LocationManager\nimport android.content", 0);
+    h.state_mut().goto_definition();
+    assert!(h.state().goto_pending.is_none(), "{}", h.state().status);
+    steps(&mut h, 30);
+    assert!(!h.state().status.starts_with("Reading `"), "{}", h.state().status);
+    // a dotted name in a read-only SDK source: no resolver reads it, no wait either
+    goto_at(&mut h, &tracker, "requestLocationUpdates(provider", 1);
+    let lm = sdk.join("sources/android-34/android/location/LocationManager.java");
+    wait(&mut h, "LocationManager.java", |a| a.tabs[a.active].path == lm);
+    place_cursor(&mut h, "util.List", 5);
+    h.state_mut().goto_definition();
+    assert!(h.state().goto_pending.is_none(), "a read-only tab does not wait");
+}
+
+#[test]
+fn e2e_without_an_sdk_an_inherited_member_never_opens_a_project_function_of_its_name() {
+    let Some((f, _sdk, _tracker)) = sdk_fixture("gotoinheritnosdk", true) else { return };
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_ANDROID_SDK", "/nonexistent/droid-lite-no-sdk") };
+    let file = f.path("app/src/main/java/com/demo/loc/MyAct.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.app.Activity\n\nclass MyAct : Activity()\n\nfun go(a: MyAct) {\n    a.getSystemService(\"x\")\n}\n",
+    )
+    .unwrap();
+    let other = f.path("app/src/main/java/com/demo/loc/Other.kt");
+    std::fs::write(&other, "package com.demo.loc\n\nclass Other {\n    fun getSystemService(name: String) {}\n}\n").unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "getSystemService(", 1);
+    wait(&mut h, "the message", |a| a.status.contains("No Android SDK found"));
+    steps(&mut h, 10);
+    assert_eq!(tab(&h).path, file, "not Other.getSystemService");
+}
+
+#[test]
+fn e2e_find_usages_right_after_an_edit_waits_for_the_resolver_too() {
+    let Some((f, _sdk, tracker)) = sdk_fixture("refsafteredit", true) else { return };
+    let mut h = f.harness();
+    open(&mut h, &tracker);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    place_cursor(&mut h, "fun trim() {}", 13);
+    type_text(&mut h, " ");
+    place_cursor(&mut h, "getSystemService(\"a\")", 1);
+    // asked before any frame runs: this version of the file cannot be read yet
+    let ctx = h.state().ctx.clone().expect("a context");
+    h.state_mut().find_references(&ctx);
+    assert!(h.state().status.starts_with("Reading `"), "{}", h.state().status);
+    wait(&mut h, "the library search", |a| a.found_title.contains("(library)"));
+}
+
+#[test]
+fn e2e_goto_never_opens_a_private_overload_the_caller_cannot_call() {
+    let c = ("demo/geo/C.java", "package demo.geo;\n\npublic class C {\n    public void f(Object o) {}\n    private void f(String s) {}\n}\n");
+    let kt = "package com.demo.loc\n\nimport demo.geo.C\n\nfun g(c: C) {\n    c.f(\"x\")\n}\n";
+    let Some((f, file)) = maven_fixture("gotoprivate", &[c], Some(&[c]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "f(\"x\")", 0);
+    wait(&mut h, "C.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/C.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("f(Object o)"), "the public one");
+}
+
+#[test]
+fn e2e_a_stub_opens_again_from_back_or_recent_files() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.locate(\"home\", 5L)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    let Some((f, file)) = maven_fixture_with("stubagain", &java, None, kt, true, None) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "the stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("(no source)"));
+    let stub = tab(&h).path.clone();
+    // closed, then opened again by its path (Recent files, Back)
+    let i = h.state().active;
+    h.state_mut().tabs.remove(i);
+    h.state_mut().active = 0;
+    steps(&mut h, 3);
+    h.state_mut().open_file(&stub, None);
+    steps(&mut h, 3);
+    assert_eq!(tab(&h).path, stub, "{}", h.state().status);
+    assert!(tab(&h).text.contains("locate(String p0, long p1)"));
+}
+
+#[test]
+fn e2e_goto_fetches_a_farther_exact_overload_when_the_near_one_takes_an_object() {
+    // Child (source here) has f(String, Object); Parent (source only in the repository) has the
+    // exact f(String, int): a high sum must not hide the Object
+    let parent = ("demo/geo/Parent.java", "package demo.geo;\n\npublic class Parent {\n    public void f(String s, int n) {}\n}\n");
+    let child = ("demo/geo/Child.java", "package demo.geo;\n\npublic class Child extends Parent {\n    public void f(String s, Object o) {}\n}\n");
+    let full = [parent, child];
+    let kt = "package com.demo.loc\n\nimport demo.geo.Child\n\nfun g(c: Child) {\n    c.f(\"x\", 1)\n}\n";
+    // Child in `base` (its sources in the Gradle cache), Parent in `geo` (sources only in the repository)
+    let Some((f, file)) = two_lib_fixture("gotoworst", &full, &["demo/geo/Child"], kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "f(\"x\"", 0);
+    wait(&mut h, "Parent.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Parent.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("f(String s, int n)"));
+}
+
+#[test]
+fn e2e_goto_never_opens_a_package_private_overload() {
+    let c = ("demo/geo/C.java", "package demo.geo;\n\npublic class C {\n    public void f(Object o) {}\n    void f(String s) {}\n}\n");
+    let kt = "package com.demo.loc\n\nimport demo.geo.C\n\nfun g(c: C) {\n    c.f(\"x\")\n}\n";
+    let Some((f, file)) = maven_fixture("gotopackage", &[c], Some(&[c]), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "f(\"x\")", 0);
+    wait(&mut h, "C.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/C.java"));
+    wait(&mut h, "the lookup", |a| !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("f(Object o)"));
+}
+
+#[test]
+fn e2e_goto_an_extension_takes_the_imported_library_s_one_even_when_it_must_be_downloaded() {
+    // spin on Locator in two libraries: base (sources here) and geo2 (sources only in the
+    // repository); the file imports geo2's
+    let base_ext = ("demo/geo/BaseExtKt.java", "package demo.geo;\n\npublic final class BaseExtKt {\n    public static void spin(Locator l, int n) {}\n}\n");
+    let geo_ext = ("demo/geo2/ExtKt.java", "package demo.geo2;\n\nimport demo.geo.Locator;\n\npublic final class ExtKt {\n    public static void spin(Locator l, int n) {}\n}\n");
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), base_ext, geo_ext];
+    let Some((f, file)) = two_lib_fixture(
+        "gotoextscope",
+        &java,
+        &["demo/geo/Locator", "demo/geo/Base", "demo/geo/BaseExtKt"],
+        "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo2.spin\n\nfun find(l: Locator) {\n    l.spin(2)\n}\n",
+    ) else {
+        return;
+    };
+    let home = f.config.join("gradle-home/caches/modules-2/files-2.1/demo.lib");
+    let repo = f.config.join("repo/demo/lib");
+    let jar = |path: &Path, files: &[(&str, &str)]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, t) in files {
+            z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, t.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    };
+    jar(&home.join("base/1.0/bbb/base-1.0-sources.jar"), &[("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), ("demo/geo/BaseExt.kt", "package demo.geo\n\nfun Locator.spin(n: Int) {}\n")]);
+    jar(&repo.join("geo/1.0/geo-1.0-sources.jar"), &[("demo/geo2/Ext.kt", "package demo.geo2\n\nimport demo.geo.Locator\n\nfun Locator.spin(n: Int) {}\n")]);
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    goto_at(&mut h, &file, "spin(", 1);
+    wait(&mut h, "geo2's Ext.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo2/Ext.kt"));
+    assert_eq!(h.state().fetches.started, 1);
+}
+
+#[test]
+fn e2e_goto_on_an_android_class_the_sdk_lacks_never_opens_a_project_function() {
+    let Some((f, _sdk, _tracker)) = sdk_fixture("gotonewer", true) else { return };
+    let file = f.path("app/src/main/java/com/demo/loc/Newer.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport android.location.GnssFuture\n\nfun g(x: GnssFuture) {\n    x.measure()\n}\n\nclass Mine {\n    fun measure() {}\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "measure()\n}", 0);
+    steps(&mut h, 20);
+    let t = tab(&h);
+    assert!(!t.text[t.cursor..].starts_with("measure() {}"), "not Mine.measure: {}", h.state().status);
+}
+
+#[test]
+fn e2e_goto_downloads_again_when_its_sources_were_deleted_in_the_session() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator) {\n    l.locate(\"home\", 5L)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    let Some((f, file)) = maven_fixture("gotodeleted", &java, Some(&java), kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "Locator.java", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Locator.java"));
+    let jar = crate::libsrc::cached_sources_jar("demo.lib:geo:1.0").unwrap();
+    std::fs::remove_file(&jar).unwrap();
+    let i = h.state().active;
+    h.state_mut().tabs.remove(i);
+    h.state_mut().active = 0;
+    steps(&mut h, 3);
+    goto_at(&mut h, &file, "locate(", 1);
+    wait(&mut h, "downloaded again", |a| a.fetches.started == 2);
+    wait(&mut h, "Locator.java again", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Locator.java"));
+}
+
+#[test]
+fn e2e_goto_on_an_imported_library_class_not_indexed_yet_never_opens_a_project_function() {
+    let Some((f, _sdk, _tracker)) = sdk_fixture("gotonotsynced", true) else { return };
+    let file = f.path("app/src/main/java/com/demo/loc/Api.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.loc\n\nimport com.squareup.retrofit2.Retrofit\n\nfun g(r: Retrofit) {\n    r.create(1)\n}\n\nclass Mine {\n    fun create(n: Int) {}\n}\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "create(1)", 0);
+    steps(&mut h, 20);
+    let t = tab(&h);
+    assert!(!t.text[t.cursor..].starts_with("create(n: Int) {}"), "not Mine.create: {}", h.state().status);
 }

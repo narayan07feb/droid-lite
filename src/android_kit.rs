@@ -555,7 +555,7 @@ fn android_name(header: &str) -> Option<&str> {
         let after = rest[i + "android:name".len()..].trim_start();
         if let Some(v) = after.strip_prefix('=') {
             let v = v.trim_start();
-            let q = v.chars().next()?;
+            let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
             let v = &v[1..];
             return Some(&v[..v.find(q)?]);
         }
@@ -571,7 +571,7 @@ pub fn namespace(manifest: &str, build: &str) -> String {
         let header = &manifest[i..i + manifest[i..].find('>')?];
         let p = header.find("package")?;
         let v = header[p + 7..].trim_start().strip_prefix('=')?.trim_start();
-        let q = v.chars().next()?;
+        let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let v = &v[1..];
         Some(v[..v.find(q)?].to_string())
     });
@@ -1249,6 +1249,18 @@ android {
             "        <activity\n            android:name=\"com.app.ui.HomeActivity\"\n            android:exported=\"false\" />\n    </application>"
         ));
         assert_eq!(add_activity("<manifest/>", "X"), None);
+    }
+
+    #[test]
+    fn a_manifest_attribute_needs_double_or_single_quotes() {
+        assert_eq!(namespace("<manifest package=éa.bé>", ""), "", "not quoted");
+        assert_eq!(namespace("<manifest package='a.b'>", ""), "a.b");
+        let m = "<manifest>\n<application>\n<activity android:name=é.Mainé />\n<activity android:name='.Two' />\n";
+        let c = components(m, "a");
+        assert_eq!(
+            c.iter().map(|c| c.class.as_str()).collect::<Vec<_>>(),
+            ["a.Two"]
+        );
     }
 
     #[test]

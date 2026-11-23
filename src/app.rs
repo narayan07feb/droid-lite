@@ -2,8 +2,10 @@
 
 mod android;
 mod assist;
+mod backup;
 mod capture_ui;
 mod comfort;
+mod diff_view;
 mod disk;
 #[cfg(test)]
 mod e2e;
@@ -11,17 +13,20 @@ mod find;
 mod git_ui;
 mod gutter;
 mod libs_ui;
+mod libsrc_ui;
 mod logcat_ui;
 mod perf;
 mod prs_ui;
 mod refactor_ui;
 mod run_ui;
+mod saver;
 mod tests_ui;
 mod toasts;
 mod translations;
 mod tree;
 mod typing;
 mod usage_filter;
+mod xref;
 
 use crate::compose::{self, Lint, Severity, Stability};
 use crate::edit;
@@ -38,7 +43,8 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{Align, Align2, Color32, FontId, Key, Modifiers, RichText, TextEdit, Ui};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Instant, SystemTime};
 
 /// Back/forward and recent-file lists are capped so a long session does not grow them forever.
@@ -56,7 +62,8 @@ struct Tab {
     path: PathBuf,
     text: String,
     saved: String,
-    syms: FileSyms,
+    /// Shared with the index (no copy per typing pause).
+    syms: Arc<FileSyms>,
     lints: Vec<Lint>,
     diagnostics: Vec<(usize, u8, String)>,
     /// Laid-out text, reused until the text, the problem marks or the zoom change.
@@ -73,9 +80,13 @@ struct Tab {
     /// Changed on disk while this tab had unsaved edits.
     disk_changed: bool,
     deleted: bool,
+    /// The file on disk cannot be read as text now (why): the editor keeps this tab's text.
+    unreadable: Option<String>,
     /// A library source opened from a jar: navigate and copy, never edit or save.
     readonly: bool,
     git: git_ui::TabBlame,
+    /// The Diff checkbox: the older version beside the editor.
+    diff: diff_view::TabDiff,
     annotations: Option<gutter::Annotations>,
     /// Selection to set with the next `goto` (a find match).
     select: Option<std::ops::Range<usize>>,
@@ -87,19 +98,62 @@ struct Tab {
     rev: u64,
 }
 
+/// A file's name for the status bar.
+fn short_name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A text version no tab had before: a tab opened again never repeats one, so a result worked
+/// out for an older text of its file is never taken for this one.
+fn new_rev() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Tab {
+    fn open(path: &Path, text: String) -> Tab {
+        Tab {
+            path: path.to_path_buf(),
+            saved: text.clone(),
+            text,
+            syms: Arc::default(),
+            lints: Vec::new(),
+            diagnostics: Vec::new(),
+            cache: None,
+            recolor: false,
+            dirty_since: None,
+            goto: None,
+            cursor: 0,
+            selection: 0..0,
+            disk_changed: false,
+            deleted: false,
+            unreadable: None,
+            readonly: crate::libs::is_archive_path(path) || crate::libsrc::read_only_source(path),
+            git: Default::default(),
+            diff: Default::default(),
+            rev: new_rev(),
+            annotations: None,
+            select: None,
+            caret: None,
+            bracket: (u64::MAX, 0, None),
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.text != self.saved
     }
     /// The text changed: caches key on `rev`; analysis follows after a typing pause.
     fn mark_edited(&mut self) {
-        self.rev += 1;
+        self.rev = new_rev();
         self.dirty_since = Some(Instant::now());
     }
 
     fn reanalyse(&mut self) {
-        self.rev += 1;
-        self.syms = scan(&self.text);
+        self.rev = new_rev();
+        self.syms = Arc::new(crate::kotlin::scan_file(&self.path, &self.text));
         self.lints = if is_code(&self.path) {
             compose::lint(&self.text, &self.syms)
         } else {
@@ -166,6 +220,119 @@ struct EditorCache {
 
 /// Analysis waits this long after the last keystroke, so typing in big files stays smooth.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+/// How long quitting waits for saves on their way (unless asked twice): then what is still
+/// unsaved is kept in local history. The window waits for them without blocking first
+/// ([`App::guard_close`]), so this is for saves the quit itself started.
+const SAVE_WAIT_ON_QUIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many notices of actions that did not run stay in the status bar ([`App::notice`]).
+const NOTICES_KEPT: usize = 5;
+
+/// An action that must come after the saves on their way (a revert, a refactor, a git command):
+/// it runs once they landed, unless an open tab's text changed meanwhile, a file it writes was
+/// opened and typed in meanwhile, or for a git action the branch or the git index moved. One
+/// per `key`: asking again replaces it. Actions run in the order asked, also one asked for once
+/// the saves landed while others still wait.
+struct AfterSaves {
+    /// What it says in the status bar ("Revert User.kt").
+    what: String,
+    /// What it is: its kind and the file's full path ("revert /p/a/User.kt").
+    key: String,
+    /// The open tabs' text versions when it was asked for ([`App::tab_revs`]), or as the action
+    /// before it left them, and the files it writes that were not open then (`None`).
+    revs: Vec<(PathBuf, Option<u64>)>,
+    /// A git action: the repository, its state then and its state when it is to run.
+    git: Option<GitCheck>,
+    run: Box<dyn FnOnce(&mut App)>,
+}
+
+/// The first file open both when an action was asked for (`asked`) and now (`now`: path,
+/// version, unsaved) whose text changed in between, or a file it writes opened since with
+/// unsaved typing. Other tabs opened, closed or moved meanwhile change no text.
+fn text_changed<'a>(
+    asked: &[(PathBuf, Option<u64>)],
+    now: &'a [(PathBuf, u64, bool)],
+) -> Option<&'a Path> {
+    now.iter()
+        .find(|(p, rev, dirty)| {
+            asked.iter().any(|(q, was)| {
+                q == p
+                    && match was {
+                        Some(was) => was != rev,
+                        None => *dirty,
+                    }
+            })
+        })
+        .map(|(p, ..)| p.as_path())
+}
+
+/// The states ([`crate::git::state_stamp`]) a git action waiting for the saves is checked by,
+/// each worked out on a thread of its own, never the window's.
+struct GitCheck {
+    root: PathBuf,
+    asked: Stamp,
+    now: Option<Stamp>,
+}
+
+/// How a repository's state is worked out: [`crate::git::state_stamp`] (tests put in others).
+type StampFn = fn(&Path) -> Option<String>;
+
+enum Stamp {
+    Waiting(Receiver<(Option<String>, bool)>),
+    /// The state (`None`: git did not answer), and whether a git command of this app changed the
+    /// repository while it was worked out ([`crate::git::writes`]): then it may be the state
+    /// from before that command or after it.
+    Got(Option<String>, bool),
+}
+
+impl Stamp {
+    /// The state of the repository at `root`, worked out on a thread; a frame is asked for when
+    /// it is in.
+    fn start(root: &Path, ctx: Option<egui::Context>, stamp: StampFn) -> Stamp {
+        let (tx, rx) = channel();
+        let root = root.to_path_buf();
+        let writes = crate::git::writes(&root);
+        std::thread::spawn(move || {
+            let s = stamp(&root);
+            let _ = tx.send((s, crate::git::writes(&root) != writes));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        Stamp::Waiting(rx)
+    }
+
+    /// The state, once it is in.
+    fn poll(&mut self) -> Option<&Option<String>> {
+        if let Stamp::Waiting(rx) = self {
+            match rx.try_recv() {
+                Ok((s, moved)) => *self = Stamp::Got(s, moved),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Stamp::Got(None, false),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            }
+        }
+        match self {
+            Stamp::Got(s, _) => Some(s),
+            Stamp::Waiting(_) => None,
+        }
+    }
+
+    /// A git command of this app ran while the state was worked out.
+    fn moved(&self) -> bool {
+        matches!(self, Stamp::Got(_, true))
+    }
+
+    /// Waits until the state is in (tests).
+    #[cfg(test)]
+    fn wait(&mut self) {
+        if let Stamp::Waiting(rx) = self {
+            *self = match rx.recv() {
+                Ok((s, moved)) => Stamp::Got(s, moved),
+                Err(_) => Stamp::Got(None, false),
+            };
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SearchKind {
@@ -248,6 +415,11 @@ struct Item {
 }
 
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
+    // an offset from another version of the file is kept inside this one
+    let mut o = o.min(text.len());
+    while !text.is_char_boundary(o) {
+        o -= 1;
+    }
     let ls = text[..o].rfind('\n').map_or(0, |i| i + 1);
     let le = text[o..].find('\n').map_or(text.len(), |i| o + i);
     FoundLine {
@@ -255,6 +427,7 @@ fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
         offset: o,
         line: text[..o].matches('\n').count() + 1,
         text: text[ls..le].trim().chars().take(160).collect(),
+        access: None,
     }
 }
 
@@ -264,6 +437,8 @@ struct FoundLine {
     offset: usize,
     line: usize,
     text: String,
+    /// How a use of a property or accessor touches it (Find usages groups writes and reads).
+    access: Option<crate::accessors::Access>,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -280,7 +455,8 @@ enum Bottom {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Right {
     Compose,
-    PullRequest,
+    /// Current changes: the branch / PR's files and uncommitted work.
+    Changes,
 }
 
 /// What the Compose panel shows for one composable; rebuilt only when its inputs change.
@@ -307,6 +483,8 @@ struct Previews {
     zoom: Option<usize>,
     /// The file and the hash of its saved text last sent, so each open or save renders once.
     sent: Option<(PathBuf, u64)>,
+    /// Files saved since the last request: the preview reads their packages and names again.
+    saved: Vec<PathBuf>,
 }
 
 /// What the worker needs to draw a tab's previews: its top-level `@Preview` functions (their class is
@@ -325,6 +503,7 @@ fn preview_request(tab: &Tab, project: Option<&crate::project::Project>) -> Opti
             .trim_end_matches(".x")
             .to_string(),
         previews,
+        seq: 0,
         project: project.map(|p| crate::preview::ProjectRef {
             root: p.root.clone(),
             scripts: p
@@ -334,13 +513,13 @@ fn preview_request(tab: &Tab, project: Option<&crate::project::Project>) -> Opti
                 .cloned()
                 .collect(),
             files: std::sync::Arc::new(p.files.clone()),
+            changed: Vec::new(),
         }),
     })
 }
 
 /// The ⌘-hovered name, a resource reference it may be (kind, name), and its response.
 type HoverWord = (String, usize, Option<(String, String)>, egui::Response);
-type HoverTarget = ((PathBuf, usize, u64, u64), Option<crate::usage::Target>);
 
 /// A project opened on a worker thread: files, index, git branch and the tree.
 type Opened = (
@@ -351,6 +530,9 @@ type Opened = (
     crate::resources::Resources,
 );
 
+/// A ⌘-hover usage count: key, index generation asked at, the usages.
+type UsageCount = (String, u64, Vec<FoundLine>);
+
 pub struct App {
     project: Option<Project>,
     tree: Vec<tree::Node>,
@@ -359,7 +541,9 @@ pub struct App {
     tree_filter: String,
     /// File to show in the Project tree, and the frames left to keep it scrolled into view.
     locate: Option<(PathBuf, u8)>,
-    index: Index,
+    index: crate::index::Shared,
+    /// The one background worker for what names mean, usages and Hilt links.
+    xref: xref::Xref,
     indexing: Option<Receiver<Opened>>,
     /// kotlin-lsp was started (or found missing) for this project.
     lsp_tried: bool,
@@ -392,8 +576,19 @@ pub struct App {
     selected_composable: Option<String>,
     textures: HashMap<PathBuf, (SystemTime, egui::TextureHandle)>,
     shift_down: bool,
+    /// A diff jump to another file, waiting for that file's compare.
+    land_jump: Option<diff_view::Land>,
+    /// The Next / Previous change shortcuts as text, for the keymap they were made for.
+    jump_keys: Option<(keymap::Keymap, [String; 2])>,
     last_shift: Option<Instant>,
     status: String,
+    /// Why actions that waited for a save did not run, each with how often in a row it came:
+    /// the last [`NOTICES_KEPT`] stay in the status bar until dismissed ([`App::notice`]).
+    notices: Vec<(String, u32)>,
+    /// How many older notices made room for those, shown as "+N older" until dismissed.
+    notices_older: usize,
+    /// Works out a repository's state for git actions waiting for a save, off this thread.
+    stamp: StampFn,
     /// Dev check: `DROID_LITE_SHOT=out.png` saves a screenshot once indexing is done, then quits.
     shot: Option<(PathBuf, u32)>,
     refactor: Option<refactor_ui::Refactor>,
@@ -410,7 +605,6 @@ pub struct App {
     outputs_gen: u64,
     /// Usage counts of the open file's declarations, for the links above them.
     decl_usages: Option<gutter::DeclUsages>,
-    decl_usages_rx: Option<Receiver<gutter::DeclUsages>>,
     decl_usages_gen: u64,
     /// Android resources of the project (values, files, ids).
     res: crate::resources::Resources,
@@ -418,8 +612,18 @@ pub struct App {
     /// A file under `res/` changed: rescan resources.
     res_stale: bool,
     /// Library symbols from the Gradle cache.
-    libs: crate::libs::Libraries,
+    /// Shared with the worker that looks up library declarations.
+    libs: std::sync::Arc<crate::libs::Libraries>,
     libs_rx: Option<Receiver<crate::libs::Libraries>>,
+    /// Downloads of library and SDK sources for Go to declaration.
+    fetches: libsrc_ui::Fetches,
+    /// A Go to declaration (or a Find usages: true) waiting for the resolver's answer for its one
+    /// name: (file, version, the name's start, find usages, the answer).
+    goto_pending: Option<(PathBuf, u64, usize, bool, Receiver<crate::resolve::Res>)>,
+    /// That answer, while the jump (or Find usages) it was asked for runs.
+    one_res: Option<(PathBuf, u64, usize, crate::resolve::Res)>,
+    /// A library Find usages under way: its call, when it started, and how its list came out.
+    lib_usages_note: Option<(crate::resolve::LibCall, Instant, Receiver<libsrc_ui::UsagesState>)>,
     compose_view: Option<ComposeView>,
     previews: Previews,
     /// The Compose panel's structure sections (composables, UI tree, …) are shown; per project.
@@ -433,12 +637,37 @@ pub struct App {
     find: Option<find::FindBar>,
     /// ⌘-hover usage lists by name: (index generation, result once counted).
     usages: HashMap<String, (u64, Option<Vec<FoundLine>>)>,
-    usages_rx: Vec<Receiver<(String, u64, Vec<FoundLine>)>>,
+    /// Counts on their way: key, index generation asked at, where the answer arrives.
+    usages_rx: Vec<(String, u64, Receiver<UsageCount>)>,
+    /// The open tabs' texts last handed to the worker ([`App::open_texts`]).
+    open_shared: HashMap<PathBuf, std::sync::Arc<str>>,
     /// Compile errors and warnings from the last Gradle run: file → (line, column, severity, message).
     build_problems: HashMap<PathBuf, Vec<(u32, u32, u8, String)>>,
     settings: comfort::Settings,
     /// The window had focus last frame (auto-save runs when it loses it).
     window_focused: bool,
+    /// A close waits for the unsaved-edits choice ([`App::guard_close`]).
+    close_asked: bool,
+    /// That choice was made: the next close request goes through.
+    close_ok: bool,
+    /// "Keep my version (save)" was chosen: the window closes once those saves are written.
+    close_after_saves: bool,
+    /// The window was asked to close twice while saves were on their way: it quits now.
+    quit_now: bool,
+    /// Actions waiting for the saves on their way ([`App::settle_saves`]).
+    after_saves: Vec<AfterSaves>,
+    /// One of them runs now: asking for itself again goes through.
+    running_after_saves: bool,
+    /// Results of saves the save thread ([`saver`]) wrote, and how many are still on their way.
+    save_tx: Sender<saver::SaveDone>,
+    save_rx: Receiver<saver::SaveDone>,
+    saves_pending: usize,
+    /// A project switch that waits for the unsaved-edits choice ([`App::guard_switch`]).
+    switch_to: Option<PathBuf>,
+    /// Why "Keep a copy" could not keep a copy (shown in the Unsaved edits window).
+    copy_error: Option<String>,
+    /// The crash backup of unsaved edits.
+    backup: backup::Backup,
     show_settings: bool,
     /// Hash of the last saved session, and when it was written.
     session_saved: (u64, Instant),
@@ -466,7 +695,6 @@ pub struct App {
     /// The declaration a rename started from, for the text search fallback.
     rename_target: Option<crate::usage::Target>,
     /// The ⌘-hover card's declaration: (file, offset, text version, index version) → target.
-    hover_target: Option<HoverTarget>,
     /// Virtual devices for the device picker, read in the background on open and when it opens.
     avds: Vec<String>,
     avds_rx: Option<Receiver<Vec<String>>>,
@@ -480,15 +708,21 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, open: Option<PathBuf>) -> App {
         crate::theme::install_fonts(&cc.egui_ctx);
         let settings = comfort::Settings::load();
+        let (save_tx, save_rx) = channel();
         settings.apply(&cc.egui_ctx);
         crate::theme::style(&cc.egui_ctx);
+        let index = crate::index::Shared::default();
+        // changes the worker cannot apply at the editor's priority wait for the next frame
+        let wake = cc.egui_ctx.clone();
+        index.on_wake(move || wake.request_repaint());
         let mut app = App {
+            xref: xref::Xref::start(index.clone(), Some(cc.egui_ctx.clone())),
             project: None,
             tree: Vec::new(),
             tree_view: tree::View::default(),
             tree_filter: String::new(),
             locate: None,
-            index: Index::default(),
+            index,
             indexing: None,
             lsp_tried: false,
             stability: HashMap::new(),
@@ -517,8 +751,13 @@ impl App {
             selected_composable: None,
             textures: HashMap::new(),
             shift_down: false,
+            land_jump: None,
+            jump_keys: None,
             last_shift: None,
             status: String::new(),
+            notices: Vec::new(),
+            notices_older: 0,
+            stamp: crate::git::state_stamp,
             shot: std::env::var_os("DROID_LITE_SHOT").map(|p| (PathBuf::from(p), 0)),
             refactor: None,
             undo: None,
@@ -529,13 +768,16 @@ impl App {
             branch: None,
             outputs_gen: 0,
             decl_usages: None,
-            decl_usages_rx: None,
             decl_usages_gen: 0,
             res: Default::default(),
             res_rx: None,
             res_stale: false,
             libs: Default::default(),
             libs_rx: None,
+            fetches: Default::default(),
+            lib_usages_note: None,
+            goto_pending: None,
+            one_res: None,
             compose_view: None,
             previews: Previews::default(),
             show_structure: false,
@@ -547,9 +789,22 @@ impl App {
             find: None,
             usages: HashMap::new(),
             usages_rx: Vec::new(),
+            open_shared: HashMap::new(),
             build_problems: HashMap::new(),
             settings,
             window_focused: true,
+            close_asked: false,
+            close_ok: false,
+            close_after_saves: false,
+            quit_now: false,
+            after_saves: Vec::new(),
+            running_after_saves: false,
+            save_tx,
+            save_rx,
+            saves_pending: 0,
+            switch_to: None,
+            copy_error: None,
+            backup: Default::default(),
             show_settings: false,
             session_saved: (0, Instant::now()),
             history_for: None,
@@ -569,7 +824,6 @@ impl App {
             variants: Vec::new(),
             translations: Default::default(),
             rename_target: None,
-            hover_target: None,
             avds: Vec::new(),
             avds_rx: None,
             deep_link: None,
@@ -583,7 +837,7 @@ impl App {
         }
         if std::env::var_os("DROID_LITE_BLAME").is_some() {
             app.git.show_column = true;
-            app.right = Right::PullRequest;
+            app.right = Right::Changes;
         }
         if let Ok(q) = std::env::var("DROID_LITE_SEARCH") {
             app.search = Some(Search {
@@ -599,22 +853,57 @@ impl App {
         app
     }
 
-    /// Opens a project without blocking the window: listing files, indexing and reading the git
-    /// branch run on a worker thread; `poll` installs the result.
+    /// Opens a project, unless that would drop edits: auto-save first writes what it writes on
+    /// quit, then tabs still unsaved wait for a choice ([`App::guard_switch`]).
     fn open_project(&mut self, dir: &Path, ctx: &egui::Context) {
+        if self.settings.autosave {
+            self.autosave();
+        }
+        if self.unsaved_tabs().is_empty() {
+            self.switch_project(dir, ctx);
+        } else {
+            self.switch_to = Some(dir.to_path_buf());
+        }
+    }
+
+    /// Opens a project without blocking the window: listing files, indexing and reading the git
+    /// branch run on a worker thread; `poll` installs the result. Unsaved edits of the old
+    /// project's tabs go to local history first.
+    fn switch_project(&mut self, dir: &Path, ctx: &egui::Context) {
+        // a copy that cannot be kept keeps this project open, with the reason
+        let failed = self.keep_copies(&self.unsaved_tabs());
+        if !failed.is_empty() {
+            self.switch_to = Some(dir.to_path_buf());
+            self.copy_failed(failed);
+            return;
+        }
+        self.switch_to = None;
+        self.copy_error = None;
+        self.drop_after_saves("another project opened");
+        self.backups_kept(&[]);
         for t in std::mem::take(&mut self.tabs) {
             self.forget_tab(&t);
         }
         self.history.clear();
         self.forward.clear();
         self.recent.clear();
-        self.index = Index::default();
+        // nothing the worker was doing for the old project answers here
+        self.xref.cancel_all();
+        self.xref.words.close();
+        self.find_rx = None;
+        self.lsp_found = None;
+        self.usages.clear();
+        self.usages_rx.clear();
+        self.decl_usages = None;
+        self.open_shared.clear();
+        self.index.set(Index::default());
         self.gradle = None; // Drop stops a running build of the old project
         self.compose_view = None;
         self.textures.clear();
         self.found.clear();
         self.console.clear();
         self.git = Default::default();
+        self.prs.reset(); // a list or a checkout reply of the old project never shows here
         self.stability.clear();
         self.refactor = None;
         self.undo = None;
@@ -648,11 +937,14 @@ impl App {
         ctx: &egui::Context,
     ) {
         remember_project(&project.root);
-        self.index = index;
-        for t in &self.tabs {
-            self.index.update(&t.path, &t.text);
+        self.index.set(index);
+        // the tabs' own symbols; one with text not analysed yet gets in when typing pauses
+        for t in self.tabs.iter().filter(|t| t.dirty_since.is_none()) {
+            self.index.put(t.path.clone(), t.syms.clone());
         }
         self.branch = branch;
+        let code: Vec<PathBuf> = project.files.iter().filter(|f| is_code(f)).cloned().collect();
+        self.xref.words.open(&project.root, code);
         self.reload_stability(&project, ctx);
         self.watcher = crate::watch::Watcher::start(&project.root, ctx.clone());
         self.status = format!(
@@ -660,10 +952,11 @@ impl App {
             project.name,
             project.modules.len(),
             project.files.len(),
-            self.index.symbol_count(),
+            self.index.read().symbol_count(),
             self.res.len()
         );
         self.project = Some(project);
+        self.reset_lib_lookups();
         self.load_variants();
         self.load_avds(ctx);
         self.load_plugins(ctx);
@@ -671,6 +964,7 @@ impl App {
         if self.tabs.is_empty() {
             self.restore_session();
         }
+        self.recover_unsaved();
         if self.tabs.iter().any(|t| is_code(&t.path)) {
             self.start_lsp();
         }
@@ -706,6 +1000,8 @@ impl App {
     }
 
     fn open_file(&mut self, path: &Path, offset: Option<usize>) {
+        // the user went elsewhere: a library jump still waiting does not pull them back
+        self.cancel_lib_jump();
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
@@ -727,7 +1023,7 @@ impl App {
                 return;
             }
             let text = if crate::libs::is_archive_path(path) {
-                crate::libs::read_entry(path)
+                crate::libs::read_entry(path).or_else(|| self.fetches.stubs.get(path).cloned())
             } else {
                 std::fs::read_to_string(path).ok()
             };
@@ -735,29 +1031,7 @@ impl App {
                 self.status = format!("Cannot read {}", path.display());
                 return;
             };
-            let mut tab = Tab {
-                path: path.to_path_buf(),
-                saved: text.clone(),
-                text,
-                syms: FileSyms::default(),
-                lints: Vec::new(),
-                diagnostics: Vec::new(),
-                cache: None,
-                recolor: false,
-                dirty_since: None,
-                goto: None,
-                cursor: 0,
-                selection: 0..0,
-                disk_changed: false,
-                deleted: false,
-                readonly: crate::libs::is_archive_path(path),
-                git: Default::default(),
-                rev: 0,
-                annotations: None,
-                select: None,
-                caret: None,
-                bracket: (u64::MAX, 0, None),
-            };
+            let mut tab = Tab::open(path, text);
             tab.reanalyse();
             if let Some(l) = self.lsp.as_mut().filter(|_| is_code(path)) {
                 l.did_open(path, &tab.text);
@@ -792,32 +1066,299 @@ impl App {
     }
 
     fn save(&mut self) {
+        self.save_tab(false);
+    }
+
+    /// Writes the active tab on the save thread ([`saver`]); [`App::poll_saves`] applies the
+    /// result. `auto` (auto-save) never writes over a file that changed on disk since it was
+    /// loaded or saved here, nor brings back one deleted meanwhile, even before the watcher
+    /// reports it: the tab gets the changed-on-disk bar instead.
+    fn save_tab(&mut self, auto: bool) {
+        if self.refuse_during_checkout() {
+            return;
+        }
         self.settle(true);
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
         if tab.readonly {
             self.status = "Library sources are read-only".into();
             return;
         }
-        if tab.text != tab.saved || !tab.path.exists() {
-            comfort::record_history(&tab.path);
-        }
-        match std::fs::write(&tab.path, &tab.text) {
-            Ok(()) => {
-                self.git.changes_stale = true;
-                tab.saved = tab.text.clone();
-                self.index.update(&tab.path, &tab.text);
-                if let Some(l) = self.lsp.as_mut() {
-                    l.did_save(&tab.path);
-                }
-                self.status = format!("Saved {}", tab.path.display());
+        let job = saver::SaveJob {
+            path: tab.path.clone(),
+            text: tab.text.clone(),
+            saved: tab.saved.clone(),
+            dirty: tab.dirty(),
+            auto,
+        };
+        let (tx, ctx) = (self.save_tx.clone(), self.ctx.clone());
+        self.saves_pending += 1;
+        saver::run(move || {
+            let outcome = std::panic::catch_unwind(|| saver::save(&job, write_atomic))
+                .unwrap_or_else(|_| saver::Outcome::Failed("Save failed: internal error".into()));
+            let _ = tx.send(saver::SaveDone {
+                path: job.path,
+                text: job.text,
+                outcome,
+            });
+            if let Some(c) = ctx {
+                c.request_repaint();
             }
-            Err(e) => self.status = format!("Save failed: {e}"),
+        });
+    }
+
+    /// Applies the saves the save thread finished, in the order they were made.
+    fn poll_saves(&mut self) {
+        while let Ok(d) = self.save_rx.try_recv() {
+            self.saves_pending = self.saves_pending.saturating_sub(1);
+            // a tab closed meanwhile (or another project) gets the status only
+            let tab = self.tabs.iter_mut().find(|t| t.path == d.path);
+            match d.outcome {
+                saver::Outcome::Written => {
+                    self.git.changes_stale = true;
+                    if let Some(tab) = tab {
+                        tab.saved = d.text.clone();
+                        tab.disk_changed = false;
+                        tab.deleted = false;
+                        tab.unreadable = None;
+                        if !self.previews.saved.contains(&d.path) {
+                            self.previews.saved.push(d.path.clone());
+                        }
+                        // the tab's symbols, read when typing paused, are those of the saved text:
+                        // no second read here. Typed on since (or not analysed yet): the index
+                        // gets the newer text when typing pauses.
+                        if tab.text == d.text && tab.dirty_since.is_none() {
+                            self.index.put(d.path.clone(), tab.syms.clone());
+                        }
+                        if let Some(l) = self.lsp.as_mut() {
+                            l.did_save(&d.path);
+                        }
+                    }
+                    self.status = format!("Saved {}", d.path.display());
+                    // a build file may set another compileSdk: read again at the next lookup
+                    if d.path
+                        .extension()
+                        .is_some_and(|e| e == "gradle" || e == "kts" || e == "toml")
+                    {
+                        self.fetches.forget_compile_sdk();
+                    }
+                }
+                saver::Outcome::DiskChanged(s) => {
+                    if let Some(tab) = tab {
+                        tab.disk_changed = true;
+                    }
+                    self.status = s;
+                }
+                saver::Outcome::Deleted(s) => {
+                    if let Some(tab) = tab {
+                        tab.deleted = true;
+                    }
+                    self.status = s;
+                }
+                saver::Outcome::Failed(s) => self.status = s,
+            }
+        }
+        self.run_after_saves();
+    }
+
+    /// Runs the first action waiting for the saves once they all landed, checked against the
+    /// texts and the repository as they are now, after the action before it ran. One per call:
+    /// the next frame takes the next. A git action waits for the repository's state, worked out
+    /// off this thread; a state moved by the action that ran just before it counts as its own
+    /// (`git add .` then `git commit`), and so do texts it changed (a revert). Order wins over
+    /// speed: an action behind a git action waits until that one ran or was dropped, also when
+    /// it is not a git action itself.
+    fn run_after_saves(&mut self) {
+        if self.saves_pending > 0 {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let Some(front) = self.after_saves.first() else {
+            return;
+        };
+        // a git action that runs moves on those asked for in the state it ran in: theirs are
+        // all in first. Only a git action waits for them.
+        if front.git.is_some()
+            && !self
+                .after_saves
+                .iter_mut()
+                .filter_map(|a| a.git.as_mut())
+                .all(|g| g.asked.poll().is_some())
+        {
+            return; // a frame is asked for when they are in
+        }
+        let a = &mut self.after_saves[0];
+        let mut state = None;
+        if let Some(g) = &mut a.git {
+            let stamp = self.stamp;
+            let now = g
+                .now
+                .get_or_insert_with(|| Stamp::start(&g.root, ctx.clone(), stamp));
+            if now.poll().is_none() {
+                return; // a frame is asked for when it is in
+            }
+            // a git command ran while it was worked out: worked out again
+            if now.moved() {
+                g.now = Some(Stamp::start(&g.root, ctx.clone(), stamp));
+                return;
+            }
+            let now = now.poll().cloned().flatten();
+            let asked = (!g.asked.moved()).then(|| g.asked.poll().cloned().flatten());
+            state = Some((asked, now));
+        }
+        let a = self.after_saves.remove(0);
+        let revs = self.tab_revs();
+        let why = if let Some(p) = text_changed(&a.revs, &revs) {
+            Some(format!("{} changed meanwhile", short_name(p)))
+        } else {
+            match &state {
+                Some((None, _)) => Some("git ran meanwhile".to_string()),
+                Some((Some(None), _) | (_, None)) => Some("git did not answer".to_string()),
+                Some((Some(Some(asked)), Some(now))) if asked != now => {
+                    Some("the branch or the staged files changed meanwhile".to_string())
+                }
+                _ => None,
+            }
+        };
+        match why {
+            Some(why) => {
+                let line = format!("{} did not run: {why}", a.what);
+                self.status = line.clone();
+                self.notice(line);
+            }
+            None => {
+                let root = a.git.as_ref().map(|g| g.root.clone());
+                self.running_after_saves = true;
+                (a.run)(self);
+                self.running_after_saves = false;
+                // texts it changed count as the ones those after it were asked for with; the
+                // files they write that are still not open stay so
+                let left = self.tab_revs();
+                if left != revs {
+                    for b in &mut self.after_saves {
+                        if text_changed(&b.revs, &revs).is_none() {
+                            let closed = b.revs.iter().filter(|(p, was)| {
+                                was.is_none() && !left.iter().any(|(q, ..)| q == p)
+                            });
+                            b.revs = closed
+                                .cloned()
+                                .chain(left.iter().map(|(p, r, _)| (p.clone(), Some(*r))))
+                                .collect();
+                        }
+                    }
+                }
+                // a git action asked for in the state this one ran in is checked against the
+                // state it left
+                if let (Some(root), Some((_, Some(ran_in)))) = (root, state) {
+                    for b in &mut self.after_saves {
+                        if let Some(g) = &mut b.git
+                            && g.root == root
+                            && !g.asked.moved()
+                            && g.asked.poll().is_some_and(|s| s.as_ref() == Some(&ran_in))
+                        {
+                            g.asked = Stamp::start(&root, ctx.clone(), self.stamp);
+                        }
+                    }
+                }
+            }
+        }
+        // one at a time: the next is checked against what this one left
+        if !self.after_saves.is_empty()
+            && let Some(c) = &ctx
+        {
+            c.request_repaint();
+        }
+    }
+
+    /// The open tabs' files, text versions and whether they have unsaved typing. Read after
+    /// [`App::settle`]: a version then changes only when a text does.
+    fn tab_revs(&self) -> Vec<(PathBuf, u64, bool)> {
+        self.tabs
+            .iter()
+            .map(|t| (t.path.clone(), t.rev, t.dirty()))
+            .collect()
+    }
+
+    /// The file of `paths` open with unsaved typing, if one is: an action writing it on disk
+    /// would leave the tab behind, and its next save would take the change away.
+    fn unsaved_tab<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Option<&'a Path> {
+        paths
+            .into_iter()
+            .find(|p| self.tabs.iter().any(|t| t.path == *p && t.dirty()))
+    }
+
+    /// Drops every action waiting for the saves (another project, a branch checked out), with
+    /// `why` in the status bar.
+    pub(super) fn drop_after_saves(&mut self, why: &str) {
+        if self.after_saves.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.after_saves.drain(..).map(|a| a.what).collect();
+        self.status = format!("{} will not run: {why}", names.join(", "));
+        self.notice(self.status.clone());
+    }
+
+    /// Keeps `line` in the status bar until dismissed: one seen already moves to the end with
+    /// its count up, and only the last [`NOTICES_KEPT`] stay: the others are counted.
+    fn notice(&mut self, line: String) {
+        let n = match self.notices.iter().position(|(l, _)| *l == line) {
+            Some(i) => self.notices.remove(i).1 + 1,
+            None => 1,
+        };
+        self.notices.push((line, n));
+        if self.notices.len() > NOTICES_KEPT {
+            self.notices.remove(0);
+            self.notices_older += 1;
+        }
+    }
+
+    /// Waits until the states the waiting git actions were asked for in are in (tests: before
+    /// the repository is changed behind their back).
+    #[cfg(test)]
+    fn wait_asked(&mut self) {
+        for g in self.after_saves.iter_mut().filter_map(|a| a.git.as_mut()) {
+            g.asked.wait();
+        }
+    }
+
+    /// Waits for every save sent so far and applies them, and runs the actions that waited for
+    /// them (tests).
+    #[cfg(test)]
+    fn wait_saves(&mut self) {
+        loop {
+            saver::wait();
+            self.poll_saves();
+            if self.saves_pending > 0 {
+                continue;
+            }
+            if self.after_saves.is_empty() {
+                return;
+            }
+            for g in self.after_saves.iter_mut().filter_map(|a| a.git.as_mut()) {
+                g.asked.wait();
+                if let Some(now) = &mut g.now {
+                    now.wait();
+                }
+            }
         }
     }
 
     fn close_tab(&mut self, i: usize) {
+        // ⌘S then ⌘W: the save on its way decides whether edits are left
+        if let Some(t) = self.tabs.get(i).filter(|t| t.dirty()) {
+            let p = t.path.clone();
+            let again = move |a: &mut App| {
+                if let Some(i) = a.tabs.iter().position(|t| t.path == p) {
+                    a.close_tab(i);
+                }
+            };
+            let what = format!("Close {}", short_name(&t.path));
+            let key = format!("close {}", t.path.display());
+            if !self.settle_saves_keyed(&key, &what, again) {
+                return;
+            }
+        }
         if i < self.tabs.len() {
             // a deleted file's tab closes like Android Studio's: ⌘S would bring the file back
             if self.tabs[i].dirty() && !self.tabs[i].deleted {
@@ -825,6 +1366,14 @@ impl App {
                     "{} has unsaved changes: save (⌘S) or revert first",
                     self.tabs[i].path.display()
                 );
+                return;
+            }
+            // its edits stay in local history, or the tab stays open
+            let t = &self.tabs[i];
+            if t.dirty()
+                && let Err(e) = comfort::record_text(&t.path, t.text.as_bytes())
+            {
+                self.status = comfort::copy_failed(&t.path, &e);
                 return;
             }
             let t = self.tabs.remove(i);
@@ -852,8 +1401,31 @@ impl App {
         }
     }
 
+    /// Drops the active tab's edits; they stay in local history (else they stay in the tab).
     fn revert(&mut self) {
+        // ⌘S then Revert: the save lands first, so it is what the tab goes back to
+        let Some(p) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
+            return;
+        };
+        let what = format!("Revert {}", short_name(&p));
+        let key = format!("revert {}", p.display());
+        let again = move |a: &mut App| {
+            if let Some(i) = a.tabs.iter().position(|t| t.path == p) {
+                let active = std::mem::replace(&mut a.active, i);
+                a.revert();
+                a.active = active;
+            }
+        };
+        if !self.settle_saves_keyed(&key, &what, again) {
+            return;
+        }
         if let Some(t) = self.tabs.get_mut(self.active) {
+            if t.dirty()
+                && let Err(e) = comfort::record_text(&t.path, t.text.as_bytes())
+            {
+                self.status = comfort::copy_failed(&t.path, &e);
+                return;
+            }
             t.text = t.saved.clone();
             t.reanalyse();
         }
@@ -867,6 +1439,8 @@ impl App {
 
     fn goto_definition(&mut self) {
         self.settle(true);
+        self.cancel_lib_jump(); // a jump still waiting for a download is replaced by this one
+        self.goto_pending = None;
         let Some((word, at)) = self.word_at_cursor() else {
             return;
         };
@@ -874,7 +1448,112 @@ impl App {
         if self.goto_android_reference(&word, at) {
             return;
         }
-        let defs = self.index.definitions(&word, &path);
+        if self.wait_for_resolver(&word, at, false) {
+            return;
+        }
+        // what the name means here, from the worker's reading of the file; until that is ready,
+        // the declarations of that name, imported and nearby ones first
+        let defs = match self.resolved_at(at) {
+            Some(crate::resolve::Res::Decls(v)) => v.iter().filter_map(|d| self.decl_hit(d)).collect(),
+            Some(crate::resolve::Res::Local(o)) => {
+                self.open_file(&path, Some(o));
+                return;
+            }
+            // a member of a library or SDK type: its exact declaration there, never a project
+            // declaration that only shares the name
+            Some(crate::resolve::Res::Lib(call)) => {
+                self.goto_lib_call(call, at);
+                return;
+            }
+            _ => self.index.read().definitions(&word, &path),
+        };
+        self.goto_defs(word, path, at, defs);
+    }
+
+    /// A waiting Go to declaration (or Find usages): run with the resolver's answer for its one
+    /// name; dropped when the cursor, the file or its text changed, or a newer question came.
+    fn poll_goto_pending(&mut self, ctx: &egui::Context) {
+        let Some((path, rev, at, refs, rx)) = self.goto_pending.take() else {
+            return;
+        };
+        let here = self.tabs.get(self.active).is_some_and(|t| {
+            t.path == path && t.rev == rev && word_bounds(&t.text, t.cursor).0 == at
+        });
+        if !here {
+            // the file, its text or the cursor changed: the answer is for something else
+            if self.status.starts_with("Reading `") {
+                self.status.clear();
+            }
+            return;
+        }
+        match rx.try_recv() {
+            Ok(res) => {
+                // run it with this answer (it does not ask again)
+                self.one_res = Some((path, rev, at, res));
+                if refs {
+                    self.find_references(ctx);
+                } else {
+                    self.goto_definition();
+                }
+                self.one_res = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.goto_pending = Some((path, rev, at, refs, rx));
+            }
+            // a newer question replaced it, or the project closed
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if self.status.starts_with("Reading `") {
+                    self.status.clear();
+                }
+            }
+        }
+    }
+
+    /// A member name (`x.name`) in a project source the resolver has not read in this version
+    /// yet: the name alone could be any class's member (a project function of the same name), so
+    /// the resolver answers for this one name first (it does not wait for the file's whole pass).
+    /// True when the jump (or Find usages) waits for that answer. A read file, a read-only one
+    /// or a name without a `.` before it goes on at once.
+    fn wait_for_resolver(&mut self, word: &str, at: usize, refs: bool) -> bool {
+        let Some(t) = self.tabs.get(self.active) else {
+            return false;
+        };
+        let read = self.xref.for_file(&t.path, t.rev).is_some()
+            || self.one_res.as_ref().is_some_and(|(p, r, a, _)| *p == t.path && *r == t.rev && *a == at);
+        let resolved_here = !t.readonly
+            && t.path
+                .extension()
+                .is_some_and(|e| e == "kt" || e == "java" || e == "kts")
+            && self.project.as_ref().is_some_and(|p| p.files.contains(&t.path));
+        if read || !resolved_here || at == 0 || !t.text[..at].trim_end().ends_with('.') {
+            return false;
+        }
+        let (path, rev) = (t.path.clone(), t.rev);
+        let open: HashMap<PathBuf, std::sync::Arc<str>> = self
+            .tabs
+            .iter()
+            .map(|t| (t.path.clone(), std::sync::Arc::from(t.text.as_str())))
+            .collect();
+        let (tx, rx) = channel();
+        self.xref.resolve_one(path.clone(), open, at, move |res| {
+            let _ = tx.send(res);
+        });
+        self.goto_pending = Some((path, rev, at, refs, rx));
+        self.status = format!("Reading `{word}`…");
+        true
+    }
+
+    /// The declarations of `word` by name (imported and nearby ones first): for a call through a
+    /// project class's library supertype that the library does not declare (a project or standard
+    /// library function).
+    pub(super) fn goto_named(&mut self, word: String, path: PathBuf, at: usize) {
+        let defs = self.index.read().definitions(&word, &path);
+        self.goto_defs(word, path, at, defs);
+    }
+
+    /// Opens `defs` for `word` at `at` of `path`: one opens, several go to the picker, none looks in
+    /// the libraries; on the declaration itself, its usages.
+    fn goto_defs(&mut self, word: String, path: PathBuf, at: usize, defs: Vec<Hit>) {
         // ⌘-click on the declaration itself lists where it is used, like Android Studio
         if defs.iter().any(|d| d.path == path && d.offset == at)
             && let Some(ctx) = self.ctx.clone()
@@ -933,18 +1612,207 @@ impl App {
             self.status = "Put the cursor on a name to find its references".into();
             return;
         };
+        self.goto_pending = None;
+        // the last edit goes to the resolver now (it may be what this search waits for)
+        self.settle(true);
+        if self.wait_for_resolver(&word, at, true) {
+            return;
+        }
         self.found_title = format!("References to `{word}`");
         self.bottom = Bottom::Find;
         self.lsp_found = None;
         // The project search always runs: kotlin-lsp answers empty or with one file while it
         // still imports a big Gradle project. Its answer is merged in when it comes.
-        let target = self.usage_target(at);
-        self.search_project(word, true, target, ctx);
+        // a newer search: an older library search stops and no longer runs again after a
+        // download
+        self.fetches.usages_again = None;
+        self.lib_usages_note = None;
+        self.fetches
+            .usages_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.resolved_at(at) {
+            // a library member: the same library call elsewhere, and its source fetched for the
+            // declaration (as Go to declaration does); a name only taken for an inherited one
+            // (it may be the project's) is searched by name like before
+            Some(crate::resolve::Res::Lib(call)) if !call.fallback => {
+                self.found_title =
+                    format!("References to `{}.{}` (library)", call.class, call.member);
+                self.search_lib_usages(call.clone(), ctx);
+                self.fetch_lib_source(call);
+            }
+            _ => match self.ref_targets(at) {
+                t if !t.is_empty() => self.search_usages(word, t, ctx),
+                _ => {
+                    let target = self.usage_target(at);
+                    self.search_project(word, true, target, ctx);
+                }
+            },
+        }
         if let Some(l) = self.lsp.as_mut().filter(|l| l.ready) {
             let t = &self.tabs[self.active];
             let (line, col) = lsp::position(&t.text, at);
             l.references(&t.path, line, col);
         }
+    }
+
+    /// What the name at byte `at` of the active file means, when the worker's pass over this
+    /// version of the file is done.
+    fn resolved_at(&self, at: usize) -> Option<crate::resolve::Res> {
+        let t = self.tabs.get(self.active)?;
+        if let Some((p, rev, a, res)) = &self.one_res
+            && *p == t.path
+            && *rev == t.rev
+            && *a == at
+        {
+            return Some(res.clone());
+        }
+        self.xref.for_file(&t.path, t.rev)?.at(at).cloned()
+    }
+
+    /// The one declaration the name at `at` means, when that is known.
+    fn ref_target(&self, at: usize) -> Option<crate::resolve::DeclRef> {
+        match self.resolved_at(at)? {
+            crate::resolve::Res::Decls(v) if v.len() == 1 => v.into_iter().next(),
+            _ => None,
+        }
+    }
+
+    /// What Find References searches for at `at`: the one declaration the name means, or both
+    /// accessors of a Java property that one use calls (`x.foo++`: its getter and its setter);
+    /// none when that is not known.
+    fn ref_targets(&self, at: usize) -> Vec<crate::resolve::DeclRef> {
+        use crate::accessors::{Role, java_role};
+        match self.resolved_at(at) {
+            Some(crate::resolve::Res::Decls(v)) if v.len() == 1 => v,
+            // (the getter and the setter may be declared in two files: a class and its parent)
+            Some(crate::resolve::Res::Decls(v)) if v.len() == 2 => {
+                let index = self.index.read();
+                let role = |d: &crate::resolve::DeclRef| {
+                    let f = index.files.get(&d.0)?;
+                    let x = f.decls.iter().find(|x| x.offset == d.1)?;
+                    java_role(&x.name).map(|(r, _)| r == Role::Set)
+                };
+                if role(&v[0]).zip(role(&v[1])).is_some_and(|(a, b)| a != b) {
+                    v
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A declaration as a search hit (name, signature, place).
+    fn decl_hit(&self, d: &crate::resolve::DeclRef) -> Option<Hit> {
+        let index = self.index.read();
+        let f = index.files.get(&d.0)?;
+        let x = f.decls.iter().find(|x| x.offset == d.1)?;
+        Some(Hit {
+            name: x.name.clone(),
+            detail: index::describe(f, x),
+            path: d.0.clone(),
+            offset: d.1,
+            score: 0,
+        })
+    }
+
+    /// Find References of one declaration, on the worker: the places that mean it, plus layouts
+    /// and the manifest for a class.
+    fn search_usages(
+        &mut self,
+        word: String,
+        targets: Vec<crate::resolve::DeclRef>,
+        ctx: &egui::Context,
+    ) {
+        self.fetches.usages_again = None;
+        self.lib_usages_note = None;
+        let Some(p) = &self.project else { return };
+        let root = p.root.clone();
+        let is_type = self
+            .index
+            .read()
+            .files
+            .get(&targets[0].0)
+            .and_then(|f| f.decls.iter().find(|d| d.offset == targets[0].1))
+            .is_some_and(|d| d.kind.is_type());
+        let other: Vec<PathBuf> = if is_type {
+            p.files.iter().filter(|f| !is_code(f)).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let open: HashMap<PathBuf, std::sync::Arc<str>> = self
+            .tabs
+            .iter()
+            .map(|t| (t.path.clone(), std::sync::Arc::from(t.text.as_str())))
+            .collect();
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        self.status = match self.xref.words.status() {
+            Some(why) => format!("Searching for `{word}` ({why})…"),
+            None => format!("Searching for `{word}`…"),
+        };
+        self.xref
+            .find_usages_of("find", targets, open, root, move |mut found| {
+                // layouts and the manifest name classes
+                for f in other {
+                    let Ok(text) = std::fs::read_to_string(&f) else { continue };
+                    if !text.contains(&word) {
+                        continue;
+                    }
+                    found.extend(
+                        text.match_indices(&word)
+                            .map(|(o, _)| o)
+                            .filter(|&o| word_bounds(&text, o) == (o, o + word.len()))
+                            .map(|o| found_line(&f, &text, o)),
+                    );
+                }
+                let _ = tx.send(found);
+                c.request_repaint();
+            });
+        self.find_rx = Some(rx);
+        self.bottom = Bottom::Find;
+    }
+
+    /// Find references of a library member: the calls the worker reads as the same member, kept
+    /// when they lead to the same declaration ([`libsrc_ui::exact_usages`]). While the
+    /// declaration's source is missing the list is approximate (the status says so); it is made
+    /// again when a download ends.
+    pub(super) fn search_lib_usages(&mut self, call: crate::resolve::LibCall, ctx: &egui::Context) {
+        let Some(p) = &self.project else { return };
+        let root = p.root.clone();
+        let open: HashMap<PathBuf, std::sync::Arc<str>> = self
+            .tabs
+            .iter()
+            .map(|t| (t.path.clone(), std::sync::Arc::from(t.text.as_str())))
+            .collect();
+        let Some(base) = self.lookup_base() else { return };
+        // the same imports as Go to declaration reads
+        let imports = self.active_imports();
+        let package = self.active_package();
+        let (tx, rx) = channel();
+        let (note_tx, note_rx) = channel();
+        let c = ctx.clone();
+        self.status = format!("Searching for `{}.{}`…", call.class, call.member);
+        let target = call.clone();
+        // a newer search makes this one stop
+        let generation = self.fetches.usages_gen.clone();
+        let mine = generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.xref.find_lib_usages("find", call.clone(), open, root, move |cands| {
+            // the lookups read sources: on their own thread, not the code insight worker
+            std::thread::spawn(move || {
+                let stale = || generation.load(std::sync::atomic::Ordering::Relaxed) != mine;
+                if let Some((found, state)) =
+                    libsrc_ui::exact_usages(base, target, imports, package, cands, stale)
+                {
+                    let _ = note_tx.send(state);
+                    let _ = tx.send(found);
+                }
+                c.request_repaint();
+            });
+        });
+        self.find_rx = Some(rx);
+        self.lib_usages_note = Some((call, Instant::now(), note_rx));
+        self.bottom = Bottom::Find;
     }
 
     /// Searches every project file (open tabs use their unsaved text) in the background.
@@ -962,7 +1830,7 @@ impl App {
             .find(|d| d.offset == a && d.name == word)
         {
             return Some(crate::usage::Target::new(
-                &self.index,
+                &self.index.read(),
                 &t.path,
                 &t.syms,
                 d,
@@ -970,16 +1838,16 @@ impl App {
             ));
         }
         // from a use: the one declaration this place can mean
-        let mut fits = self
-            .index
+        let index = self.index.read();
+        let mut fits = index
             .definitions(word, &t.path)
             .into_iter()
             .take(12)
             .filter_map(|h| {
-                let f = self.index.files.get(&h.path)?;
+                let f = index.files.get(&h.path)?;
                 let d = f.decls.iter().find(|d| d.offset == h.offset)?;
                 let text = self.current_text(&h.path)?;
-                Some(crate::usage::Target::new(&self.index, &h.path, f, d, &text))
+                Some(crate::usage::Target::new(&index, &h.path, f, d, &text))
             })
             .filter(|target| target.is_use(&t.path, &t.text, &t.syms, a));
         let one = fits.next()?;
@@ -1003,9 +1871,12 @@ impl App {
         let (tx, rx) = channel();
         let c = ctx.clone();
         self.status = format!("Searching for `{word}`…");
-        std::thread::spawn(move || {
+        self.xref.submit("find", move |_, stale| {
             let mut out = Vec::new();
             for f in files {
+                if stale() {
+                    return;
+                }
                 let Some(text) = open
                     .get(&f)
                     .cloned()
@@ -1154,6 +2025,9 @@ impl App {
 
     /// Runs a Gradle task; `serial` makes install tasks target that device.
     fn run_gradle_on(&mut self, task: String, serial: Option<&str>, ctx: &egui::Context) {
+        if self.refuse_during_checkout() {
+            return;
+        }
         let Some(p) = &self.project else { return };
         if let Some(r) = self.gradle.as_mut() {
             r.stop();
@@ -1174,6 +2048,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_previews(ctx);
+        self.poll_goto_pending(ctx);
         if let Some(rx) = &self.indexing
             && let Ok((project, index, branch, tree, res)) = rx.try_recv()
         {
@@ -1191,14 +2066,22 @@ impl App {
             self.outputs_gen += 1;
             self.stability_rx = None;
         }
-        if let Some(rx) = &self.find_rx
-            && let Ok(f) = rx.try_recv()
-        {
-            self.status = format!("{} matches", f.len());
-            self.found = f;
-            self.find_rx = None;
-            if let Some(l) = self.lsp_found.take() {
-                self.merge_found(l);
+        if let Some(rx) = &self.find_rx {
+            match rx.try_recv() {
+                Ok(f) => {
+                    self.status = format!("{} matches", f.len());
+                    self.found = f;
+                    self.find_rx = None;
+                    if let Some(l) = self.lsp_found.take() {
+                        self.merge_found(l);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                // the worker's search failed (it logged why): say so instead of searching forever
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Search failed: internal error".into();
+                    self.find_rx = None;
+                }
             }
         }
         self.poll_tests();
@@ -1328,10 +2211,38 @@ impl App {
 
     // ---------- keyboard ----------
 
+    /// The docked diff panel is open and drawn (focus mode and the start screen hide it).
+    pub(super) fn panel_on_screen(&self) -> bool {
+        self.has_diff() && !self.panels_hidden()
+    }
+
+    /// Focus mode, or no project yet: the side panels are not drawn.
+    fn panels_hidden(&self) -> bool {
+        self.focus || (self.project.is_none() && self.indexing.is_none())
+    }
+
+    /// The Next / Previous change shortcuts as text (made once per keymap, not every frame).
+    pub(super) fn change_keys(&mut self) -> [String; 2] {
+        if self.jump_keys.as_ref().is_none_or(|(k, _)| *k != self.keymap) {
+            let t = [
+                keymap::text(self.keymap, Action::NextChange),
+                keymap::text(self.keymap, Action::PrevChange),
+            ];
+            self.jump_keys = Some((self.keymap, t));
+        }
+        self.jump_keys.as_ref().map(|(_, t)| t.clone()).unwrap_or_default()
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         for (action, chord) in keymap::bindings(self.keymap) {
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
                 self.run(action, ctx);
+            }
+        }
+        // Cmd+Shift+[ / ] may arrive as { / } (the shifted key): the same jumps
+        for (fwd, k) in [(true, egui::Key::CloseCurlyBracket), (false, egui::Key::OpenCurlyBracket)] {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, k)) {
+                self.jump_change(fwd);
             }
         }
         let open = |kind| {
@@ -1383,7 +2294,7 @@ impl App {
                 continue;
             }
             t.reanalyse();
-            self.index.update(&t.path, &t.text);
+            self.index.put(t.path.clone(), t.syms.clone());
             if let Some(l) = self.lsp.as_mut() {
                 l.did_change(&t.path, &t.text);
             }
@@ -1393,6 +2304,12 @@ impl App {
     /// The path of the open file and the declaration around the cursor, like Android Studio's
     /// navigation bar: `app › src › … › UserCard.kt › UserCard`. Click a declaration to jump to it.
     fn breadcrumb(&mut self, ui: &mut Ui) -> egui::Id {
+        // while the docked diff panel is on screen the keys move through it, not this tab
+        let jump_keys = if self.panel_on_screen() {
+            [String::new(), String::new()]
+        } else {
+            self.change_keys()
+        };
         let Some(t) = self.tabs.get(self.active) else {
             return ui.next_auto_id();
         };
@@ -1425,6 +2342,9 @@ impl App {
             .filter(|d| d.body.as_ref().is_some_and(|b| b.contains(&t.cursor)))
             .collect();
         let mut jump = None;
+        let mut diff_ctl = None;
+        let blocked = self.diff_blocked();
+        let shortcut = keymap::text(self.keymap, Action::ToggleDiff);
         let r = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for d in inside.iter().filter_map(|d| d.container.as_ref()).take(1) {
@@ -1439,17 +2359,32 @@ impl App {
                     jump = Some(d.offset);
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                diff_ctl = diff_view::controls(
+                    ui,
+                    &t.diff,
+                    blocked,
+                    &shortcut,
+                    [&jump_keys[0], &jump_keys[1]],
+                );
+            });
             label.id
         });
         if let Some(o) = jump {
             let p = t.path.clone();
             self.open_file(&p, Some(o));
         }
+        if let Some(c) = diff_ctl {
+            self.diff_ctl(c);
+        }
         r.inner
     }
 
     /// Puts one uncommitted change back to its HEAD lines (the click on a change bar).
     fn revert_hunk(&mut self, h: &crate::git::Hunk) {
+        if self.refuse_during_checkout() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -1468,6 +2403,24 @@ impl App {
 
     /// Runs one command, from a shortcut or a menu.
     fn run(&mut self, action: Action, ctx: &egui::Context) {
+        // commands that change files or start a build wait for a running checkout
+        let edits = matches!(
+            action,
+            Action::Complete
+                | Action::Rename
+                | Action::ExtractVariable
+                | Action::OptimizeImports
+                | Action::ToggleComment
+                | Action::DeleteLine
+                | Action::DuplicateLine
+                | Action::MoveLineUp
+                | Action::MoveLineDown
+                | Action::QuickFix
+                | Action::NewFile
+        );
+        if edits && self.refuse_during_checkout() {
+            return;
+        }
         self.settle(true);
         let open = |kind| {
             Some(Search {
@@ -1541,6 +2494,9 @@ impl App {
                 self.deep_link = Some(self.res.links.first().cloned().unwrap_or_default())
             }
             Action::NewFile => self.new_file(None),
+            Action::ToggleDiff => self.toggle_diff(),
+            Action::NextChange => self.jump_change(true),
+            Action::PrevChange => self.jump_change(false),
         }
     }
 
@@ -1575,7 +2531,7 @@ impl App {
         t.caret = Some(cursor.min(t.text.len()));
         t.reanalyse();
         let (path, text) = (t.path.clone(), t.text.clone());
-        self.index.update(&path, &text);
+        self.index.put(path.clone(), t.syms.clone());
         if let Some(l) = self.lsp.as_mut() {
             l.did_change(&path, &text);
         }
@@ -1835,14 +2791,14 @@ impl App {
         };
         match kind {
             SearchKind::Class => {
-                let mut v = self.index.search(q, true, 60);
+                let mut v = self.index.read().search(q, true, 60);
                 v.extend(self.lib_hits(q, true, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
             }
             SearchKind::Symbol => {
-                let mut v = self.index.search(q, false, 60);
+                let mut v = self.index.read().search(q, false, 60);
                 v.extend(self.lib_hits(q, false, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
@@ -1851,7 +2807,7 @@ impl App {
             SearchKind::File => files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), 60),
             SearchKind::Recent => files(q, &mut self.recent.iter(), 60),
             SearchKind::Everywhere => {
-                let mut v = self.index.search(q, false, 30);
+                let mut v = self.index.read().search(q, false, 30);
                 v.extend(self.lib_hits(q, false, 10));
                 v.extend(files(
                     q,
@@ -1982,7 +2938,7 @@ impl App {
                     .on_hover_text(format!("{b}\nShow this branch's changes"))
                     .clicked()
                 {
-                    self.right = Right::PullRequest;
+                    self.right = Right::Changes;
                     self.show_right = true;
                     self.focus = false;
                 }
@@ -2125,6 +3081,39 @@ impl App {
                     );
             }
             ui.label(RichText::new(&self.status).color(weak));
+            // why actions that waited for a save did not run, until dismissed: newest first,
+            // the button before them so a long row never pushes it out of the window
+            if !self.notices.is_empty() && ui.small_button("Dismiss").clicked() {
+                self.notices.clear();
+                self.notices_older = 0;
+            }
+            for (n, times) in self.notices.iter().rev() {
+                let n = if *times > 1 {
+                    format!("{n} (×{times})")
+                } else {
+                    n.clone()
+                };
+                ui.label(RichText::new(n).color(WARN));
+            }
+            if self.notices_older > 0 {
+                ui.label(RichText::new(format!("+{} older", self.notices_older)).color(WARN));
+            }
+            // actions waiting for a save on its way, each with a way out
+            let mut cancel = None;
+            for a in &self.after_saves {
+                ui.label(RichText::new(format!("Waiting for save: {}", a.what)).color(WARN))
+                    .on_hover_text(&a.key);
+                if ui
+                    .small_button(format!("Cancel {}", a.what))
+                    .on_hover_text("Do not run it when the save is done")
+                    .clicked()
+                {
+                    cancel = Some(a.key.clone());
+                }
+            }
+            if let Some(key) = cancel {
+                self.cancel_after_saves(&key);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 if let Some(t) = self.tabs.get(self.active) {
@@ -2148,7 +3137,7 @@ impl App {
                 };
                 if self.indexing.is_none() {
                     ui.label(
-                        RichText::new(format!("{} symbols", self.index.symbol_count())).color(weak),
+                        RichText::new(format!("{} symbols", self.index.read().symbol_count())).color(weak),
                     );
                 }
             });
@@ -2258,11 +3247,14 @@ impl App {
         let active = self.tabs.get(self.active).map(|t| t.path.clone());
         let locate = self.locate.as_ref().map(|(f, _)| f.clone());
         let new_in = std::cell::Cell::new(None);
+        // the guard borrows a handle, not `self`; it ends with the tree, before files open
+        let shared = self.index.clone();
+        let index = shared.read();
         let sel = tree::Sel {
             active: active.as_deref(),
             locate: locate.as_deref(),
             status: &status,
-            syms: &self.index.files,
+            syms: &index.files,
             new_in: &new_in,
         };
         let root = self.root();
@@ -2292,7 +3284,7 @@ impl App {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let (icon, tint) = assist::kind_icon(f, self.index.files.get(f));
+                    let (icon, tint) = assist::kind_icon(f, index.files.get(f).map(|s| &**s));
                     let mut job = egui::text::LayoutJob::default();
                     let fmt = |color| egui::TextFormat {
                         font_id: FontId::proportional(13.0),
@@ -2311,6 +3303,7 @@ impl App {
                     }
                 }
             });
+        drop(index);
         // the folders open with an animation, so keep scrolling to the file until it ends
         if let Some((_, frames)) = &mut self.locate {
             *frames = frames.saturating_sub(1);
@@ -2422,6 +3415,7 @@ impl App {
                         if clicked {
                             self.active = i;
                             self.completion = None;
+                            self.fetches.cancel(); // a library jump still waiting is dropped
                         }
                         if closed {
                             close = Some(i);
@@ -2484,6 +3478,8 @@ impl App {
 
         let font = FontId::monospace(crate::theme::font_size());
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        // a running checkout may rewrite the file: no edits until it ends
+        let locked = self.checkout_busy();
         let tab = &mut self.tabs[self.active];
         let id = egui::Id::unique(("editor", &tab.path));
         let mut marks: Vec<(std::ops::Range<usize>, Color32)> = tab
@@ -2599,9 +3595,21 @@ impl App {
         lens_lines.sort_unstable();
         lens_lines.dedup();
         let lens_h = gutter::lens_height(row_h);
-        let lens_key = lens_lines
-            .iter()
-            .fold(0x51u64, |h, l| h.rotate_left(5) ^ *l as u64);
+        // Diff on: the older version beside the editor, its removed lines as room in the editor
+        let diff = tab.diff.on.then(|| tab.diff.view.clone()).flatten();
+        let diff_scroll = tab.diff.scroll;
+        let flash = tab.diff.flash_now();
+        if flash.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let mut room: Vec<(usize, f32)> = lens_lines.iter().map(|&l| (l, lens_h)).collect();
+        if let Some(v) = &diff {
+            room.extend(v.room.iter().map(|&(l, n)| (l, n as f32 * row_h)));
+            room.sort_by_key(|(l, _)| *l);
+        }
+        let room_key = room.iter().fold(0x51u64, |h, (l, r)| {
+            h.rotate_left(5) ^ *l as u64 ^ (u64::from(r.to_bits()) << 32)
+        });
         let mut open_commit: Option<String> = None;
         let Tab {
             text,
@@ -2650,13 +3658,13 @@ impl App {
             let Some(c) = cache.as_mut() else {
                 return ui.fonts_mut(|f| f.layout_job(Default::default()));
             };
-            if lens_lines.is_empty() {
+            if room.is_empty() {
                 return c.galley.clone();
             }
-            // room for the link rows, made again only when the text or the rows change
-            let k = c.key ^ lens_key;
+            // room for the link rows and diff spacers, made again only when the text or rows change
+            let k = c.key ^ room_key;
             if c.shown.as_ref().is_none_or(|(sk, _)| *sk != k) {
-                let g = gutter::with_lens_room(&c.galley, &lens_lines, lens_h);
+                let g = gutter::with_room(&c.galley, &room);
                 c.shown = Some((k, std::sync::Arc::new(g)));
             }
             c.shown.as_ref().map(|(_, g)| g.clone()).expect("set above")
@@ -2665,10 +3673,29 @@ impl App {
         let mut hover_word: Option<HoverWord> = None;
         let mut cmd_click = false;
         let mut popup_pos = None;
-        egui::ScrollArea::both()
+        // Diff on: the older version in the left half, the editor in the right half
+        let split = diff.as_ref().map(|_| {
+            let full = ui.available_rect_before_wrap();
+            let half = (full.width() / 2.0).floor();
+            (full, full.with_max_x(full.left() + half))
+        });
+        // the left column scrolls the editor (both sides move together)
+        let wheel = split
+            .filter(|(_, left)| ui.rect_contains_pointer(*left))
+            .map(|_| ui.input(|i| i.smooth_scroll_delta))
+            .filter(|d| *d != egui::Vec2::ZERO);
+        let mut right_ui = split.map(|(full, left)| {
+            ui.new_child(egui::UiBuilder::new().max_rect(full.with_min_x(left.right() + 1.0)))
+        });
+        let host: &mut Ui = match right_ui.as_mut() {
+            Some(r) => r,
+            None => &mut *ui,
+        };
+        let mut placed: Option<(std::sync::Arc<egui::Galley>, egui::Pos2)> = None;
+        let scrolled = diff_view::follow_wheel(egui::ScrollArea::both(), wheel, diff_scroll)
             .id_salt(id)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show(host, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let blame_rect = show_column.then(|| {
@@ -2684,8 +3711,10 @@ impl App {
                     );
                     // filled in after layout, so it sits under the text
                     let line_bg = ui.painter().add(egui::Shape::Noop);
-                    // library sources: a read-only copy keeps selection and navigation, drops edits
-                    let ro_copy = readonly.then(|| text.clone());
+                    let diff_bg = ui.painter().add(egui::Shape::Noop);
+                    // library sources (and any file while a checkout runs): a read-only copy keeps
+                    // selection and navigation, drops edits
+                    let ro_copy = (*readonly || locked).then(|| text.clone());
                     let mut ro_str: &str = ro_copy.as_deref().unwrap_or("");
                     let buffer: &mut dyn egui::TextBuffer = if ro_copy.is_some() {
                         &mut ro_str
@@ -2775,6 +3804,24 @@ impl App {
                         &font,
                         theme,
                     );
+                    if let Some(v) = &diff {
+                        let at = diff_view::Placed {
+                            galley: &out.galley,
+                            pos: out.galley_pos,
+                            row_h,
+                            lens: &lens_lines,
+                            lens_h,
+                        };
+                        let shapes = diff_view::new_side(
+                            v,
+                            &at,
+                            gutter.right(),
+                            ui.clip_rect(),
+                            flash.as_ref(),
+                        );
+                        ui.painter().set(diff_bg, egui::Shape::Vec(shapes));
+                        placed = Some((out.galley.clone(), out.galley_pos));
+                    }
                     let aids = ScopeView {
                         text,
                         galley: &out.galley,
@@ -2921,6 +3968,31 @@ impl App {
                     }
                 });
             });
+        if let Some((full, left)) = split {
+            ui.advance_cursor_after_rect(full);
+            if let (Some(v), Some((galley, pos))) = (&diff, &placed) {
+                let at = diff_view::Placed {
+                    galley,
+                    pos: *pos,
+                    row_h,
+                    lens: &lens_lines,
+                    lens_h,
+                };
+                diff_view::paint_old(
+                    ui,
+                    left,
+                    v,
+                    &at,
+                    scrolled.state.clamped_offset().x,
+                    &font,
+                    flash.as_ref(),
+                );
+            }
+            let line = egui::Stroke::new(1.0, crate::theme::t().border);
+            ui.painter().vline(left.right() + 0.5, full.y_range(), line);
+        }
+        tab.diff.scroll = scrolled.state.clamped_offset();
+        tab.diff.left = split.map(|(_, left)| left);
         let path = tab.path.clone();
         if changed {
             // analysis, the index and kotlin-lsp catch up after a typing pause (see `settle`)
@@ -2967,8 +4039,8 @@ impl App {
         let mut items: Vec<Item> = Vec::new();
         if !after_dot {
             let imported: Vec<&str> = t.syms.imports.iter().map(|s| &**s).collect();
-            for h in self.index.complete(prefix, 40) {
-                let fq = self.index.import_for(&h.name);
+            for h in self.index.read().complete(prefix, 40) {
+                let fq = self.index.read().import_for(&h.name);
                 let pkg = fq
                     .as_deref()
                     .and_then(|f| f.rsplit_once('.'))
@@ -3070,6 +4142,10 @@ impl App {
     }
 
     fn accept_completion(&mut self) {
+        if self.refuse_during_checkout() {
+            self.completion = None;
+            return;
+        }
         self.settle(true);
         let Some(c) = self.completion.take() else {
             return;
@@ -3096,7 +4172,8 @@ impl App {
         t.goto = Some(cursor);
         t.reanalyse();
         let path = t.path.clone();
-        self.index.update(&path, &self.tabs[self.active].text);
+        self.index
+            .put(path.clone(), self.tabs[self.active].syms.clone());
         if let Some(l) = self.lsp.as_mut() {
             l.did_change(&path, &self.tabs[self.active].text);
         }
@@ -3393,12 +4470,12 @@ impl App {
                 let key = (
                     tab.path.clone(),
                     tab.rev,
-                    self.index.generation,
+                    self.index.read().generation,
                     self.outputs_gen,
                     d.name.clone(),
                 );
                 if self.compose_view.as_ref().is_none_or(|v| v.key != key) {
-                    let is_ui = |n: &str| compose::is_ui_call(n, &self.index, &self.libs);
+                    let is_ui = |n: &str| compose::is_ui_call(n, &self.index.read(), &self.libs);
                     self.compose_view = Some(ComposeView {
                         key,
                         tree: compose::tree(&tab.text, d, &is_ui),
@@ -3552,7 +4629,14 @@ impl App {
                 self.previews.zoom = None;
             }
         }
-        if render && let Some(r) = render_req {
+        // during a checkout the status says to wait
+        if render
+            && !self.refuse_during_checkout()
+            && let Some(mut r) = render_req
+        {
+            if let Some(p) = r.project.as_mut() {
+                p.changed = std::mem::take(&mut self.previews.saved);
+            }
             let ctx = ui.ctx().clone();
             self.previews.busy = true;
             self.previews.progress = None;
@@ -3567,11 +4651,15 @@ impl App {
     fn poll_previews(&mut self, ctx: &egui::Context) {
         // by itself: a file with previews that was just opened or saved (no unsaved edits) is drawn
         if let Some(tab) = self.tabs.get(self.active)
+            && !self.checkout_busy() // the files may change under the worker
             && tab.text == tab.saved
-            && let Some(r) = preview_request(tab, self.project.as_ref())
+            && let Some(mut r) = preview_request(tab, self.project.as_ref())
         {
             let key = (tab.path.clone(), hash(&tab.saved));
             if self.previews.sent.as_ref() != Some(&key) {
+                if let Some(p) = r.project.as_mut() {
+                    p.changed = std::mem::take(&mut self.previews.saved);
+                }
                 self.previews.sent = Some(key);
                 self.previews.busy = true;
                 self.previews.progress = None;
@@ -3583,24 +4671,28 @@ impl App {
         let p = &mut self.previews;
         while let Some(e) = p.client.as_ref().and_then(crate::preview::Client::poll) {
             match e {
-                crate::preview::Event::Status(s, progress) => {
+                crate::preview::Event::Status(_, s, progress) => {
                     p.busy = !s.starts_with("Skipped");
                     p.note = s;
                     p.progress = progress;
                 }
-                crate::preview::Event::Failed { file, error } => {
+                // a request this window replaced: the newer one answers
+                crate::preview::Event::Skipped { .. } => {}
+                crate::preview::Event::Failed { file, error, .. } => {
                     p.busy = false;
                     p.note = String::new();
                     p.cards = vec![("Could not draw the previews".into(), Err(error))];
                     p.file = Some(file);
                 }
-                crate::preview::Event::Done { file, cards } => {
+                crate::preview::Event::Done { file, cards, .. } => {
                     p.busy = false;
                     p.note = String::new();
                     p.cards = cards
                         .into_iter()
                         .map(|(name, pic)| {
-                            let tex = pic.map(|img| ctx.load_texture(format!("preview:{name}"), img, Default::default()));
+                            let tex = pic
+                                .and_then(|p| p.image.ok_or_else(|| "no pixels".to_string()))
+                                .map(|img| ctx.load_texture(format!("preview:{name}"), img, Default::default()));
                             (name, tex)
                         })
                         .collect();
@@ -3831,10 +4923,25 @@ impl App {
                         usage_filter::bar(ui, &mut self.settings, self.found.len() - shown.len());
                     });
                 }
+                let rows = usage_filter::rows(&self.found, &shown);
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
-                    .show_rows(ui, row_h, shown.len(), |ui, range| {
-                        for f in shown[range].iter().map(|&i| &self.found[i]) {
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for row in &rows[range] {
+                            let i = match row {
+                                usage_filter::Row::Line(i) => *i,
+                                usage_filter::Row::Group(title, n) => {
+                                    fixed_row(ui, row_h, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{title} ({n})"))
+                                                .strong()
+                                                .color(crate::theme::t().weak),
+                                        )
+                                    });
+                                    continue;
+                                }
+                            };
+                            let f = &self.found[i];
                             let rel = f
                                 .path
                                 .strip_prefix(&root)
@@ -3869,28 +4976,111 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        // a checkout still switching files stops first (it would go on after the window)
+        let stopped = self.stop_checkouts();
+        for n in &stopped {
+            eprintln!("droid-lite: Check out of #{n} was stopped");
+        }
         self.save_session(true);
-        if self.settings.autosave {
+        // after a stopped checkout the tree may be half switched: nothing is written over it
+        if self.settings.autosave && stopped.is_empty() {
             self.autosave();
         }
+        // a save stuck on a slow disk does not hold the quit: its tab is still unsaved below
+        let wait = if self.quit_now {
+            std::time::Duration::ZERO
+        } else {
+            SAVE_WAIT_ON_QUIT
+        };
+        if !saver::wait_for(wait) {
+            eprintln!("droid-lite: a save was still running at quit; its tab's text is kept");
+        }
+        self.poll_saves();
+        // a forced quit never loses typing: what is still unsaved goes to local history, else to
+        // the unsaved folder (and the log)
+        let failed = self.keep_copies(&self.unsaved_tabs());
+        self.backups_kept(&failed);
+        // every plugin list, view, run and watch (and tools they left running) is killed now
+        // (their Drop), not left to threads that end with the app
+        self.tests = Default::default();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut watch = Watchdog::start();
         watch.stage("background results", || self.poll(&ctx));
+        self.poll_saves();
         watch.stage("disk changes", || self.poll_disk(&ctx));
         watch.stage("analysis", || self.settle(false));
         watch.stage("git blame", || self.poll_git(&ctx));
+        self.poll_diff(&ctx);
+        self.finish_land();
+        // index changes an edit queued while the worker was reading go in now
+        if !self.index.flush() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(10));
+        }
+        // a file a failed change took out is read again from disk, on the worker
+        if self.index.rescan_due() {
+            self.xref.submit("rescan", |s, _| s.rescan());
+        } else if let Some(wait) = self.index.repair_wait() {
+            ui.ctx().request_repaint_after(wait);
+        }
         self.poll_usages();
         self.poll_logcat(&ctx);
         self.poll_launch();
         self.poll_capture(&ctx);
         self.rescan_resources(&ctx);
         self.poll_libs();
-        self.refresh_changes(&ctx); // git status for tree colours, not only the Pull request tab
+        self.poll_fetches();
+        if let Some((call, started, rx)) = &self.lib_usages_note
+            && let Ok(state) = rx.try_recv()
+        {
+            let (call, started) = (call.clone(), *started);
+            self.lib_usages_note = None;
+            match state {
+                libsrc_ui::UsagesState::Exact => {}
+                libsrc_ui::UsagesState::Downloading(key) => {
+                    // its download may have ended already, before this list: search again now
+                    if self
+                        .fetches
+                        .ended
+                        .get(&key)
+                        .is_some_and(|(_, at)| *at >= started)
+                        && let Some(ctx) = self.ctx.clone()
+                    {
+                        self.search_lib_usages(call, &ctx);
+                    } else {
+                        if let Some(t) = self.tabs.get(self.active) {
+                            self.fetches.usages_again = Some((call.clone(), key, t.path.clone()));
+                        }
+                        self.status = format!(
+                            "References to `{}.{}` are approximate until its source is downloaded",
+                            call.class, call.member
+                        );
+                    }
+                }
+                libsrc_ui::UsagesState::NotLibrary => {
+                    // not a library class after all: the project's declarations of the name
+                    if let Some(ctx) = self.ctx.clone() {
+                        self.found_title = format!("References to `{}`", call.member);
+                        self.search_project(call.member.clone(), true, None, &ctx);
+                    }
+                }
+                libsrc_ui::UsagesState::NoSource => {
+                    self.status = format!(
+                        "References to `{}.{}`: calls on the same class (its source is not available)",
+                        call.class, call.member
+                    );
+                }
+            }
+        }
+        self.poll_prs();
+        self.refresh_changes(&ctx); // git status for tree colours, not only the Current changes tab
         self.watch_focus(&ctx);
+        self.guard_close(&ctx);
+        self.guard_switch(&ctx);
         self.save_session(false);
+        self.backup_tick(&ctx);
         watch.stage("shortcuts", || self.shortcuts(&ctx));
         self.usages_popup_keys(&ctx);
         self.fix_popup_keys(&ctx);
@@ -3909,7 +5099,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.top_bar(ui))
         });
         // focus mode, and the welcome screen before a project opens, show no side panels
-        let hidden = self.focus || (self.project.is_none() && self.indexing.is_none());
+        let hidden = self.panels_hidden();
         watch.stage("status bar", || {
             egui::Panel::bottom("status")
                 .frame(
@@ -3949,8 +5139,8 @@ impl eframe::App for App {
                         for (r, label) in [
                             (Right::Compose, format!("{}  Compose", ic::CUBE)),
                             (
-                                Right::PullRequest,
-                                format!("{}  Pull request", ic::GIT_PULL_REQUEST),
+                                Right::Changes,
+                                format!("{}  Current changes", ic::GIT_PULL_REQUEST),
                             ),
                         ] {
                             if tabs.tab(ui, self.right == r, label).clicked() {
@@ -3968,7 +5158,7 @@ impl eframe::App for App {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.compose_panel(ui));
                         }
-                        Right::PullRequest => {
+                        Right::Changes => {
                             egui::ScrollArea::vertical()
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.git_panel(ui));
@@ -4586,22 +5776,126 @@ fn config_file() -> Option<PathBuf> {
     setting_file("last-project")
 }
 
-/// `~/.config/droid-lite` (or `$DROID_LITE_CONFIG_DIR`). Tests never touch the user's folder:
-/// without the variable they get no config folder at all.
 /// Serialises tests that change process-wide state (environment, theme) with the e2e tests.
 #[cfg(test)]
 pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Unsaved edits survive a crash, SIGTERM and SIGINT ([`backup`]); for the window, not `serve`.
+pub fn install_crash_backup() {
+    backup::install_panic_hook();
+    #[cfg(unix)]
+    backup::install_signal_handler();
+}
+
+/// Writes `bytes` to `path` so a failure (a full disk) never leaves it half written: a temp file
+/// in the same folder (made with the file's permissions, so it is never more open than the
+/// file), synced, then renamed over it (through a symlink to its target). A file that cannot be
+/// written is refused as before; in a folder that cannot take the temp file, the file is written
+/// in place. A file with other hard links is written in place too (a rename would cut it off
+/// from them), and put back as it was when that write fails.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => {
+            // a read-only file stays read-only (a rename would replace it)
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+            Some(m)
+        }
+        Err(_) => None,
+    };
+    if meta.as_ref().is_some_and(|m| m.nlink() > 1) {
+        let old = std::fs::read(&target)?;
+        let put = |b: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&target)?;
+            f.write_all(b).and_then(|()| f.sync_all())
+        };
+        return put(bytes).inspect_err(|_| {
+            let _ = put(&old);
+        });
+    }
+    let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // the save thread and a refactor may write at once: each write has its own temp file
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = format!("{}-{n}", std::process::id());
+    let mut tmp = target.with_file_name(format!(".{name}.droid-lite-{pid}.tmp"));
+    let mut made = create_temp(&tmp, mode);
+    if made
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(libc::ENAMETOOLONG))
+    {
+        // a name near the limit: the temp file gets a short one
+        tmp = target.with_file_name(format!(".droid-lite-{pid}.tmp"));
+        made = create_temp(&tmp, mode);
+    }
+    let mut f = match made {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return std::fs::write(&target, bytes);
+        }
+        Err(e) => return Err(e),
+    };
+    let written = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// A new temp file with `mode` (the file's permissions; a new file's default when `None`) from
+/// the start: a file only its owner may read is never readable by others while it is written.
+fn create_temp(tmp: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(tmp); // one a crash left
+    let f = temp_options(mode).open(tmp)?;
+    if let Some(m) = mode {
+        // the umask may have taken bits away, and setuid/sticky bits need a chmod
+        f.set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    Ok(f)
+}
+
+/// Opens a new file with `mode` already at its creation (no window where it is more open).
+fn temp_options(mode: Option<u32>) -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true)
+        .create_new(true)
+        .mode(mode.map_or(0o666, |m| m & 0o777));
+    o
+}
+
+/// `~/.config/droid-lite` (or `$DROID_LITE_CONFIG_DIR`). Tests never touch the user's folder:
+/// without the variable they get no config folder at all.
 fn config_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("DROID_LITE_CONFIG_DIR") {
-        return Some(PathBuf::from(d));
+    let home = if cfg!(test) { None } else { std::env::var_os("HOME") };
+    config_dir_of(std::env::var_os("DROID_LITE_CONFIG_DIR"), home)
+}
+
+/// `$DROID_LITE_CONFIG_DIR` (`var`) when it is set and not empty, as the VS Code extension reads
+/// it, else `<home>/.config/droid-lite`.
+fn config_dir_of(
+    var: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match var {
+        Some(d) if !d.is_empty() => Some(PathBuf::from(d)),
+        _ => home.map(|h| PathBuf::from(h).join(".config/droid-lite")),
     }
-    if cfg!(test) {
-        return None;
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/droid-lite"))
 }
 
 fn setting_file(name: &str) -> Option<PathBuf> {
@@ -4661,6 +5955,161 @@ fn with_recent(mut list: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The child half of the full-disk test: runs only in the process it starts.
+    #[test]
+    fn write_atomic_child() {
+        let Some(file) = std::env::var_os("DL_FULL_DISK_FILE") else {
+            return;
+        };
+        std::fs::write(PathBuf::from(&file).with_extension("ran"), "").unwrap();
+        // SAFETY: this process runs only this test; a write past 16 bytes fails (EFBIG) as on a
+        // full disk, instead of ending the process
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: 16,
+                rlim_max: 16,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(write_atomic(Path::new(&file), &[b'n'; 100]).is_err());
+    }
+
+    #[test]
+    fn a_tab_opened_again_never_repeats_a_text_version_of_the_old_one() {
+        let p = Path::new("/p/A.kt");
+        let mut old = Tab::open(p, "class A\n".into());
+        old.reanalyse();
+        let mut seen = vec![old.rev];
+        old.mark_edited();
+        seen.push(old.rev);
+        old.reanalyse();
+        seen.push(old.rev);
+        // closed; the file changed on disk; opened again
+        let mut again = Tab::open(p, "class B\n".into());
+        assert!(!seen.contains(&again.rev));
+        again.reanalyse();
+        assert!(
+            !seen.contains(&again.rev),
+            "{} is one of {seen:?}",
+            again.rev
+        );
+    }
+
+    #[test]
+    fn a_save_that_fails_halfway_leaves_the_file_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("droid-lite-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("A.kt");
+        std::fs::write(&file, "class A").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::write_atomic_child", "--test-threads=1"])
+            .env("DL_FULL_DISK_FILE", &file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let ran = file.with_extension("ran").exists();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success() && ran, "{status:?}");
+        assert_eq!(kept, "class A", "the old text is still there");
+        assert_eq!(left.len(), 2, "no temp file is left: {left:?}");
+    }
+
+    #[test]
+    fn a_save_keeps_the_file_mode_and_never_writes_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("droid-lite-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gradlew");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o750);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(write_atomic(&file, b"newer").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_temp_file_is_never_more_open_than_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("droid-lite-tmpmode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".A.tmp");
+        let f = temp_options(Some(0o600)).open(&tmp).unwrap();
+        let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "from its creation, before any chmod");
+        drop(f);
+        let f = create_temp(&tmp, Some(0o640)).unwrap();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o640, "one a crash left is replaced");
+        drop(f);
+        let secret = dir.join("secret.properties");
+        std::fs::write(&secret, "key=1").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&secret, b"key=2").unwrap();
+        assert_eq!(std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hard_linked_file_keeps_its_links() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("droid-lite-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.kt"), dir.join("B.kt"));
+        std::fs::write(&a, "old").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        write_atomic(&a, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "new", "the other link sees the save");
+        assert_eq!(std::fs::metadata(&a).unwrap().ino(), std::fs::metadata(&b).unwrap().ino());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_name_near_the_limit_still_saves() {
+        let dir = std::env::temp_dir().join(format!("droid-lite-longname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{}.kt", "N".repeat(240)));
+        std::fs::write(&file, "old").unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_config_dir_variable_counts_as_unset() {
+        let home = Some("/h".into());
+        assert_eq!(
+            config_dir_of(Some("".into()), home.clone()),
+            Some(PathBuf::from("/h/.config/droid-lite")),
+            "as the VS Code extension reads it"
+        );
+        assert_eq!(
+            config_dir_of(None, home.clone()),
+            Some(PathBuf::from("/h/.config/droid-lite"))
+        );
+        assert_eq!(
+            config_dir_of(Some("/c".into()), home),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(config_dir_of(Some("".into()), None), None);
+    }
 
     #[test]
     fn scope_heads_follow_indentation_and_skip_closers_and_annotations() {

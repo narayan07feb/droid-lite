@@ -189,6 +189,7 @@ impl App {
         }
         let mut fqs: Vec<(String, String)> = self
             .index
+            .read()
             .named(word)
             .filter(|(_, _, d)| d.container.is_none() && (d.kind.is_type() || d.kind == Kind::Fun))
             .map(|(_, f, d)| (crate::index::qualified(f, d), f.package.clone()))
@@ -216,6 +217,9 @@ impl App {
     }
 
     fn apply_fix(&mut self, f: Fix) {
+        if self.refuse_during_checkout() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -240,6 +244,14 @@ impl App {
                 return;
             };
             let strings = module.dir.join("src/main/res/values/strings.xml");
+            // a tab with typing not saved would lose the string on its next save
+            if self.unsaved_tab([strings.as_path()]).is_some() {
+                self.status = format!(
+                    "{} has unsaved changes: save (⌘S) or revert first",
+                    strings.display()
+                );
+                return;
+            }
             let old = std::fs::read_to_string(&strings).ok();
             let _ = std::fs::create_dir_all(strings.parent().unwrap_or(Path::new(".")));
             if let Err(e) = std::fs::write(
@@ -273,7 +285,8 @@ impl App {
         t.text = text;
         t.goto = Some(cursor.min(t.text.len()));
         t.reanalyse();
-        self.index.update(&path, &self.tabs[self.active].text);
+        self.index
+            .put(path.clone(), self.tabs[self.active].syms.clone());
         if let Some(l) = self.lsp.as_mut() {
             l.did_change(&path, &self.tabs[self.active].text);
         }
@@ -349,7 +362,8 @@ impl App {
         tab.goto = Some(cursor);
         tab.reanalyse();
         let path = tab.path.clone();
-        self.index.update(&path, &self.tabs[self.active].text);
+        self.index
+            .put(path.clone(), self.tabs[self.active].syms.clone());
         if let Some(l) = self.lsp.as_mut() {
             l.did_change(&path, &self.tabs[self.active].text);
         }
@@ -494,8 +508,12 @@ impl App {
         } else {
             format!("{package}.{class}")
         };
-        let added = std::fs::read_to_string(&manifest)
-            .ok()
+        // a tab with typing not saved would lose the entry on its next save
+        let added = self
+            .unsaved_tab([manifest.as_path()])
+            .is_none()
+            .then(|| std::fs::read_to_string(&manifest).ok())
+            .flatten()
             .and_then(|t| android_kit::add_activity(&t, &fq));
         match added.map(|t| std::fs::write(&manifest, t)) {
             Some(Ok(())) => {

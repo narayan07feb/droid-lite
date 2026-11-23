@@ -1,6 +1,6 @@
 //! Rename (with a preview), optimize imports, extract variable, and undo of the last refactoring.
 
-use super::{App, tree, word_bounds};
+use super::{AfterSaves, App, GitCheck, tree, word_bounds};
 use crate::lsp;
 use crate::project::is_code;
 use crate::refactor;
@@ -74,10 +74,44 @@ pub(super) struct Undo {
     moved: Option<(PathBuf, PathBuf)>,
 }
 
+impl Undo {
+    /// The undo of a refactoring that moved `from` to `to` and changed `files` (their old text).
+    #[cfg(test)]
+    pub(super) fn of(from: &Path, to: &Path, files: Vec<(PathBuf, String)>) -> Undo {
+        Undo {
+            label: "rename test".into(),
+            files,
+            moved: Some((from.to_path_buf(), to.to_path_buf())),
+        }
+    }
+}
+
 impl Preview {
     #[cfg(test)]
     pub(super) fn source_name(&self) -> &str {
         self.source
+    }
+}
+
+impl App {
+    /// Asks for a rename of `old` to `new` with no edits in `files` (tests).
+    #[cfg(test)]
+    pub(super) fn ask_rename(&mut self, old: &str, new: &str, files: &[PathBuf]) {
+        let files = files
+            .iter()
+            .map(|p| FileEdits {
+                path: p.clone(),
+                text: String::new(),
+                edits: Vec::new(),
+            })
+            .collect();
+        self.apply_preview(Preview {
+            old: old.into(),
+            new: new.into(),
+            files,
+            rename_file: None,
+            source: "test",
+        });
     }
 }
 
@@ -224,7 +258,7 @@ impl App {
         source: &'static str,
     ) {
         // a class in a file of the same name: offer to rename the file too
-        let rename_file = self.index.files.iter().find_map(|(path, syms)| {
+        let rename_file = self.index.read().files.iter().find_map(|(path, syms)| {
             let stem = path.file_stem()?.to_str()?;
             let ext = path.extension()?.to_str()?;
             (stem == old && syms.decls.iter().any(|d| d.name == old && d.kind.is_type())).then(
@@ -247,6 +281,23 @@ impl App {
     }
 
     fn apply_preview(&mut self, p: Preview) {
+        if self.refuse_during_checkout() {
+            return;
+        }
+        if self.waits_for_saves() {
+            let what = format!("Rename {} → {}", p.old, p.new);
+            // the same rename elsewhere is another action
+            let places: Vec<String> = p
+                .files
+                .iter()
+                .map(|f| format!("{}", f.path.display()))
+                .collect();
+            let key = format!("rename {} → {} in {}", p.old, p.new, places.join(", "));
+            let mut writes: Vec<PathBuf> = p.files.iter().map(|f| f.path.clone()).collect();
+            writes.extend(p.rename_file.iter().map(|(_, to, _)| to.clone()));
+            self.settle_saves_of(&key, &what, None, writes, move |a| a.apply_preview(p));
+            return;
+        }
         let mut undo = Undo {
             label: format!("rename {} → {}", p.old, p.new),
             files: Vec::new(),
@@ -292,19 +343,148 @@ impl App {
         self.undo = Some(undo);
     }
 
+    /// Lets saves still on their way land first: one landing after a refactor's write, a file
+    /// move, a revert or a checkout would find the file changed, write over it, or bring it back
+    /// at its old name. The window never waits for them: with one on its way this returns false
+    /// (the caller changes nothing now) and `again` runs once they all landed, unless an open
+    /// tab's text changed meanwhile ([`App::poll_saves`]). It waits in the status bar, where it
+    /// can be cancelled; asking again for the same `what` replaces it. The app's actions use
+    /// [`App::settle_saves_keyed`] and [`App::settle_saves_of`]; tests use this one.
+    #[cfg(test)]
+    pub(super) fn settle_saves(
+        &mut self,
+        what: &str,
+        again: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
+        self.settle_saves_of(what, what, None, Vec::new(), again)
+    }
+
+    /// [`App::settle_saves`] for an action on one file: `key` (its kind and the file's full
+    /// path) tells it from the same action on a file of the same name elsewhere.
+    pub(super) fn settle_saves_keyed(
+        &mut self,
+        key: &str,
+        what: &str,
+        again: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
+        self.settle_saves_of(key, what, None, Vec::new(), again)
+    }
+
+    /// [`App::settle_saves_keyed`] for a git action in the repository at `root`: it is dropped
+    /// when the branch, HEAD or the staged files move before it runs.
+    pub(super) fn settle_git_saves(
+        &mut self,
+        key: &str,
+        what: &str,
+        root: &Path,
+        again: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
+        self.settle_saves_of(key, what, Some(root), Vec::new(), again)
+    }
+
+    /// [`App::settle_saves_keyed`] (a git action with `git`) for an action that writes the
+    /// files `writes`: one not open now and opened with unsaved typing before it runs stops it
+    /// too.
+    pub(super) fn settle_saves_of(
+        &mut self,
+        key: &str,
+        what: &str,
+        git: Option<&Path>,
+        writes: Vec<PathBuf>,
+        again: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
+        if !self.waits_for_saves() {
+            return true;
+        }
+        self.status = if self.saves_pending > 0 {
+            format!("{what} runs when the save on its way is done")
+        } else {
+            format!("{what} runs after the actions waiting before it")
+        };
+        // a typing pause due now is taken first: from here a version changes only with a text
+        self.settle(true);
+        // the repository's state now, worked out off this thread
+        let git = git.map(|r| GitCheck {
+            root: r.to_path_buf(),
+            asked: super::Stamp::start(r, self.ctx.clone(), self.stamp),
+            now: None,
+        });
+        let mut revs: Vec<(PathBuf, Option<u64>)> = self
+            .tab_revs()
+            .into_iter()
+            .map(|(p, r, _)| (p, Some(r)))
+            .collect();
+        for w in writes {
+            if !revs.iter().any(|(p, _)| *p == w) {
+                revs.push((w, None));
+            }
+        }
+        let a = AfterSaves {
+            what: what.to_string(),
+            key: key.to_string(),
+            revs,
+            git,
+            run: Box::new(again),
+        };
+        // asked again (a second click): the newer one replaces it in its place, so the actions
+        // asked for after it still run after it (`git add` stays before `git commit`)
+        match self.after_saves.iter_mut().find(|w| w.key == key) {
+            Some(w) => *w = a,
+            None => self.after_saves.push(a),
+        }
+        false
+    }
+
+    /// Whether an action asked for now waits ([`App::settle_saves`]): a save is on its way, or
+    /// actions asked for before it still wait (they run first, in order). One of them running
+    /// does not wait for the ones behind it.
+    pub(super) fn waits_for_saves(&self) -> bool {
+        self.saves_pending > 0 || (!self.after_saves.is_empty() && !self.running_after_saves)
+    }
+
+    /// Takes the action `key` out of those waiting for the saves.
+    pub(super) fn cancel_after_saves(&mut self, key: &str) {
+        let Some(i) = self.after_saves.iter().position(|a| a.key == key) else {
+            return;
+        };
+        let a = self.after_saves.remove(i);
+        self.status = format!("{} will not run", a.what);
+    }
+
     /// Writes a file and keeps the open tab, the index and kotlin-lsp in step.
+    /// What is on disk and typing it replaces go to local history first, else nothing is written.
     fn write_file(&mut self, path: &Path, text: &str) -> bool {
-        super::comfort::record_history(path);
-        if let Err(e) = std::fs::write(path, text) {
+        // its callers ran after the saves on their way: none started since
+        if self.saves_pending > 0 {
+            self.status = format!("A save is on its way: {} was not changed", path.display());
+            return false;
+        }
+        let typed = self
+            .tabs
+            .iter()
+            .find(|t| t.path == path && t.dirty())
+            .map(|t| t.text.clone());
+        // typing since a refactor that is undone stays in local history
+        let kept = super::comfort::record_history(path).and_then(|()| {
+            typed.map_or(Ok(()), |t| super::comfort::record_text(path, t.as_bytes()))
+        });
+        if let Err(e) = kept {
+            self.status = super::comfort::copy_failed(path, &e);
+            return false;
+        }
+        if let Err(e) = super::write_atomic(path, text.as_bytes()) {
             self.status = format!("Cannot write {}: {e}", path.display());
             return false;
         }
-        self.index.update(path, text);
+        // an open file's symbols are read once, for its tab and the index
         if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
             t.text = text.to_string();
             t.saved = text.to_string();
             t.cursor = t.cursor.min(text.len());
             t.reanalyse();
+            self.index.put(path.to_path_buf(), t.syms.clone());
+        } else {
+            self.index.update(path, text);
         }
         if let Some(l) = self.lsp.as_mut().filter(|_| is_code(path)) {
             l.did_change(path, text);
@@ -324,23 +504,59 @@ impl App {
             p.files.sort();
             self.tree = tree::build(p, self.tree_view);
         }
-        self.index.remove(from);
-        if let Ok(text) = std::fs::read_to_string(to) {
+        self.index.remove(from.to_owned());
+        // an open, analysed tab already read the moved text (as the same kind of file)
+        if let Some(t) = self
+            .tabs
+            .iter()
+            .find(|t| t.path == to && !t.dirty() && t.dirty_since.is_none())
+            && from.extension() == to.extension()
+        {
+            self.index.put(to.to_path_buf(), t.syms.clone());
+        } else if let Ok(text) = std::fs::read_to_string(to) {
             self.index.update(to, &text);
         }
     }
 
     pub(super) fn undo_refactor(&mut self) {
+        if self.refuse_during_checkout() {
+            return;
+        }
+        let writes = self.undo.as_ref().map_or_else(Vec::new, |u| {
+            let back = u.moved.iter().flat_map(|(from, to)| [from.clone(), to.clone()]);
+            u.files.iter().map(|(p, _)| p.clone()).chain(back).collect()
+        });
+        if !self.settle_saves_of("Undo", "Undo", None, writes, |a| a.undo_refactor()) {
+            return;
+        }
         let Some(u) = self.undo.take() else { return };
-        if let Some((from, to)) = &u.moved
-            && std::fs::rename(to, from).is_ok()
-        {
+        // a file at the old name again (made since) is never replaced: the undo waits
+        if let Some((from, to)) = &u.moved {
+            let why = if from.exists() {
+                Some(format!("{} exists again", from.display()))
+            } else {
+                std::fs::rename(to, from)
+                    .err()
+                    .map(|e| format!("cannot move {} back: {e}", to.display()))
+            };
+            if let Some(why) = why {
+                self.status = format!("Cannot undo {}: {why}", u.label);
+                self.undo = Some(u);
+                return;
+            }
             self.moved(to, from);
         }
+        let mut failed = Vec::new();
         for (path, text) in &u.files {
-            self.write_file(path, text);
+            if !self.write_file(path, text) {
+                failed.push(std::mem::take(&mut self.status));
+            }
         }
-        self.status = format!("Undid {}", u.label);
+        self.status = if failed.is_empty() {
+            format!("Undid {}", u.label)
+        } else {
+            format!("Undid {} only in part: {}", u.label, failed.join("; "))
+        };
     }
 
     pub(super) fn optimize_imports(&mut self) {
@@ -356,7 +572,7 @@ impl App {
                 t.goto = Some(t.cursor);
                 t.reanalyse();
                 let (path, text) = (t.path.clone(), t.text.clone());
-                self.index.update(&path, &text);
+                self.index.put(path.clone(), t.syms.clone());
                 if let Some(l) = self.lsp.as_mut() {
                     l.did_change(&path, &text);
                 }
@@ -548,7 +764,7 @@ impl App {
                 if done {
                     let t = &self.tabs[self.active];
                     let (path, text) = (t.path.clone(), t.text.clone());
-                    self.index.update(&path, &text);
+                    self.index.put(path.clone(), t.syms.clone());
                     if let Some(l) = self.lsp.as_mut() {
                         l.did_change(&path, &text);
                     }

@@ -5,13 +5,23 @@
 // Run: java -cp <base jars> PreviewWorker.java <socket path> <work dir>
 //   system properties: paparazzi.layoutlib.runtime.root, paparazzi.layoutlib.resources.root,
 //   droidlite.plugins (the Kotlin compiler plugin jars: Compose, parcelize; ":"-separated),
-//   droidlite.compile.cp (the classpath the open file compiles against), droidlite.idle.minutes (10).
+//   droidlite.compile.cp (the classpath the open file compiles against), droidlite.idle.seconds (600),
+//   droidlite.write.timeout.ms (10000: a client that takes no reply for that long is dropped).
 //
 // Protocol, one JSON object per line each way (a tiny reader below, no JSON library):
 //   -> {"id":7,"file":"/abs/Card.kt","sources":["/abs/Other.kt"],"class":"demo.CardKt","previews":["CardPreview"]}
 //   <- {"id":7,"ok":true,"images":[{"name":"CardPreview","png":"/work/7-CardPreview.png","ms":48}],"compile_ms":210}
 //   <- {"id":7,"ok":false,"error":"e: Card.kt:3:5 Unresolved reference 'Foo'."}
 // One render at a time; the newest request wins (an older one waiting is dropped and answered "skipped").
+// A request waiting for the renderer, and the one being drawn (a long compile says nothing for minutes),
+// gets a status line every 10 s, so its client never takes this worker for hung.
+// The socket: a worker that finds another answering on its path ends; it removes only the socket file
+// it bound itself (a later worker may have bound a new one on the same path).
+// <socket>.clients holds the number of connected clients (Droid Lite windows) and this worker's pid,
+// so an engine that starts another worker never stops this one while a window uses it. The worker
+// deletes it (when still its own) and its temp file as it ends; a start deletes dead workers' temp files.
+// The work dir is shared by every worker of the preview folder: each worker's files carry its pid and
+// a random token, and pictures older than an hour are deleted when a worker starts.
 import app.cash.paparazzi.DeviceConfig;
 import app.cash.paparazzi.Environment;
 import app.cash.paparazzi.PaparazziSdk;
@@ -28,42 +38,101 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.imageio.ImageIO;
 
 public class PreviewWorker {
     record Request(long id, String file, List<String> sources, String cls, List<Map<String, Object>> previews, List<String> cp,
-        List<String> rjava, String key, SocketChannel out) {}
+        List<String> rjava, String key, Client out) {}
 
     static final AtomicReference<Request> next = new AtomicReference<>();
     static final Object wake = new Object();
     static volatile long lastWork = System.currentTimeMillis();
     static BufferedImage frame;
+    /** The request being drawn, since when, and its last real step (the heartbeat repeats it). */
+    static volatile Request current;
+    static volatile long currentSince;
+    static volatile String step = "Working";
+    static volatile int stepDone, stepTotal;
+
+    /** This worker's prefix for its files in the shared work dir: pid and a random token. */
+    static final String TAG = ProcessHandle.current().pid() + "-" + Long.toHexString(new java.security.SecureRandom().nextLong() >>> 1);
+    /** Requests this worker handled, for unique file names. */
+    static final java.util.concurrent.atomic.AtomicLong handled = new java.util.concurrent.atomic.AtomicLong();
+    static Path clientsFile;
+    /** The project code dirs this worker compiled. */
+    static final Set<Path> ownLibs = ConcurrentHashMap.newKeySet();
 
     public static void main(String[] a) throws Exception {
         Path sock = Path.of(a[0]);
         Path work = Path.of(a[1]);
         Files.createDirectories(work);
-        Files.deleteIfExists(sock);
+        sweepPictures(work, 3_600_000L);
+        // two engines that each started a worker for one socket: the later one leaves the socket alone
+        if (answers(sock)) {
+            System.err.println("another preview worker answers on " + sock + "; this one ends");
+            System.exit(0);
+        }
+        Files.deleteIfExists(sock); // a stopped worker's: nobody answers there
         hostBuildFingerprint();
-        long idle = Long.getLong("droidlite.idle.minutes", 10) * 60_000;
+        long idle = Long.getLong("droidlite.idle.seconds", 600) * 1000;
         Thread renderer = new Thread(() -> renderLoop(work), "render");
         renderer.setDaemon(true);
         renderer.start();
         Thread watchdog = new Thread(() -> {
             while (true) {
                 sleep(10_000);
-                if (next.get() == null && System.currentTimeMillis() - lastWork > idle) {
-                    try { Files.deleteIfExists(sock); } catch (IOException ignored) {}
-                    System.exit(0); // idle: give the memory back
+                // a request waiting behind another client's long draw, and the one being drawn, hear
+                // from us every 10 s, so their clients do not take this worker for hung (they give up
+                // after 120 s of silence)
+                synchronized (wake) {
+                    Request waiting = next.get();
+                    if (waiting != null) send(waiting, "Waiting for another preview to finish", 0, 0);
+                }
+                Request drawing = current;
+                if (drawing != null) {
+                    long secs = (System.currentTimeMillis() - currentSince) / 1000;
+                    send(drawing, step + " (still working, " + secs + " s)", stepDone, stepTotal);
+                }
+                if (next.get() == null && current == null && System.currentTimeMillis() - lastWork > idle) {
+                    System.exit(0); // idle: give the memory back (the shutdown hook removes our socket)
                 }
             }
         }, "idle");
         watchdog.setDaemon(true);
-        watchdog.start();
+        Thread writes = new Thread(() -> {
+            while (true) {
+                sleep(1_000);
+                long now = System.currentTimeMillis();
+                for (Client c : clients) {
+                    long since = c.writingSince;
+                    if (since != 0 && now - since > WRITE_TIMEOUT) {
+                        System.err.println("a client took no reply for " + WRITE_TIMEOUT + " ms: dropped");
+                        c.close();
+                    }
+                }
+            }
+        }, "write-timeout");
+        writes.setDaemon(true);
+        writes.start();
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(sock));
+            Object bound = fileKey(sock);
+            clientsFile = Path.of(sock + ".clients");
+            sweepClientTemps(clientsFile);
+            writeClients();
+            // on idle exit and on SIGTERM: only the socket and clients files of this worker, never
+            // a newer worker's on the same path
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                removeIfOwn(sock, bound);
+                dropClientsFile();
+            }));
+            watchdog.start();
             System.err.println("preview worker ready on " + sock);
             while (true) {
                 SocketChannel c = server.accept();
@@ -74,11 +143,146 @@ public class PreviewWorker {
         }
     }
 
+    /** Deletes the PNGs in `work` older than `maxAgeMs`: a client copies its pictures as soon as they
+     *  come, and one that went away never will. */
+    static void sweepPictures(Path work, long maxAgeMs) {
+        long cut = System.currentTimeMillis() - maxAgeMs;
+        try (var files = Files.list(work)) {
+            files.filter(f -> f.getFileName().toString().endsWith(".png")).forEach(f -> {
+                try {
+                    if (Files.getLastModifiedTime(f).toMillis() < cut) Files.deleteIfExists(f);
+                } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
+
+    /** "<clients> <pid>": the number of connected clients and whose count it is. */
+    static String clientsText() {
+        return clients.size() + " " + ProcessHandle.current().pid();
+    }
+
+    /** The number of connected clients into <socket>.clients, through a temp file and a rename. */
+    static synchronized void writeClients() {
+        if (clientsFile == null) return;
+        Path tmp = Path.of(clientsFile + "." + TAG + ".tmp");
+        try {
+            Files.writeString(tmp, clientsText());
+            Files.move(tmp, clientsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+        }
+    }
+
+    /** As the worker ends: its temp file, and <socket>.clients when it is still this worker's (a
+     *  newer worker on the same socket keeps its own). No write after this. */
+    static synchronized void dropClientsFile() {
+        Path f = clientsFile;
+        if (f == null) return;
+        clientsFile = null;
+        try { Files.deleteIfExists(Path.of(f + "." + TAG + ".tmp")); } catch (IOException ignored) {}
+        try {
+            String[] t = Files.readString(f).trim().split(" ");
+            if (t.length == 2 && t[1].equals(Long.toString(ProcessHandle.current().pid()))) Files.deleteIfExists(f);
+        } catch (IOException ignored) {}
+    }
+
+    /** Deletes the `<socket>.clients.<pid>-<token>.tmp` files of workers that are gone (killed
+     *  between the write and the rename). */
+    static void sweepClientTemps(Path clientsFile) {
+        String prefix = clientsFile.getFileName() + ".";
+        try (var files = Files.list(clientsFile.toAbsolutePath().getParent())) {
+            files.forEach(f -> {
+                String n = f.getFileName().toString();
+                if (!n.startsWith(prefix) || !n.endsWith(".tmp")) return;
+                String tag = n.substring(prefix.length(), n.length() - 4);
+                try {
+                    long pid = Long.parseLong(tag.substring(0, tag.indexOf('-')));
+                    if (ProcessHandle.of(pid).isEmpty()) Files.deleteIfExists(f);
+                } catch (RuntimeException | IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
+
+    /** Whether a worker answers on `sock`. */
+    static boolean answers(Path sock) {
+        try (SocketChannel c = SocketChannel.open(UnixDomainSocketAddress.of(sock))) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** The file's identity (device and inode), or null. */
+    static Object fileKey(Path p) {
+        try {
+            return Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Removes `sock` only when it is still the file `bound` names (this worker's). */
+    static boolean removeIfOwn(Path sock, Object bound) {
+        Object now = fileKey(sock);
+        if (bound == null || !bound.equals(now)) return false;
+        try { return Files.deleteIfExists(sock); } catch (IOException e) { return false; }
+    }
+
+    /** How long a write to one client may block before that client is dropped. */
+    static final long WRITE_TIMEOUT = Long.getLong("droidlite.write.timeout.ms", 10_000);
+    static final Set<Client> clients = ConcurrentHashMap.newKeySet();
+
+    /** One connection. Replies queue up and the client's own thread writes them, so a client that
+     *  stops reading holds up nobody: not the renderer, not other clients. One whose write is stuck
+     *  for WRITE_TIMEOUT is dropped (its channel closed). */
+    static final class Client {
+        final SocketChannel ch;
+        final LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>();
+        volatile long writingSince; // 0: not writing
+        volatile boolean closed;
+
+        Client(SocketChannel ch) {
+            this.ch = ch;
+            clients.add(this);
+            writeClients();
+            Thread w = new Thread(this::writeLoop, "write");
+            w.setDaemon(true);
+            w.start();
+        }
+
+        void send(String line) {
+            if (!closed) queue.add(line);
+        }
+
+        void writeLoop() {
+            try {
+                while (!closed) {
+                    String line = queue.poll(1, TimeUnit.SECONDS);
+                    if (line == null) continue;
+                    java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap((line + "\n").getBytes(StandardCharsets.UTF_8));
+                    writingSince = System.currentTimeMillis();
+                    while (b.hasRemaining()) ch.write(b);
+                    writingSince = 0;
+                }
+            } catch (IOException | InterruptedException e) {
+                if (!closed) System.err.println("reply: " + e); // Droid Lite went away: nothing to answer
+            }
+            close();
+        }
+
+        void close() {
+            closed = true;
+            if (clients.remove(this)) writeClients();
+            queue.clear();
+            try { ch.close(); } catch (IOException ignored) {}
+        }
+    }
+
     static void serve(SocketChannel c) {
-        // replies go straight to the channel: Channels' stream wrappers share one lock, so a reply would wait
-        // for the blocked read of the next request
+        // replies go through the client's own writer thread: Channels' stream wrappers share one lock,
+        // so a reply would wait for the blocked read of the next request
+        Client out = new Client(c);
         try (c; BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(c), StandardCharsets.UTF_8))) {
-            SocketChannel out = c;
             String line;
             while ((line = in.readLine()) != null) {
                 Map<String, Object> m = Json.parse(line);
@@ -90,7 +294,9 @@ public class PreviewWorker {
                 synchronized (wake) { wake.notifyAll(); }
             }
         } catch (Exception e) {
-            System.err.println("connection: " + e);
+            if (!out.closed) System.err.println("connection: " + e);
+        } finally {
+            out.close();
         }
     }
 
@@ -104,6 +310,10 @@ public class PreviewWorker {
                 }
             }
             lastWork = System.currentTimeMillis();
+            step = "Working";
+            stepDone = stepTotal = 0;
+            currentSince = System.currentTimeMillis();
+            current = r;
             try {
                 if (sdk == null) {
                     status(r, "Starting the renderer", 0, 0);
@@ -125,17 +335,23 @@ public class PreviewWorker {
                 reply(r.out, handle(r, work, sdk));
             } catch (Throwable e) {
                 reply(r.out, "{\"id\":" + r.id + ",\"ok\":false,\"error\":" + Json.str(trace(e)) + "}");
+            } finally {
+                current = null;
             }
             lastWork = System.currentTimeMillis();
         }
     }
 
     /** The project's own code a preview needs (its R classes, then its source files), compiled once per
-     *  key into work/lib-KEY and reused until a file changes; older lib dirs are deleted. Null when none. */
+     *  key into work/lib-KEY and reused until a file changes. This worker's older lib dirs are deleted, and
+     *  any other unused for an hour (the work dir is shared: another worker may be using its own). Null when none. */
     static Path ownCode(Request r, Path work, String cp) throws Exception {
         if (r.key.isEmpty() || (r.sources.isEmpty() && r.rjava.isEmpty())) return null;
         Path lib = work.resolve("lib-" + r.key);
-        if (Files.exists(lib.resolve(".ok"))) return lib;
+        if (Files.exists(lib.resolve(".ok"))) {
+            try { Files.setLastModifiedTime(lib.resolve(".ok"), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis())); } catch (IOException ignored) {}
+            return lib;
+        }
         status(r, "Compiling the project code this preview needs (" + r.sources.size() + " files)", 0, 0);
         deleteTree(lib);
         Files.createDirectories(lib);
@@ -156,8 +372,14 @@ public class PreviewWorker {
         }
         if (!java.isEmpty()) javac(java, cp + ":" + lib, lib);
         Files.writeString(lib.resolve(".ok"), r.key);
-        try (var dirs = Files.list(work)) { // keep only the current project code
-            dirs.filter(d -> d.getFileName().toString().startsWith("lib-") && !d.equals(lib)).forEach(PreviewWorker::deleteTree);
+        ownLibs.add(lib);
+        long cut = System.currentTimeMillis() - 3_600_000L;
+        try (var dirs = Files.list(work)) {
+            dirs.filter(d -> d.getFileName().toString().startsWith("lib-") && !d.equals(lib)).forEach(d -> {
+                try {
+                    if (ownLibs.remove(d) || Files.getLastModifiedTime(d.resolve(".ok")).toMillis() < cut) deleteTree(d);
+                } catch (IOException ignored) {} // no .ok: another worker is compiling it
+            });
         }
         return lib;
     }
@@ -283,7 +505,10 @@ public class PreviewWorker {
     }
 
     static String handle(Request r, Path work, PaparazziSdk sdk) throws Exception {
-        Path out = work.resolve("classes-" + r.id);
+        // the request's id is its client's number: unique in the shared work dir only with this
+        // worker's tag and its own count
+        String name = TAG + "-" + handled.incrementAndGet();
+        Path out = work.resolve("classes-" + name);
         long t0 = System.nanoTime();
         // the project's own libraries first (the worker runs with them too), then the base pack
         String cp = (r.cp.isEmpty() ? "" : String.join(":", r.cp) + ":") + System.getProperty("droidlite.compile.cp");
@@ -319,18 +544,27 @@ public class PreviewWorker {
         // code and the open file live in this loader
         try (URLClassLoader loader = new URLClassLoader(urls.toArray(URL[]::new), PreviewWorker.class.getClassLoader())) {
             Class<?> c = loader.loadClass(r.cls);
+            Thread.currentThread().setContextClassLoader(loader);
             StringBuilder images = new StringBuilder();
+            List<Picture> pictures = pictures(r.previews, loader);
             int drawn = 0;
-            for (Map<String, Object> spec : r.previews) {
-                status(r, "Drawing " + (drawn + 1) + " of " + r.previews.size() + " previews", drawn, r.previews.size());
+            for (Picture pic : pictures) {
+                status(r, "Drawing " + (drawn + 1) + " of " + pictures.size() + " previews", drawn, pictures.size());
                 drawn++;
+                Map<String, Object> spec = pic.spec;
                 String fn = (String) spec.get("function");
-                String title = spec.get("title") instanceof String s ? s : fn;
+                String title = pic.title;
                 long t = System.nanoTime();
                 if (images.length() > 0) images.append(',');
+                if (pic.error != null) {
+                    images.append("{\"name\":").append(Json.str(title)).append(",\"error\":").append(Json.str(pic.error)).append('}');
+                    continue;
+                }
                 try {
-                    ComposableMethod m = ComposableMethodKt.getDeclaredComposableMethod(c, fn);
+                    ComposableMethod m = pic.values == null ? ComposableMethodKt.getDeclaredComposableMethod(c, fn)
+                        : ComposableMethodKt.getDeclaredComposableMethod(c, fn, parameterType(c, fn, (String) spec.get("paramType")));
                     m.asMethod().setAccessible(true);
+                    Object[] values = pic.values == null ? new Object[0] : pic.values;
                     Class<?> hostClass = hostDir == null ? null : loader.loadClass("droidlite.host.PreviewHostKt");
                     ComposableMethod hostMethod = hostClass == null ? null
                         : ComposableMethodKt.getDeclaredComposableMethod(hostClass, "PreviewHost", kotlin.jvm.functions.Function2.class);
@@ -339,7 +573,6 @@ public class PreviewWorker {
                     int w = intOf(spec.get("widthDp")), h = intOf(spec.get("heightDp"));
                     long bg = spec.get("background") instanceof Number b ? b.longValue()
                         : Boolean.TRUE.equals(spec.get("showBackground")) ? (Boolean.TRUE.equals(spec.get("night")) ? 0xFF000000L : 0xFFFFFFFFL) : 0L;
-                    Thread.currentThread().setContextClassLoader(loader);
                     sdk.prepare();
                     try {
                         // this picture's device (night mode, font scale, locale, screen size): it needs the
@@ -347,7 +580,7 @@ public class PreviewWorker {
                         sdk.unsafeUpdateConfig(deviceFor(spec), "android:Theme.Material.NoActionBar.Fullscreen",
                             com.android.ide.common.rendering.api.SessionParams.RenderingMode.SHRINK);
                         kotlin.jvm.functions.Function2<androidx.compose.runtime.Composer, Integer, kotlin.Unit> preview =
-                            (composer, changed) -> { m.invoke(composer, null); return kotlin.Unit.INSTANCE; };
+                            (composer, changed) -> { m.invoke(composer, null, values); return kotlin.Unit.INSTANCE; };
                         kotlin.jvm.functions.Function2<androidx.compose.runtime.Composer, Integer, kotlin.Unit> framed = frameMethod == null ? preview
                             : (composer, changed) -> { frameMethod.invoke(composer, null, w, h, bg, preview); return kotlin.Unit.INSTANCE; };
                         sdk.snapshot(hostMethod == null ? framed
@@ -355,7 +588,7 @@ public class PreviewWorker {
                     } finally {
                         sdk.teardown();
                     }
-                    Path png = work.resolve(r.id + "-" + drawn + ".png");
+                    Path png = work.resolve(name + "-" + drawn + ".png");
                     ImageIO.write(frame, "png", png.toFile());
                     images.append("{\"name\":").append(Json.str(title)).append(",\"png\":").append(Json.str(png.toString()))
                         .append(",\"ms\":").append((System.nanoTime() - t) / 1_000_000).append('}');
@@ -370,19 +603,137 @@ public class PreviewWorker {
         }
     }
 
+    // limits: begin (plain JDK code: a Rust test compiles this part on its own)
+    /** One card: a spec, drawn with these argument values (null: the function takes none), or an error. */
+    record Picture(Map<String, Object> spec, String title, Object[] values, String error) {}
+
+    /** At most this many values of one @PreviewParameter provider are drawn (each is a whole picture). */
+    static final int MAX_PARAMETER_VALUES = 20;
+    /** At most this many cards per request: several providers in one file never draw hundreds. */
+    static final int MAX_CARDS = 60;
+    /** How long one provider may take to give its values (its code runs in the worker). */
+    static final long PROVIDER_TIMEOUT_MS = 10_000;
+
+    /** `work` on its own thread, given up (and interrupted) after `ms`: a provider that loops or
+     *  blocks never stops the worker. */
+    static <T> T within(java.util.concurrent.Callable<T> work, long ms, String what) throws Exception {
+        var task = new java.util.concurrent.FutureTask<>(work);
+        Thread t = new Thread(task, "preview-provider");
+        t.setDaemon(true);
+        t.setContextClassLoader(Thread.currentThread().getContextClassLoader());
+        t.start();
+        try {
+            return task.get(ms, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            task.cancel(true);
+            throw new Exception(what + " did not finish within " + ms / 1000 + " s");
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw e.getCause() instanceof Exception x ? x : e;
+        }
+    }
+
+    /** `cards` cut to `max`, the last one saying that more were not drawn. */
+    static List<Picture> capped(List<Picture> cards, int max) {
+        if (cards.size() <= max) return cards;
+        List<Picture> out = new ArrayList<>(cards.subList(0, max - 1));
+        String more = "More previews are not drawn: at most " + max + " per file.";
+        out.add(new Picture(cards.get(max - 1).spec(), "More previews", null, more));
+        return out;
+    }
+    // limits: end
+
+    /** The cards of a request, like Android Studio: a spec whose function takes a @PreviewParameter is
+     *  one card per value of its provider, "<title> (1)", "<title> (2)"…; a provider that throws, takes
+     *  too long or gives no values is one error card naming it. At most MAX_CARDS in all. */
+    static List<Picture> pictures(List<Map<String, Object>> specs, ClassLoader loader) {
+        List<Picture> out = new ArrayList<>();
+        Map<String, Object> values = new HashMap<>(); // provider and limit -> its values or what went wrong
+        for (Map<String, Object> spec : specs) {
+            if (out.size() > MAX_CARDS) break;
+            String title = spec.get("title") instanceof String s ? s : (String) spec.get("function");
+            if (!(spec.get("provider") instanceof String provider)) {
+                out.add(new Picture(spec, title, null, null));
+                continue;
+            }
+            int limit = spec.get("limit") instanceof Number n ? n.intValue() : Integer.MAX_VALUE;
+            Object got = values.computeIfAbsent(provider + "#" + limit, k -> {
+                try {
+                    List<Object> v = within(() -> providerValues(loader, provider, limit), PROVIDER_TIMEOUT_MS,
+                        "The PreviewParameterProvider " + provider);
+                    return v.isEmpty() ? "The PreviewParameterProvider " + provider + " gave no values." : v;
+                } catch (Throwable e) {
+                    return "The PreviewParameterProvider " + provider + " failed: " + trace(e);
+                }
+            });
+            if (got instanceof String error) {
+                out.add(new Picture(spec, title, null, error));
+                continue;
+            }
+            List<?> v = (List<?>) got;
+            for (int i = 0; i < v.size(); i++) out.add(new Picture(spec, title + " (" + (i + 1) + ")", new Object[] {v.get(i)}, null));
+        }
+        return capped(out, MAX_CARDS);
+    }
+
+    /** The provider's `values` (a Kotlin Sequence), at most `limit` and MAX_PARAMETER_VALUES. The
+     *  class by its full name, or a nested class (`Outer.Inner` is `Outer$Inner`). */
+    static List<Object> providerValues(ClassLoader loader, String provider, int limit) throws Exception {
+        Class<?> pc = null;
+        for (String name = provider; pc == null; ) {
+            try {
+                pc = Class.forName(name, true, loader);
+            } catch (ClassNotFoundException e) {
+                int dot = name.lastIndexOf('.');
+                if (dot < 0) throw new ClassNotFoundException(provider);
+                name = name.substring(0, dot) + "$" + name.substring(dot + 1);
+            }
+        }
+        var k = pc.getDeclaredConstructor();
+        k.setAccessible(true);
+        var getValues = pc.getMethod("getValues");
+        getValues.setAccessible(true);
+        Iterator<?> it = ((kotlin.sequences.Sequence<?>) getValues.invoke(k.newInstance())).iterator();
+        List<Object> out = new ArrayList<>();
+        while (out.size() < Math.min(limit, MAX_PARAMETER_VALUES) && it.hasNext()) out.add(it.next());
+        return out;
+    }
+
+    /** The JVM type of the preview function's @PreviewParameter (its first parameter), from the
+     *  compiled method: `Int` is int, a typealias its class. With several functions of that name, the
+     *  one whose type has the written type's simple name. */
+    static Class<?> parameterType(Class<?> c, String fn, String written) throws NoSuchMethodException {
+        String simple = written == null ? "" : written.replaceAll("<.*", "").replace("?", "").trim();
+        simple = simple.substring(simple.lastIndexOf('.') + 1);
+        Class<?> any = null;
+        for (var m : c.getDeclaredMethods()) {
+            if (!m.getName().equals(fn) || m.getParameterCount() < 2) continue;
+            Class<?> t = m.getParameterTypes()[0];
+            if (t == androidx.compose.runtime.Composer.class) continue;
+            if (t.getSimpleName().equals(simple)) return t;
+            if (any == null) any = t;
+        }
+        if (any == null) throw new NoSuchMethodException(c.getName() + "." + fn + " with a @PreviewParameter " + written);
+        return any;
+    }
+
     static void deleteTree(Path p) {
         try (var walk = Files.walk(p)) {
             walk.sorted(Comparator.reverseOrder()).forEach(f -> f.toFile().delete());
         } catch (IOException ignored) {}
     }
 
-    /** The SDK's android.jar stub leaves Build.FINGERPRINT null; Compose reads it ("robolectric" = a host JVM). */
+    /** The SDK's android.jar stub leaves Build.FINGERPRINT null; Compose reads it ("robolectric" = a host JVM).
+     *  Build.VERSION is initialized here too: Paparazzi's prepare() writes SDK_INT (34) with Unsafe, which
+     *  does not run the class's static initializer, so on a fresh worker the first picture ran it and the
+     *  stub's set SDK_INT back to 0 for that picture (Compose then took its pre-API 23 graphics layer,
+     *  which needs android.view.HardwareCanvas: NoClassDefFoundError). */
     static void hostBuildFingerprint() throws Exception {
         java.lang.reflect.Field u = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
         u.setAccessible(true);
         sun.misc.Unsafe unsafe = (sun.misc.Unsafe) u.get(null);
         java.lang.reflect.Field f = Class.forName("android.os.Build").getField("FINGERPRINT");
         unsafe.putObject(unsafe.staticFieldBase(f), unsafe.staticFieldOffset(f), "robolectric");
+        Class.forName("android.os.Build$VERSION");
     }
 
     static String trace(Throwable e) {
@@ -394,17 +745,22 @@ public class PreviewWorker {
         return s.toString();
     }
 
-    static synchronized void reply(SocketChannel out, String json) {
-        try {
-            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap((json + "\n").getBytes(StandardCharsets.UTF_8));
-            while (b.hasRemaining()) out.write(b);
-        } catch (IOException e) {
-            System.err.println("reply: " + e); // Droid Lite went away: nothing to answer
-        }
+    /** Never blocks: the client's own thread writes it. */
+    static void reply(Client out, String json) {
+        out.send(json);
     }
 
     /** The real step, sent while a request runs: Droid Lite shows it under the loading card. */
     static void status(Request r, String text, int done, int total) {
+        if (r == current) {
+            step = text;
+            stepDone = done;
+            stepTotal = total;
+        }
+        send(r, text, done, total);
+    }
+
+    static void send(Request r, String text, int done, int total) {
         reply(r.out, "{\"id\":" + r.id + ",\"status\":" + Json.str(text) + ",\"done\":" + done + ",\"total\":" + total + "}");
     }
 
