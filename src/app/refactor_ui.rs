@@ -27,6 +27,8 @@ pub(super) enum Refactor {
     },
     Preview(Preview),
     Extract {
+        /// The tab the extraction started in.
+        path: PathBuf,
         sel: Range<usize>,
         name: String,
     },
@@ -150,6 +152,9 @@ impl App {
     }
 
     pub(super) fn start_rename(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -453,7 +458,11 @@ impl App {
 
     /// Writes a file and keeps the open tab, the index and kotlin-lsp in step.
     /// What is on disk and typing it replaces go to local history first, else nothing is written.
-    fn write_file(&mut self, path: &Path, text: &str) -> bool {
+    pub(super) fn write_file(&mut self, path: &Path, text: &str) -> bool {
+        if self.write_protected(path) {
+            self.status = format!("{} is read-only", path.display());
+            return false;
+        }
         // its callers ran after the saves on their way: none started since
         if self.saves_pending > 0 {
             self.status = format!("A save is on its way: {} was not changed", path.display());
@@ -560,6 +569,9 @@ impl App {
     }
 
     pub(super) fn optimize_imports(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -583,6 +595,9 @@ impl App {
     }
 
     pub(super) fn start_extract(&mut self) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
@@ -592,9 +607,30 @@ impl App {
         }
         let name = refactor::suggest_name(&t.text[t.selection.clone()]);
         self.refactor = Some(Refactor::Extract {
+            path: t.path.clone(),
             sel: t.selection.clone(),
             name,
         });
+    }
+
+    /// Extracts the selection into a variable, only in the tab the extraction started in and never
+    /// while a read-only view (the merged manifest) is shown.
+    pub(super) fn apply_extract(&mut self, path: &Path, sel: &Range<usize>, name: &str) -> bool {
+        if self.active_editor_readonly() {
+            return false;
+        }
+        self.tabs.get_mut(self.active).is_some_and(|t| {
+            t.path == path
+                && match refactor::extract_variable(&t.text, sel.clone(), name) {
+                    Some((text, at)) => {
+                        t.text = text;
+                        t.goto = Some(at);
+                        t.reanalyse();
+                        true
+                    }
+                    None => false,
+                }
+        })
     }
 
     pub(super) fn refactor_window(&mut self, ctx: &egui::Context) {
@@ -736,7 +772,7 @@ impl App {
                     self.refactor = Some(Refactor::Preview(p));
                 }
             }
-            Refactor::Extract { sel, mut name } => {
+            Refactor::Extract { path, sel, mut name } => {
                 let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 window("Extract variable")
                     .default_width(360.0)
@@ -749,18 +785,7 @@ impl App {
                                 .small(),
                         );
                     });
-                let done = enter
-                    && self.tabs.get_mut(self.active).is_some_and(|t| {
-                        match refactor::extract_variable(&t.text, sel.clone(), &name) {
-                            Some((text, at)) => {
-                                t.text = text;
-                                t.goto = Some(at);
-                                t.reanalyse();
-                                true
-                            }
-                            None => false,
-                        }
-                    });
+                let done = enter && self.apply_extract(&path, &sel, &name);
                 if done {
                     let t = &self.tabs[self.active];
                     let (path, text) = (t.path.clone(), t.text.clone());
@@ -769,7 +794,7 @@ impl App {
                         l.did_change(&path, &text);
                     }
                 } else {
-                    self.refactor = Some(Refactor::Extract { sel, name });
+                    self.refactor = Some(Refactor::Extract { path, sel, name });
                 }
             }
         }

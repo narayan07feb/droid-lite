@@ -5947,8 +5947,13 @@ fn e2e_own_late_save_event_is_not_a_change_on_disk() {
     steps(&mut h, 2);
     assert!(!tab(&h).disk_changed, "no changed-on-disk bar");
     assert!(tab(&h).text.ends_with("// two\n"));
-    // a successful save clears the bars
+    // ⌘S does not write over a change on disk until Keep mine is chosen
     h.state_mut().tabs[a].disk_changed = true;
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    assert!(tab(&h).disk_changed && tab(&h).dirty(), "the bar still asks");
+    // Keep mine; then a successful save clears the deleted bar too
+    h.state_mut().tabs[a].disk_changed = false;
     h.state_mut().tabs[a].deleted = true;
     h.state_mut().save();
     h.state_mut().wait_saves();

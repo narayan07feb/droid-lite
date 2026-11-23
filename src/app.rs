@@ -15,6 +15,7 @@ mod gutter;
 mod libs_ui;
 mod libsrc_ui;
 mod logcat_ui;
+mod manifest_ui;
 mod perf;
 mod prs_ui;
 mod refactor_ui;
@@ -414,6 +415,12 @@ struct Item {
     template: Option<&'static crate::android_kit::Template>,
 }
 
+/// A file's text read by a worker, with whether the editor must open it read-only.
+struct Preread {
+    text: String,
+    readonly: bool,
+}
+
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
     // an offset from another version of the file is kept inside this one
     let mut o = o.min(text.len());
@@ -551,6 +558,17 @@ pub struct App {
     stability_rx: Option<Receiver<HashMap<String, Stability>>>,
     lsp: Option<Lsp>,
     tabs: Vec<Tab>,
+    manifest_view: manifest_ui::View,
+    /// Canonical paths of manifests opened as read-only contributors (libraries, outside files):
+    /// they stay protected when opened or written again.
+    readonly_paths: std::collections::HashSet<PathBuf>,
+    /// Bumped when a Gradle run finishes: the generation of the merged manifest artifacts.
+    manifest_gen: u64,
+    /// Whether a module's build script is a merged-view entry point (no source manifest), cached
+    /// so tab drawing does not stat a file every frame.
+    nosrc_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, bool)>>,
+    /// A module's build variants, read from its build script and kept for a few seconds.
+    variants_cache: std::cell::RefCell<HashMap<PathBuf, (Instant, Vec<String>)>>,
     active: usize,
     history: Vec<(PathBuf, usize)>,
     forward: Vec<(PathBuf, usize)>,
@@ -729,6 +747,11 @@ impl App {
             stability_rx: None,
             lsp: None,
             tabs: Vec::new(),
+            manifest_view: Default::default(),
+            readonly_paths: Default::default(),
+            manifest_gen: 0,
+            nosrc_cache: Default::default(),
+            variants_cache: Default::default(),
             active: 0,
             history: Vec::new(),
             forward: Vec::new(),
@@ -897,6 +920,7 @@ impl App {
         self.decl_usages = None;
         self.open_shared.clear();
         self.index.set(Index::default());
+        self.manifest_view = Default::default();
         self.gradle = None; // Drop stops a running build of the old project
         self.compose_view = None;
         self.textures.clear();
@@ -937,6 +961,10 @@ impl App {
         ctx: &egui::Context,
     ) {
         remember_project(&project.root);
+        // The read-only contributors this project opened, remembered across sessions.
+        self.readonly_paths = load_setting(&readonly_setting(&project.root))
+            .map(|t| t.lines().map(PathBuf::from).collect())
+            .unwrap_or_default();
         self.index.set(index);
         // the tabs' own symbols; one with text not analysed yet gets in when typing pauses
         for t in self.tabs.iter().filter(|t| t.dirty_since.is_none()) {
@@ -1000,18 +1028,28 @@ impl App {
     }
 
     fn open_file(&mut self, path: &Path, offset: Option<usize>) {
+        self.open_file_text(path, offset, None);
+    }
+
+    /// Like `open_file`. `text` is the file's content, already read by a worker; it is used only
+    /// when a new tab opens and dropped when the tab exists.
+    fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         // the user went elsewhere: a library jump still waiting does not pull them back
         self.cancel_lib_jump();
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
         }
-        self.show_file(path, offset);
+        self.show_file_text(path, offset, text);
     }
 
     /// Opens or focuses a tab without touching the back/forward history.
     fn show_file(&mut self, path: &Path, offset: Option<usize>) {
-        self.completion = None;
+        self.show_file_text(path, offset, None);
+    }
+
+    fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<Preread>) {
+        self.select_merged_manifest(None);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
@@ -1022,7 +1060,10 @@ impl App {
                 self.status = format!("{} has no sources to show (binary only)", path.display());
                 return;
             }
-            let text = if crate::libs::is_archive_path(path) {
+            let readonly_hint = read.as_ref().map(|r| r.readonly);
+            let text = if let Some(read) = read {
+                Some(read.text)
+            } else if crate::libs::is_archive_path(path) {
                 crate::libs::read_entry(path).or_else(|| self.fetches.stubs.get(path).cloned())
             } else {
                 std::fs::read_to_string(path).ok()
@@ -1031,7 +1072,11 @@ impl App {
                 self.status = format!("Cannot read {}", path.display());
                 return;
             };
+            // A worker that read the file also decided whether it is protected; otherwise it is
+            // decided here. Library and archive sources stay read-only either way.
+            let protected = readonly_hint.unwrap_or_else(|| self.write_protected(path));
             let mut tab = Tab::open(path, text);
+            tab.readonly |= protected;
             tab.reanalyse();
             if let Some(l) = self.lsp.as_mut().filter(|_| is_code(path)) {
                 l.did_open(path, &tab.text);
@@ -1069,21 +1114,49 @@ impl App {
         self.save_tab(false);
     }
 
-    /// Writes the active tab on the save thread ([`saver`]); [`App::poll_saves`] applies the
+    /// Whether the editor must not write `path`: see [`crate::manifest::protected`]. Checked at
+    /// every write, because the file can change into a symlink after the tab opened.
+    fn write_protected(&self, path: &Path) -> bool {
+        crate::manifest::protected(self.project.as_ref().map(|p| p.root.as_path()), path)
+            || (!self.readonly_paths.is_empty()
+                && std::fs::canonicalize(path).is_ok_and(|c| self.readonly_paths.contains(&c)))
+    }
+
+    /// Writes the active tab on the save thread: see [`App::save_tab_at`].
+    fn save_tab(&mut self, auto: bool) {
+        self.save_tab_at(self.active, auto);
+    }
+
+    /// Writes tab `index` on the save thread ([`saver`]); [`App::poll_saves`] applies the
     /// result. `auto` (auto-save) never writes over a file that changed on disk since it was
     /// loaded or saved here, nor brings back one deleted meanwhile, even before the watcher
-    /// reports it: the tab gets the changed-on-disk bar instead.
-    fn save_tab(&mut self, auto: bool) {
+    /// reports it: the tab gets the changed-on-disk bar instead. Returns whether the save was
+    /// queued: a read-only or protected file is never written, and neither is one whose
+    /// changed-on-disk bar is up, until Reload from disk or Keep mine is chosen.
+    fn save_tab_at(&mut self, index: usize, auto: bool) -> bool {
         if self.refuse_during_checkout() {
-            return;
+            return false;
         }
         self.settle(true);
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
+        let protected = self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| self.write_protected(&tab.path));
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
         };
-        if tab.readonly {
+        if tab.readonly || protected {
             self.status = "Library sources are read-only".into();
-            return;
+            return false;
+        }
+        // The file changed on disk while this tab has unsaved edits: every save path (⌘S,
+        // autosave, the merged view's Save) stops until Reload from disk or Keep mine is chosen.
+        if tab.disk_changed {
+            self.status = format!(
+                "{} changed on disk: choose Reload from disk or Keep mine before saving",
+                tab.path.display()
+            );
+            return false;
         }
         let job = saver::SaveJob {
             path: tab.path.clone(),
@@ -1092,6 +1165,9 @@ impl App {
             dirty: tab.dirty(),
             auto,
         };
+        // The merged view was resolved from the old file: its links are off until a new load
+        // (again when the write lands, for a load that starts meanwhile).
+        self.manifest_view.invalidate(&job.path);
         let (tx, ctx) = (self.save_tx.clone(), self.ctx.clone());
         self.saves_pending += 1;
         saver::run(move || {
@@ -1106,12 +1182,15 @@ impl App {
                 c.request_repaint();
             }
         });
+        true
     }
 
     /// Applies the saves the save thread finished, in the order they were made.
     fn poll_saves(&mut self) {
         while let Ok(d) = self.save_rx.try_recv() {
             self.saves_pending = self.saves_pending.saturating_sub(1);
+            let written = d.outcome == saver::Outcome::Written;
+            let path = d.path.clone();
             // a tab closed meanwhile (or another project) gets the status only
             let tab = self.tabs.iter_mut().find(|t| t.path == d.path);
             match d.outcome {
@@ -1136,6 +1215,9 @@ impl App {
                         }
                     }
                     self.status = format!("Saved {}", d.path.display());
+                    // The merged view was resolved from the old file: its links are off until a
+                    // new load.
+                    self.manifest_view.invalidate(&d.path);
                     // a build file may set another compileSdk: read again at the next lookup
                     if d.path
                         .extension()
@@ -1158,6 +1240,8 @@ impl App {
                 }
                 saver::Outcome::Failed(s) => self.status = s,
             }
+            // the merged view's Save reports its batch once the last of it landed
+            self.manifest_save_done(&path, written);
         }
         self.run_after_saves();
     }
@@ -1438,6 +1522,9 @@ impl App {
     }
 
     fn goto_definition(&mut self) {
+        if self.goto_manifest_source() {
+            return;
+        }
         self.settle(true);
         self.cancel_lib_jump(); // a jump still waiting for a download is replaced by this one
         self.goto_pending = None;
@@ -2128,6 +2215,7 @@ impl App {
                 }
                 self.after_install(code == Some(0), ctx);
                 self.outputs_gen += 1;
+                self.manifest_gen += 1;
                 self.collect_build_problems(since);
                 // a build can write new stability dumps or Compose compiler reports
                 if let Some(p) = self.project.take() {
@@ -2382,7 +2470,7 @@ impl App {
 
     /// Puts one uncommitted change back to its HEAD lines (the click on a change bar).
     fn revert_hunk(&mut self, h: &crate::git::Hunk) {
-        if self.refuse_during_checkout() {
+        if self.refuse_during_checkout() || self.active_editor_readonly() {
             return;
         }
         let Some(t) = self.tabs.get_mut(self.active) else {
@@ -2403,6 +2491,17 @@ impl App {
 
     /// Runs one command, from a shortcut or a menu.
     fn run(&mut self, action: Action, ctx: &egui::Context) {
+        if self.merged_manifest_selected()
+            && matches!(action, Action::Complete | Action::Find | Action::Replace | Action::FindNext
+                | Action::FindPrev)
+        {
+            return;
+        }
+        if self.active_editor_readonly()
+            && matches!(action, Action::Rename | Action::ExtractVariable | Action::OptimizeImports | Action::QuickFix)
+        {
+            return;
+        }
         // commands that change files or start a build wait for a running checkout
         let edits = matches!(
             action,
@@ -2449,6 +2548,7 @@ impl App {
             Action::FindNext | Action::FindPrev if self.find.is_none() => self.open_find(),
             Action::FindNext => self.find_step(true),
             Action::FindPrev => self.find_step(false),
+            Action::Build if self.merged_manifest_selected() => self.build_manifest(ctx),
             Action::Build => self.build_module(ctx),
             Action::Settings => self.show_settings = true,
             Action::LocalHistory => {
@@ -2470,6 +2570,7 @@ impl App {
             Action::DuplicateLine => self.line_edit(|t, s| Some(edit::duplicate_lines(t, s))),
             Action::MoveLineUp => self.line_edit(|t, s| edit::move_lines(t, s, true)),
             Action::MoveLineDown => self.line_edit(|t, s| edit::move_lines(t, s, false)),
+            Action::Save if self.merged_manifest_selected() => self.save_manifest_inputs(),
             Action::Save => self.save(),
             Action::CloseTab => self.close_tab(self.active),
             Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
@@ -2514,8 +2615,15 @@ impl App {
         }
     }
 
+    fn active_editor_readonly(&self) -> bool {
+        self.merged_manifest_selected() || self.tabs.get(self.active).is_some_and(|tab| tab.readonly)
+    }
+
     /// Applies a line command to the active tab's selection (or cursor line).
     fn line_edit(&mut self, f: impl Fn(&str, std::ops::Range<usize>) -> Option<(String, usize)>) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -3405,17 +3513,22 @@ impl App {
             return;
         }
         let mut close = None;
+        let mut select = None;
         egui::ScrollArea::horizontal()
             .id_salt("tabs")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (i, t) in self.tabs.iter().enumerate() {
-                        let (clicked, closed) = tab_widget(ui, t, i == self.active);
+                        let merged = i == self.active && self.merged_manifest_selected();
+                        let (clicked, closed) = tab_widget(ui, t, i == self.active && !merged);
                         if clicked {
-                            self.active = i;
-                            self.completion = None;
-                            self.fetches.cancel(); // a library jump still waiting is dropped
+                            select = Some((i, None));
+                        }
+                        if i == self.active && !t.readonly && self.manifest_tab_available(&t.path)
+                            && ui.selectable_label(merged, "Merged Manifest").clicked()
+                        {
+                            select = Some((i, Some(t.path.clone())));
                         }
                         if closed {
                             close = Some(i);
@@ -3425,6 +3538,15 @@ impl App {
             });
         if let Some(i) = close {
             self.close_tab(i);
+            return;
+        }
+        if let Some((i, merged)) = select {
+            self.active = i;
+            self.select_merged_manifest(merged);
+            self.fetches.cancel(); // a library jump still waiting is dropped
+        }
+        if self.merged_manifest_selected() {
+            self.merged_manifest(ui);
             return;
         }
         let crumb_id = self.breadcrumb(ui);
@@ -4153,6 +4275,9 @@ impl App {
         let Some(item) = c.items.get(c.selected).cloned() else {
             return;
         };
+        if self.active_editor_readonly() {
+            return;
+        }
         let t = &mut self.tabs[self.active];
         let end = word_bounds(&t.text, t.cursor).1.max(t.cursor);
         if let Some(tpl) = item.template {
@@ -5900,6 +6025,38 @@ fn config_dir_of(
 
 fn setting_file(name: &str) -> Option<PathBuf> {
     config_dir().map(|d| d.join(name))
+}
+
+/// Writes a project's read-only registry on a worker. Writes are numbered: a slower older one
+/// never replaces a newer one.
+fn persist_readonly(root: PathBuf, paths: Vec<String>) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static WRITTEN: Mutex<u64> = Mutex::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seq > *written {
+            *written = seq;
+            save_setting(&readonly_setting(&root), &paths.join("\n"));
+        }
+    });
+}
+
+/// The name of a per-project setting: `prefix` plus a hash of the project root.
+fn project_setting(prefix: &str, root: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    format!("{prefix}-{:x}", hasher.finish())
+}
+
+/// The setting that holds a project's read-only contributor paths.
+fn readonly_setting(root: &Path) -> String {
+    project_setting("readonly-paths", root)
 }
 
 fn load_setting(name: &str) -> Option<String> {

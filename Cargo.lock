@@ -867,6 +867,7 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "rfd",
+ "roxmltree",
  "serde_json",
  "zip",
 ]

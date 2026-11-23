@@ -128,6 +128,7 @@ Good to know:
 | New Kotlin file | ⌘N, the **+** on the Project header, or right-click a file in the tree → New Kotlin file here: Composable screen (with a preview), ViewModel (with a UI state class), class, data class, interface, object, enum, Activity (Compose; also added to the module's manifest), Fragment, or an empty file. The package comes from the folder |
 | Android icons | Files in the tree, on tabs and in the filter list show what they hold: Activity, Fragment, ViewModel, Service, Receiver, Application, Room DAO / database, composables, tests, interface, object |
 | Manifest links | A link above each Activity, Service, Receiver, Provider or Application class that a manifest declares ("Launcher activity" for the one with the launcher intent filter). Click it to open its entry in `AndroidManifest.xml` |
+| Merged Manifest | The **Merged Manifest** button on a manifest tab (or a module's `build.gradle` when the module has no source manifest) shows the AGP-merged XML read-only, coloured by where each element and attribute came from; click a link to open the contributing manifest. It reads the build's own merger report, so build the selected variant first (Build in this view runs that variant's manifest task). A report restored from another checkout is mapped into this one only when the report's own module manifest proves the old checkout prefix, and a record maps only if it starts with that prefix and lands on a local module's default source manifest or merged output; anything else stays an outside, read-only file |
 | Crash note | While Logcat streams (its tab is picked, even when the bottom panel is hidden), a crash of your app (`FATAL EXCEPTION`) shows a note: "App crashed: NullPointerException: … at Home.kt:42". Click it to open that line |
 | Lint and detekt in Problems | After a Gradle run (`lint`, `detekt`, or any task that runs them), the reports it wrote (`build/reports/lint-results-*.xml`, `build/reports/detekt/*.xml`) show in Problems and as underlines, as `[lint HardcodedText] …` / `[detekt LongMethod] …`, errors and warnings apart. Only reports written by that run are read, so old ones never come back |
 | Translations | Project menu → Translations…, or the action palette: every string resource × every `values-xx` folder in one table, with a filter and "Only missing". Missing ones are red; `translatable="false"` strings show "not translated". Click a cell to edit it; Enter saves it in that folder's `strings.xml` (a new entry goes into `res/values-xx/strings.xml` next to the default one). `'`, `&` and `<` are escaped for you |
@@ -216,3 +217,18 @@ These are unusual spellings, races that need exact timing, and sizes no normal p
 - An acronym in a property name is tried up to 16 capitals and 128 characters; longer ones get their plain getter and setter names only.
 - Words that no file spells any more stay in the running index until the project is opened again; the saved copy drops them once they are more than a quarter of its dictionary (a smaller share stays in the copy and comes back on a clean reopen).
 - Another project's saved copies are pruned when that project saves, and by age and total size at any save.
+
+## Merged Manifest: known limits
+
+- A project whose build script moves the manifest (`manifest.srcFile`) is never remapped from another checkout; its contributors open as outside, read-only files.
+- A report restored from another checkout is mapped only when the module's own manifest record proves the old prefix. A dependency record in a report whose own manifest is local is not mapped.
+- The second freshness check after a contributor is read is not covered by a test (the window is a few milliseconds).
+- Whether a module has no source manifest is cached for three seconds, so a manifest created by hand shows its merged button after that time.
+- Dependency chains longer than 128 modules, and loops through other spellings of the same path, end the load with "could not be read".
+- Windows paths are not handled.
+- A superseded load is cancelled between modules, not inside the parse of one very large report.
+- The 400-module scale test runs the loader directly; it does not drive the editor jump through the UI worker.
+- Repeated elements that one report record covers (for example many `<data>` merged into one filter) are linked only when the contributor's source has the same number of such siblings; otherwise they stay unlinked rather than pointing at the first one. On a large app this leaves a few hundred deep-link spans without a link.
+- A build script newer than the merge makes it stale only when its content differs from what an earlier open of the view saw (scripts are hashed, not parsed); the very first look at a project trusts a script that is newer than the merge.
+- Variant discovery reads the module's build script on the UI thread, at most every three seconds.
+- Several superseded loads can briefly overlap (the old one stops at the next module), and the read-only registry is rewritten on a worker without ordering between two quick writes.

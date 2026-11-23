@@ -18,7 +18,7 @@ impl App {
             return;
         }
         let id = egui::Id::unique(("editor", &t.path));
-        if !ui.memory(|m| m.has_focus(id)) || self.completion.is_some() {
+        if t.readonly || !ui.memory(|m| m.has_focus(id)) || self.completion.is_some() {
             return;
         }
         if self.template_key(ui) {

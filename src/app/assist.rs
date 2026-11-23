@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 
 /// The ⌥Enter list at the caret.
 pub(super) struct FixPopup {
-    fixes: Vec<Fix>,
-    selected: usize,
-    pos: egui::Pos2,
+    pub(super) fixes: Vec<Fix>,
+    pub(super) selected: usize,
+    pub(super) pos: egui::Pos2,
     /// The frame it opened in: the key press that opened it is not a click outside.
-    frame: u64,
+    pub(super) frame: u64,
+    /// The tab and buffer revision the fixes were computed for.
+    pub(super) origin: PathBuf,
+    pub(super) rev: u64,
 }
 
 /// The New file window.
@@ -56,7 +59,7 @@ fn add_imports(text: &mut String, imports: &[impl AsRef<str>], cursor: &mut usiz
 }
 
 /// Reads a module's build file (`build.gradle.kts` or `build.gradle`).
-fn build_text(m: &Module) -> String {
+pub(super) fn build_text(m: &Module) -> String {
     ["build.gradle.kts", "build.gradle"]
         .iter()
         .find_map(|f| std::fs::read_to_string(m.dir.join(f)).ok())
@@ -164,6 +167,8 @@ impl App {
             selected: 0,
             pos: self.caret_pos.unwrap_or(egui::pos2(200.0, 200.0)),
             frame: self.frames,
+            origin: t.path.clone(),
+            rev: t.rev,
         });
     }
 
@@ -216,8 +221,22 @@ impl App {
             .collect()
     }
 
+    /// Applies a fix of the popup only to the tab and buffer it was computed for, and never to a
+    /// read-only view.
+    pub(super) fn apply_fix_for(&mut self, p: &FixPopup, i: usize) {
+        let current = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.path == p.origin && t.rev == p.rev);
+        if self.active_editor_readonly() || !current {
+            self.status = "The quick fix is out of date".into();
+            return;
+        }
+        self.apply_fix(p.fixes[i].clone());
+    }
+
     fn apply_fix(&mut self, f: Fix) {
-        if self.refuse_during_checkout() {
+        if self.refuse_during_checkout() || self.active_editor_readonly() {
             return;
         }
         let Some(t) = self.tabs.get_mut(self.active) else {
@@ -308,7 +327,7 @@ impl App {
             self.fix_popup = None;
         } else if key(Key::Enter) {
             let p = self.fix_popup.take().expect("checked above");
-            self.apply_fix(p.fixes[p.selected].clone());
+            self.apply_fix_for(&p, p.selected);
         }
     }
 
@@ -337,7 +356,7 @@ impl App {
         let opened_now = p.frame == self.frames;
         if let Some(i) = chosen {
             let p = self.fix_popup.take().expect("shown above");
-            self.apply_fix(p.fixes[i].clone());
+            self.apply_fix_for(&p, i);
         } else if !opened_now && area.response.clicked_elsewhere() {
             self.fix_popup = None;
         }
@@ -347,6 +366,9 @@ impl App {
 
     /// Replaces `start..end` with the template, indented like its line, and adds its imports.
     pub(super) fn expand_template(&mut self, start: usize, end: usize, t: &Template) {
+        if self.active_editor_readonly() {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -498,7 +520,7 @@ impl App {
     }
 
     /// Declares a new Activity in its module's main manifest.
-    fn add_to_manifest(&mut self, file: &Path, package: &str, class: &str) {
+    pub(super) fn add_to_manifest(&mut self, file: &Path, package: &str, class: &str) {
         let Some(m) = self.project.as_ref().and_then(|p| p.module_of(file)) else {
             return;
         };
@@ -508,6 +530,10 @@ impl App {
         } else {
             format!("{package}.{class}")
         };
+        if self.write_protected(&manifest) {
+            self.status = format!("Created {class}.kt; {} is read-only, add it yourself", manifest.display());
+            return;
+        }
         // a tab with typing not saved would lose the entry on its next save
         let added = self
             .unsaved_tab([manifest.as_path()])
@@ -530,7 +556,14 @@ impl App {
     /// Reads the app module's build variants (on open and when the picker opens).
     pub(super) fn load_variants(&mut self) {
         let Some(p) = &self.project else { return };
-        let Some((m, _)) = crate::device::app_modules(p).into_iter().next() else {
+        // The app module's variants (Run App, tests); a project with only Android libraries uses
+        // the first library, so the Merged Manifest view can pick its variant.
+        let module = crate::device::app_modules(p)
+            .into_iter()
+            .next()
+            .map(|(m, _)| m)
+            .or_else(|| p.modules.iter().find(|m| is_android(&build_text(m))).cloned());
+        let Some(m) = module else {
             self.variants.clear();
             return;
         };
@@ -547,26 +580,43 @@ impl App {
     /// The build variant picker, next to the device picker. ▶ App installs this variant, and
     /// unit tests run for it.
     pub(super) fn variant_combo(&mut self, ui: &mut Ui) {
-        if self.variants.is_empty() {
+        // In the Merged Manifest view the picker lists the selected module's own variants.
+        let merged = self.merged_manifest_selected();
+        let list = if merged {
+            self.selected_module_variants()
+        } else {
+            self.variants.clone()
+        };
+        if list.is_empty() {
             return;
         }
+        let shown = if merged {
+            self.merged_variant()
+        } else {
+            self.variant.clone()
+        };
         let r = egui::ComboBox::from_id_salt("build_variant")
-            .selected_text(self.variant.clone())
+            .selected_text(shown.clone())
             .width(110.0)
             .show_ui(ui, |ui| {
-                for v in self.variants.clone() {
-                    if ui.selectable_label(self.variant == v, &v).clicked() {
-                        self.variant = v;
-                        self.save_session(true);
+                for v in list.clone() {
+                    if ui.selectable_label(shown == v, &v).clicked() {
+                        if merged {
+                            // The merged view's pick is per module; Run App keeps its variant.
+                            self.pick_merged_variant(v);
+                        } else {
+                            self.variant = v;
+                            self.save_session(true);
+                        }
                     }
                 }
             });
         super::run_ui::name_combo(&r.response, "Build variant");
-        if r.response.clicked() {
+        if r.response.clicked() && !merged {
             self.load_variants();
         }
         r.response
-            .on_hover_text("Build variant: ▶ App installs it, and unit tests run for it");
+            .on_hover_text("Variant for Run App, unit tests, and the Merged Manifest view");
     }
 
     // ---------- JUnit ----------

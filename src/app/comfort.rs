@@ -514,13 +514,21 @@ impl App {
             .collect()
     }
 
+    /// The unsaved-edits window's save: an explicit "keep my version", so for a file changed on
+    /// disk it is the Keep mine choice (the version on disk goes to local history as it is
+    /// replaced).
     fn save_tabs(&mut self, tabs: &[usize]) {
-        let active = self.active;
         for &i in tabs {
-            self.active = i;
-            self.save();
+            let Some(t) = self.tabs.get_mut(i) else {
+                continue;
+            };
+            let bar = (std::mem::take(&mut t.disk_changed), t.unreadable.take());
+            // not queued (a checkout runs, a protected file): the bar stays up
+            if !self.save_tab_at(i, false) {
+                let t = &mut self.tabs[i];
+                (t.disk_changed, t.unreadable) = bar;
+            }
         }
-        self.active = active;
     }
 
     /// The "Unsaved edits" window listing tabs `tabs`, with `buttons` (keep mine, keep a copy,
@@ -766,6 +774,9 @@ impl App {
         };
         let mut open = !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let versions = history(&path);
+        // A protected file (a library, an outside manifest) cannot be restored into.
+        let protected_file =
+            self.write_protected(&path) || self.tabs.iter().any(|t| t.path == path && t.readonly);
         let mut pick: Option<(PathBuf, bool)> = None;
         let name = path
             .file_name()
@@ -784,7 +795,8 @@ impl App {
                         if ui.button("Show diff").clicked() {
                             pick = Some((v.file.clone(), false));
                         }
-                        if ui.button("Restore").on_hover_text("Puts this version in the editor; save to keep it").clicked() {
+                        let protected = protected_file;
+                        if ui.add_enabled(!protected, egui::Button::new("Restore")).on_hover_text(if protected { "This file is read-only" } else { "Puts this version in the editor; save to keep it" }).clicked() {
                             pick = Some((v.file.clone(), true));
                         }
                     });
@@ -794,6 +806,12 @@ impl App {
         if let Some((file, restore)) = pick {
             if restore {
                 if self.refuse_during_checkout() {
+                    return;
+                }
+                // the button is off for it; a click that still arrives is refused here too
+                if protected_file {
+                    self.status = format!("{name} is read-only");
+                    self.history_for = None;
                     return;
                 }
                 match std::fs::read(&file).map(String::from_utf8) {

@@ -1,0 +1,75 @@
+-- Merging decision tree log ---
+manifest
+ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:1:1-9:12
+MERGED from @FIXTURE@/app/src/main/AndroidManifest.xml:1:1-9:12
+INJECTED from @FIXTURE@/app/src/release/AndroidManifest.xml:1:1-3:12
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:2:1-21:12
+MERGED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:1:1-5:12
+	package
+		INJECTED from @FIXTURE@/app/src/release/AndroidManifest.xml
+	xmlns:tools
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:2:5-51
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:2:5-51
+	xmlns:android
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:1:11-69
+application
+ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:3:5-7:19
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:7:5-19:19
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:7:5-19:19
+MERGED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:2:5-4:19
+MERGED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:2:5-4:19
+	android:label
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:3:18-41
+		REJECTED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:9:9-32
+	android:allowBackup
+		REJECTED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:8:9-35
+	tools:remove
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:4:9-43
+	tools:replace
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:3:42-71
+activity#example.fixture.feature.Shared
+ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:5:9-92
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:10:9-12:38
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:10:9-12:38
+	android:enabled
+		ADDED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:12:13-35
+	android:exported
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:5:65-89
+	android:name
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:5:19-64
+service#example.fixture.feature.Removed
+ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:6:9-87
+REJECTED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:14:9-67
+	tools:node
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:6:65-84
+	android:name
+		ADDED from @FIXTURE@/app/src/main/AndroidManifest.xml:6:18-64
+uses-permission#android.permission.INTERNET
+ADDED from @FIXTURE@/app/src/release/AndroidManifest.xml:2:5-67
+	android:name
+		ADDED from @FIXTURE@/app/src/release/AndroidManifest.xml:2:22-64
+uses-sdk
+INJECTED from @FIXTURE@/app/src/release/AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from @FIXTURE@/app/src/release/AndroidManifest.xml
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:5:5-44
+MERGED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:5:5-44
+	android:minSdkVersion
+		INJECTED from @FIXTURE@/app/src/release/AndroidManifest.xml
+provider#example.fixture.feature.Provider
+ADDED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:16:9-18:62
+	android:authorities
+		ADDED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:18:13-59
+	android:name
+		ADDED from [:feature] @FIXTURE@/feature/build/intermediates/merged_manifest/release/processReleaseManifest/AndroidManifest.xml:17:13-60
+receiver#example.fixture.aar.LibraryReceiver
+ADDED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:3:9-78
+	android:exported
+		ADDED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:3:51-75
+	android:name
+		ADDED from [example.fixture:library:1.0] @FIXTURE@/aar/AndroidManifest.xml:3:19-50
+uses-permission#android.permission.WRITE_EXTERNAL_STORAGE
+IMPLIED from @FIXTURE@/app/src/release/AndroidManifest.xml:1:1-3:12 reason: example.fixture.aar has a targetSdkVersion < 4
+uses-permission#android.permission.READ_PHONE_STATE
+IMPLIED from @FIXTURE@/app/src/release/AndroidManifest.xml:1:1-3:12 reason: example.fixture.aar has a targetSdkVersion < 4
+uses-permission#android.permission.READ_EXTERNAL_STORAGE
+IMPLIED from @FIXTURE@/app/src/release/AndroidManifest.xml:1:1-3:12 reason: example.fixture.aar requested WRITE_EXTERNAL_STORAGE

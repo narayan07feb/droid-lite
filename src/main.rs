@@ -21,6 +21,7 @@ mod libs;
 mod libsrc;
 mod logcat;
 mod lsp;
+mod manifest;
 mod plugins;
 mod preview;
 mod preview_base;

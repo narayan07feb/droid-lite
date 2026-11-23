@@ -1,0 +1,19 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'example.fixture.app'
+    compileSdk 35
+    defaultConfig { minSdk 23 }
+}
+
+def fixtureAar = tasks.register('fixtureAar', Zip) {
+    archiveFileName = 'fixture.aar'
+    destinationDirectory = layout.buildDirectory.dir('fixture-aar')
+    from rootProject.file('aar/AndroidManifest.xml')
+}
+
+dependencies {
+    implementation project(':feature')
+    implementation project(':nosrc')
+    implementation files(fixtureAar)
+}
