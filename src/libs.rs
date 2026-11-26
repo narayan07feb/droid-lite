@@ -255,6 +255,38 @@ fn find_artifact(cache: &Path, group: &str, name: &str, version: Option<&str>) -
     }
 }
 
+/// What a Gradle `.module` file's Android runtime variant (else its JVM one) points to: the module
+/// that has its code (`available-at`) and its dependencies. A Compose Multiplatform root such as
+/// `org.jetbrains.compose.runtime:runtime` has no `-android` artifact: its Android variant depends
+/// on `androidx.compose.runtime:runtime`, which only this file says.
+fn module_android_deps(module: &str) -> Vec<(String, String, Option<String>)> {
+    let Ok(m) = serde_json::from_str::<serde_json::Value>(module) else {
+        return Vec::new();
+    };
+    let variants = m["variants"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(v) = ["androidJvm", "jvm"].iter().find_map(|p| {
+        let mut runtime: Vec<&serde_json::Value> = variants
+            .iter()
+            .filter(|v| {
+                v["attributes"]["org.jetbrains.kotlin.platform.type"] == *p
+                    && v["attributes"]["org.gradle.usage"] == "java-runtime"
+            })
+            .collect();
+        // an Android library publishes debug and release variants: release, like a release build
+        runtime.sort_by_key(|v| !v["name"].as_str().unwrap_or("").starts_with("release"));
+        runtime.first().copied()
+    }) else {
+        return Vec::new();
+    };
+    let coord = |d: &serde_json::Value| -> Option<(String, String, Option<String>)> {
+        let ver = &d["version"];
+        let version = ver.as_str().or_else(|| ["strictly", "requires", "prefers"].iter().find_map(|k| ver[k].as_str()));
+        Some((d["group"].as_str()?.into(), d["module"].as_str()?.into(), version.map(String::from)))
+    };
+    let deps = v["dependencies"].as_array().map(Vec::as_slice).unwrap_or_default();
+    coord(&v["available-at"]).into_iter().chain(deps.iter().filter_map(coord)).collect()
+}
+
 /// `<dependency>` entries of a pom that ship with the library (compile / runtime, not optional).
 fn pom_deps(pom: &str) -> Vec<(String, String, Option<String>)> {
     let tag = |block: &str, t: &str| {
@@ -413,6 +445,10 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
                 && let Ok(p) = std::fs::read_to_string(f)
             {
                 queue.extend(pom_deps(&p));
+            } else if f.extension().is_some_and(|e| e == "module")
+                && let Ok(m) = std::fs::read_to_string(f)
+            {
+                queue.extend(module_android_deps(&m));
             }
         }
         arts.push((g, a, art));
@@ -794,6 +830,54 @@ pub(crate) mod tests {
         jar(&c.join("demo.lib/core/2.0/ccc/core-2.0.jar"), &[]);
         jar(&c.join("demo.lib/core/1.0/ddd/core-1.0.jar"), &[]);
         true
+    }
+
+    /// A Compose Multiplatform root with no `-android` artifact: its Android variant's dependency (in
+    /// the `.module` file only) is what a preview compiles against.
+    #[test]
+    fn a_multiplatform_roots_android_variant_brings_its_dependencies() {
+        let module = r#"{"variants":[
+            {"name":"desktopRuntimeElements-published","attributes":{"org.gradle.usage":"java-runtime","org.jetbrains.kotlin.platform.type":"jvm"},
+             "available-at":{"group":"demo.kmp","module":"runtime-desktop","version":"1.0"}},
+            {"name":"debugRuntimeElements-published","attributes":{"org.gradle.usage":"java-runtime","org.jetbrains.kotlin.platform.type":"androidJvm"},
+             "dependencies":[{"group":"demo.debug","module":"runtime","version":{"requires":"9"}}]},
+            {"name":"releaseApiElements-published","attributes":{"org.gradle.usage":"java-api","org.jetbrains.kotlin.platform.type":"androidJvm"},
+             "dependencies":[{"group":"demo.api","module":"runtime","version":{"requires":"9"}}]},
+            {"name":"releaseRuntimeElements-published","attributes":{"org.gradle.usage":"java-runtime","org.jetbrains.kotlin.platform.type":"androidJvm"},
+             "dependencies":[{"group":"demo.androidx","module":"runtime","version":{"requires":"1.2"}},{"group":"demo.any","module":"x"}]}
+        ]}"#;
+        let c = |g: &str, a: &str, v: Option<&str>| (g.to_string(), a.to_string(), v.map(String::from));
+        assert_eq!(
+            module_android_deps(module),
+            [c("demo.androidx", "runtime", Some("1.2")), c("demo.any", "x", None)],
+            "the Android release runtime variant, not the desktop, debug or api one"
+        );
+        let jvm_only = r#"{"variants":[{"name":"jvmRuntimeElements-published","attributes":{"org.gradle.usage":"java-runtime","org.jetbrains.kotlin.platform.type":"jvm"},
+            "available-at":{"group":"demo.kmp","module":"lib-jvm","version":"2.0"}}]}"#;
+        assert_eq!(module_android_deps(jvm_only), [c("demo.kmp", "lib-jvm", Some("2.0"))], "else the JVM one, where its code is");
+        assert!(module_android_deps("not json").is_empty());
+
+        let home = std::env::temp_dir().join(format!("droid-lite-gradle-kmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let put = |rel: &str, text: &str| {
+            let p = home.join("caches/modules-2/files-2.1").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        put("demo.kmp/runtime/1.0/h1/runtime-1.0.pom", "<project></project>");
+        put("demo.kmp/runtime/1.0/h2/runtime-1.0.module", module);
+        let code = put("demo.androidx/runtime/1.2/h3/runtime-1.2.jar", "jar");
+        let root = home.join("project");
+        std::fs::create_dir_all(root.join("gradle")).unwrap();
+        std::fs::write(root.join("gradle/libs.versions.toml"), "[libraries]\nruntime = { module = \"demo.kmp:runtime\", version = \"1.0\" }\n").unwrap();
+        let _guard = crate::app::test_lock();
+        // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
+        unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+        let archives = class_archives(&root, &[]);
+        unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+        assert_eq!(archives, [code]);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
