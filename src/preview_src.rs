@@ -20,6 +20,9 @@ pub struct Packages {
     /// added or removed changes only its own entries.
     sources: HashMap<PathBuf, (String, Vec<(String, String)>)>,
     builds: HashMap<PathBuf, String>,
+    /// A Compose Multiplatform module's build file -> the `Res` code its last Gradle build generated
+    /// (read as project sources) and its Android assets folder (`composeResources/<package>/…`).
+    compose_res: BTreeMap<PathBuf, (Vec<PathBuf>, Option<PathBuf>)>,
     /// Files read so far, for tests.
     pub reads: usize,
 }
@@ -122,20 +125,24 @@ impl Packages {
         }
     }
 
+    fn add_source(&mut self, f: &Path) {
+        if self.sources.contains_key(f) {
+            return;
+        }
+        self.reads += 1;
+        if let Ok(text) = std::fs::read_to_string(f) {
+            let pkg = package_of(&text);
+            self.by_package.entry(pkg.clone()).or_default().push(f.to_path_buf());
+            self.names.insert(f.to_path_buf(), declared(&text));
+            let ann = if text.contains("annotation class ") { crate::preview_spec::annotation_classes(&text) } else { Vec::new() };
+            self.annotation_classes.extend(ann.iter().cloned());
+            self.sources.insert(f.to_path_buf(), (pkg, ann));
+        }
+    }
+
     fn add(&mut self, f: &Path) {
         if is_main_source(f) {
-            if self.sources.contains_key(f) {
-                return;
-            }
-            self.reads += 1;
-            if let Ok(text) = std::fs::read_to_string(f) {
-                let pkg = package_of(&text);
-                self.by_package.entry(pkg.clone()).or_default().push(f.to_path_buf());
-                self.names.insert(f.to_path_buf(), declared(&text));
-                let ann = if text.contains("annotation class ") { crate::preview_spec::annotation_classes(&text) } else { Vec::new() };
-                self.annotation_classes.extend(ann.iter().cloned());
-                self.sources.insert(f.to_path_buf(), (pkg, ann));
-            }
+            self.add_source(f);
         } else if f.file_name().is_some_and(|n| n == "build.gradle.kts" || n == "build.gradle")
             && let Some(dir) = f.parent()
         {
@@ -154,7 +161,20 @@ impl Packages {
                 self.res_by_namespace.insert(ns.clone(), res);
                 self.builds.insert(f.to_path_buf(), ns);
             }
+            let (kt, assets) = compose_res(dir);
+            for k in &kt {
+                self.add_source(k);
+            }
+            if !kt.is_empty() || assets.is_some() {
+                self.compose_res.insert(f.to_path_buf(), (kt, assets));
+            }
         }
+    }
+
+    /// The Compose Multiplatform modules' Android assets folders, where `painterResource` and
+    /// `Font` read their `composeResources` files.
+    pub fn compose_assets(&self) -> impl Iterator<Item = &PathBuf> {
+        self.compose_res.values().filter_map(|(_, a)| a.as_ref())
     }
 
     fn remove(&mut self, f: &Path) {
@@ -170,8 +190,15 @@ impl Packages {
                 // another file may declare the same name: made again from the files left
                 self.annotation_classes = self.sources.values().flat_map(|(_, a)| a.iter().cloned()).collect();
             }
-        } else if let Some(ns) = self.builds.remove(f) {
-            self.res_by_namespace.remove(&ns);
+        } else {
+            if let Some(ns) = self.builds.remove(f) {
+                self.res_by_namespace.remove(&ns);
+            }
+            if let Some((kt, _)) = self.compose_res.remove(f) {
+                for k in kt {
+                    self.remove(&k);
+                }
+            }
         }
     }
 
@@ -288,6 +315,30 @@ fn res_dirs(module: &Path) -> Vec<PathBuf> {
     walk(module, true, 0, &mut out);
     out.sort();
     out
+}
+
+/// What a Compose Multiplatform module's last Gradle build made for its `composeResources`: the
+/// `Res` object and its accessors (`Res.drawable.icon`), and the Android assets folder the files
+/// are copied to. Not the resource collectors (`expect`/`actual` maps of every resource).
+fn compose_res(module: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "kt") {
+                out.push(p);
+            }
+        }
+    }
+    let generated = module.join("build/generated/compose/resourceGenerator/kotlin");
+    let mut kt = Vec::new();
+    for set in ["commonResClass", "commonMainResourceAccessors"] {
+        walk(&generated.join(set), &mut kt);
+    }
+    kt.sort();
+    let assets = module.join("build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets");
+    (kt, assets.is_dir().then_some(assets))
 }
 
 /// `namespace = "org.example.feature.onboarding"` (or `android.namespace = …`) in a build file.
@@ -562,5 +613,33 @@ mod tests {
         assert_eq!(java.matches("ic_phone").count(), 1, "one name per resource across qualifiers");
         let _ = std::fs::remove_dir_all(&d);
     }
-}
 
+    /// A Compose Multiplatform module: the `Res` code its last Gradle build generated compiles with
+    /// the preview that uses it, and its assets folder goes to the renderer; dropping the module's
+    /// build file drops both.
+    #[test]
+    fn compose_resources_code_and_assets_come_from_the_modules_build() {
+        let d = std::env::temp_dir().join(format!("dl-psrc-cmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let screen = write(&d, "app/src/main/kotlin/demo/ui/Screen.kt",
+            "package demo.ui\n\nimport demo.kit.generated.resources.Res\nimport demo.kit.generated.resources.star\n\nfun Screen() = Res.drawable.star\n");
+        let build = write(&d, "kit/build.gradle.kts", "kotlin {\n    androidLibrary {\n        namespace = \"demo.kit\"\n    }\n}\n");
+        let generated = "kit/build/generated/compose/resourceGenerator/kotlin";
+        let res = write(&d, &format!("{generated}/commonResClass/demo/kit/generated/resources/Res.kt"),
+            "package demo.kit.generated.resources\n\ninternal object Res {\n  public object drawable\n}\n");
+        let star = write(&d, &format!("{generated}/commonMainResourceAccessors/demo/kit/generated/resources/Drawable0.commonMain.kt"),
+            "package demo.kit.generated.resources\n\ninternal val Res.drawable.star: String by lazy { \"drawable:star\" }\n");
+        write(&d, &format!("{generated}/commonMainResourceCollectors/demo/kit/generated/resources/ExpectResourceCollectors.kt"),
+            "package demo.kit.generated.resources\n\ninternal expect val Res.allDrawableResources: Map<String, String>\n");
+        let assets = d.join("kit/build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets");
+        write(&assets, "composeResources/demo.kit.generated.resources/drawable/star.png", "png");
+        let mut pk = Packages::read(&[screen.clone(), build.clone()]);
+        let text = std::fs::read_to_string(&screen).unwrap();
+        assert_eq!(pk.closure(&screen, &text, 100).unwrap().0, [star.clone(), res.clone()], "Res and the used accessor, not the expect collectors");
+        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&assets]);
+        pk.update(&[], &[&build]);
+        assert!(pk.closure(&screen, &text, 100).unwrap().0.is_empty(), "no build file, no generated code");
+        assert_eq!(pk.compose_assets().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

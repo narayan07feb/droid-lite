@@ -486,6 +486,9 @@ impl State {
                 let lc = self.reads.libs.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
                 let (mut cp, lib_r) = (lc.jars, lc.rjava);
                 self.assets = lc.assets;
+                // the project's Compose Multiplatform resources load like a library's assets
+                let pk = &self.reads.packages.as_ref().unwrap().1;
+                self.assets.extend(pk.compose_assets().map(|a| a.to_string_lossy().into_owned()));
                 // the project's own Compose runs the preview when the Gradle cache has it
                 if cp.iter().any(|j| j.contains("/androidx.compose.runtime/")) {
                     match project_r(&self.reads.packages.as_ref().unwrap().1, &lib_r) {
@@ -2543,6 +2546,49 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
             files[1..].to_vec(),
         )
         .expect("drawn");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].1.is_ok(), "{:?}", cards[0].1.as_ref().err());
+    }
+
+    /// A Compose Multiplatform module's `composeResources`: the `Res` code its Gradle build generated
+    /// compiles with the preview, and `painterResource(Res.drawable.star)` reads the file from the
+    /// module's assets folder. Generic names only. Not run by default (see above).
+    #[test]
+    #[ignore]
+    fn real_worker_draws_a_compose_multiplatform_resource() {
+        let Some(pv) = std::env::var_os("DROID_LITE_REAL_PREVIEW_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let _lock = crate::app::test_lock();
+        let d = tmp("realcmpres");
+        let versions = format!(
+            "{REAL_VERSIONS}resources = {{ module = \"org.jetbrains.compose.components:components-resources-android\", version = \"1.10.2\" }}\n"
+        );
+        let generated = "kit/build/generated/compose/resourceGenerator/kotlin";
+        let res = format!("{generated}/commonResClass/demo/kit/generated/resources/Res.kt");
+        let star = format!("{generated}/commonMainResourceAccessors/demo/kit/generated/resources/Drawable0.commonMain.kt");
+        let files = write_project(
+            &d,
+            &[
+                ("gradle/libs.versions.toml", &versions),
+                ("kit/build.gradle.kts", "kotlin {\n    androidLibrary {\n        namespace = \"demo.kit\"\n    }\n}\n"),
+                (&res, "package demo.kit.generated.resources\n\ninternal object Res {\n  public object drawable\n}\n"),
+                (
+                    &star,
+                    "@file:OptIn(InternalResourceApi::class)\n\npackage demo.kit.generated.resources\n\nimport org.jetbrains.compose.resources.DrawableResource\nimport org.jetbrains.compose.resources.InternalResourceApi\nimport org.jetbrains.compose.resources.ResourceItem\n\ninternal val Res.drawable.star: DrawableResource by lazy {\n    DrawableResource(\"drawable:star\", setOf(ResourceItem(setOf(), \"composeResources/demo.kit.generated.resources/drawable/star.png\", -1, -1)))\n}\n",
+                ),
+                (
+                    "app/src/main/kotlin/demo/ui/screen/Screen.kt",
+                    "package demo.ui.screen\n\nimport androidx.compose.foundation.Image\nimport androidx.compose.runtime.Composable\nimport androidx.compose.ui.tooling.preview.Preview\nimport demo.kit.generated.resources.Res\nimport demo.kit.generated.resources.star\nimport org.jetbrains.compose.resources.painterResource\n\n@Preview\n@Composable\nfun StarPreview() {\n    Image(painterResource(Res.drawable.star), null)\n}\n",
+                ),
+            ],
+        );
+        let png = d.join("kit/build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets/composeResources/demo.kit.generated.resources/drawable/star.png");
+        std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-256.png"), &png).unwrap();
+        // the project's file list has the build file and sources, not the build output
+        let list = vec![files[1].clone(), files[4].clone()];
+        let cards = real_draw(&pv, &d, &files[4], "demo.ui.screen.ScreenKt", &["StarPreview"], list).expect("drawn");
         assert_eq!(cards.len(), 1);
         assert!(cards[0].1.is_ok(), "{:?}", cards[0].1.as_ref().err());
     }
