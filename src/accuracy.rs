@@ -1,8 +1,9 @@
-//! Accuracy of usages, go-to-declaration and Hilt links on a real project, against the expected
-//! lists in `tests/fixtures/accuracy/*.json` (written by `scripts/accuracy_expected.py`).
+//! Accuracy of usages, go-to-declaration and Hilt links on a real project, against expected lists
+//! (`hilt.json`, `usages.json`) made from that project. The project, its expected lists and the
+//! script that writes them stay outside this public repository:
 //!
-//!     scripts/accuracy_expected.py snapshot <LargeApp checkout> /tmp/accuracy-project
 //!     DROID_LITE_ACCURACY_PROJECT=/tmp/accuracy-project \
+//!     DROID_LITE_ACCURACY_EXPECTED=/tmp/accuracy-expected \
 //!         cargo test --release accuracy_on_a_real_project -- --ignored --nocapture
 
 use crate::index::{Hit, Index};
@@ -12,9 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> Value {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/accuracy")
-        .join(name);
+    let dir = std::env::var_os("DROID_LITE_ACCURACY_EXPECTED").expect("DROID_LITE_ACCURACY_EXPECTED is not set");
+    let p = Path::new(&dir).join(name);
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 

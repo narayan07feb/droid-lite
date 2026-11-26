@@ -1,1 +1,5 @@
 /target
+__pycache__/
+/tests/fixtures/accuracy/
+/scripts/accuracy_expected.py
+/scripts/accuracy_sample.json

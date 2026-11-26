@@ -160,7 +160,7 @@ ln -sf ~/.local/share/kotlin-lsp/kotlin-server-<version>/bin/intellij-server ~/.
   `@Preview(...) private fun`, which Compose code uses everywhere, so the scanner works on tokens and brace depth.
 - `index.rs`: the symbol index, fuzzy search (nucleo) and definition lookup; `Shared` lets the worker read it while the window queues changes.
 - `resolve.rs`: what a name means (scopes, imports, receiver types, overloads), usages, and the Hilt graph; `app/xref.rs`: the one background worker that runs it per opened file.
-- `scripts/accuracy_expected.py`, `src/accuracy.rs`: the accuracy check against a real project (expected lists in `tests/fixtures/accuracy/`).
+- `src/accuracy.rs`: the accuracy check against a real project (its expected lists are kept outside this repository).
 - `compose.rs`: the UI tree, Compose checks and stability.
 - `refactor.rs`: rename search, optimize imports, extract variable.
 - `git.rs`: blame, history and commit diffs from the `git` command.
