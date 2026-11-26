@@ -22,7 +22,7 @@ pub struct Packages {
     builds: HashMap<PathBuf, String>,
     /// A Compose Multiplatform module's build file -> the `Res` code its last Gradle build generated
     /// (read as project sources) and its Android assets folder (`composeResources/<package>/…`).
-    compose_res: BTreeMap<PathBuf, (Vec<PathBuf>, Option<PathBuf>)>,
+    compose_res: BTreeMap<PathBuf, (Vec<PathBuf>, Option<ComposeAssets>)>,
     /// Files read so far, for tests.
     pub reads: usize,
 }
@@ -30,8 +30,9 @@ pub struct Packages {
 /// A Kotlin or Java file outside test code and build output: no folder on its path is a test source
 /// set (`test`, `androidTest`, `javatest`, `testFixtures`, …) or `build`.
 /// Under `src/`, only what a debug build uses counts (`main`, `debug`, and Kotlin Multiplatform's
-/// `commonMain`, `androidMain`, `jvmMain`): another build type or flavor folder (`src/release`,
-/// `src/staging`) holds a second copy of a class. A module without `src/` (its own layout) counts.
+/// `commonMain`, `androidMain`, and `jvmMain` when the module has no `androidMain`: there it holds
+/// the desktop `actual`s, a second copy of the Android ones): another build type or flavor folder
+/// (`src/release`, `src/staging`) holds a second copy of a class. A module without `src/` counts.
 fn is_main_source(p: &Path) -> bool {
     let s = p.to_string_lossy();
     if !(s.ends_with(".kt") || s.ends_with(".java")) {
@@ -43,7 +44,11 @@ fn is_main_source(p: &Path) -> bool {
     }
     match parts.iter().rposition(|c| c == "src") {
         // a debug build: `main` plus `debug` (a module may keep a class only in its build-type folders)
-        Some(i) => parts.get(i + 1).is_some_and(|set| matches!(set.as_str(), "main" | "debug" | "commonmain" | "androidmain" | "jvmmain")),
+        Some(i) => parts.get(i + 1).is_some_and(|set| match set.as_str() {
+            "main" | "debug" | "commonmain" | "androidmain" => true,
+            "jvmmain" => !p.ancestors().nth(parts.len() - i).is_some_and(|src| src.join("androidMain").is_dir()),
+            _ => false,
+        }),
         None => true,
     }
 }
@@ -171,9 +176,9 @@ impl Packages {
         }
     }
 
-    /// The Compose Multiplatform modules' Android assets folders, where `painterResource` and
-    /// `Font` read their `composeResources` files.
-    pub fn compose_assets(&self) -> impl Iterator<Item = &PathBuf> {
+    /// Where the Compose Multiplatform modules' `composeResources` files are, for the renderer's
+    /// assets (`painterResource` and `Font` read them there).
+    pub fn compose_assets(&self) -> impl Iterator<Item = &ComposeAssets> {
         self.compose_res.values().filter_map(|(_, a)| a.as_ref())
     }
 
@@ -317,10 +322,46 @@ fn res_dirs(module: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// A module's `composeResources` files as the renderer's assets read them
+/// (`composeResources/<Res package>/drawable/…`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComposeAssets {
+    /// A folder of the files without the `composeResources/<package>` prefix (the build's prepared
+    /// files, or the module's own `src/commonMain/composeResources`), for the `Res` package its
+    /// generated code reads them under.
+    Source { package: String, dir: PathBuf },
+    /// The assets folder a Gradle build copied them to.
+    Built(PathBuf),
+}
+
+impl ComposeAssets {
+    /// An assets folder holding these files: a built one as it is; for the source folder, a folder
+    /// in `stage` with `composeResources/<package>` linked to it (made once, kept), one per source
+    /// folder (two worktrees of a project have the same packages).
+    pub fn folder(&self, stage: &Path) -> Option<PathBuf> {
+        match self {
+            ComposeAssets::Built(p) => Some(p.clone()),
+            ComposeAssets::Source { package, dir } => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                dir.hash(&mut h);
+                let root = stage.join(format!("{:016x}", h.finish())).join(package);
+                let link = root.join("composeResources").join(package);
+                if std::fs::read_link(&link).ok().as_deref() != Some(dir.as_path()) {
+                    std::fs::create_dir_all(link.parent()?).ok()?;
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(dir, &link).ok()?;
+                }
+                Some(root)
+            }
+        }
+    }
+}
+
 /// What a Compose Multiplatform module's last Gradle build made for its `composeResources`: the
-/// `Res` object and its accessors (`Res.drawable.icon`), and the Android assets folder the files
-/// are copied to. Not the resource collectors (`expect`/`actual` maps of every resource).
-fn compose_res(module: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+/// `Res` object and its accessors (`Res.drawable.icon`), and where its files are (see
+/// [`ComposeAssets`]). Not the resource collectors (`expect`/`actual` maps of every resource).
+fn compose_res(module: &Path) -> (Vec<PathBuf>, Option<ComposeAssets>) {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -337,8 +378,23 @@ fn compose_res(module: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
         walk(&generated.join(set), &mut kt);
     }
     kt.sort();
-    let assets = module.join("build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets");
-    (kt, assets.is_dir().then_some(assets))
+    // `Res` reads "composeResources/<package>/" + path
+    let package = kt.iter().filter(|k| k.file_name().is_some_and(|n| n == "Res.kt")).find_map(|k| {
+        let text = std::fs::read_to_string(k).ok()?;
+        Some(text.split("\"composeResources/").nth(1)?.split('/').next()?.to_string())
+    });
+    // the files as the same build prepared them for its Res code (strings compiled to .cvr), else
+    // the copy it put in the Android assets, else the module's own folder (images only)
+    let prepared = module.join("build/generated/compose/resourceGenerator/preparedResources/commonMain/composeResources");
+    let built = module.join("build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets");
+    let source = module.join("src/commonMain/composeResources");
+    let assets = match package {
+        Some(package) if prepared.is_dir() => Some(ComposeAssets::Source { package, dir: prepared }),
+        _ if built.is_dir() => Some(ComposeAssets::Built(built)),
+        Some(package) if source.is_dir() => Some(ComposeAssets::Source { package, dir: source }),
+        _ => None,
+    };
+    (kt, assets)
 }
 
 /// `namespace = "org.example.feature.onboarding"` (or `android.namespace = …`) in a build file.
@@ -636,10 +692,51 @@ mod tests {
         let mut pk = Packages::read(&[screen.clone(), build.clone()]);
         let text = std::fs::read_to_string(&screen).unwrap();
         assert_eq!(pk.closure(&screen, &text, 100).unwrap().0, [star.clone(), res.clone()], "Res and the used accessor, not the expect collectors");
-        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&assets]);
+        // no package in Res: the folder the build copied the files to
+        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&ComposeAssets::Built(assets.clone())]);
+        // the module's own composeResources, under the package Res reads them by
+        write(&d, &format!("{generated}/commonResClass/demo/kit/generated/resources/Res.kt"),
+            "package demo.kit.generated.resources\n\ninternal object Res {\n  public suspend fun readBytes(path: String): ByteArray = readResourceBytes(\"composeResources/demo.kit.generated.resources/\" + path)\n  public object drawable\n}\n");
+        let source = d.join("kit/src/commonMain/composeResources");
+        write(&source, "drawable/star.png", "new png");
+        pk.update(&[&build], &[&build]);
+        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&ComposeAssets::Built(assets.clone())], "a built copy before the source folder");
+        std::fs::remove_dir_all(&assets).unwrap();
+        pk.update(&[&build], &[&build]);
+        let package = "demo.kit.generated.resources".to_string();
+        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&ComposeAssets::Source { package: package.clone(), dir: source.clone() }]);
+        // the files the same build prepared for its Res code (strings as .cvr) come first
+        let prepared = d.join("kit/build/generated/compose/resourceGenerator/preparedResources/commonMain/composeResources");
+        write(&prepared, "values/strings.commonMain.cvr", "cvr");
+        pk.update(&[&build], &[&build]);
+        assert_eq!(pk.compose_assets().collect::<Vec<_>>(), [&ComposeAssets::Source { package: package.clone(), dir: prepared.clone() }]);
+        std::fs::remove_dir_all(&prepared).unwrap();
+        pk.update(&[&build], &[&build]);
+        let stage = d.join("stage");
+        let folder = pk.compose_assets().next().unwrap().folder(&stage).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("composeResources").join(&package).join("drawable/star.png")).unwrap(), "new png");
+        assert_eq!(pk.compose_assets().next().unwrap().folder(&stage), Some(folder.clone()), "made once, the same folder");
+        let other = ComposeAssets::Source { package: package.clone(), dir: d.join("other") };
+        assert_ne!(other.folder(&stage), Some(folder), "another source folder (another worktree) gets its own");
         pk.update(&[], &[&build]);
         assert!(pk.closure(&screen, &text, 100).unwrap().0.is_empty(), "no build file, no generated code");
         assert_eq!(pk.compose_assets().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// An Android preview takes a module's androidMain `actual`s, not also its jvmMain (desktop) ones,
+    /// which would be a second copy ("conflicting overloads"); a module with no androidMain keeps jvmMain.
+    #[test]
+    fn jvm_main_counts_only_in_a_module_without_android_main() {
+        let d = std::env::temp_dir().join(format!("dl-psrc-jvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let android = write(&d, "kit/src/androidMain/kotlin/demo/Text.android.kt", "package demo\n\nactual fun text() = 1\n");
+        let desktop = write(&d, "kit/src/jvmMain/kotlin/demo/Text.jvm.kt", "package demo\n\nactual fun text() = 2\n");
+        let jvm_only = write(&d, "tool/src/jvmMain/kotlin/demo/tool/Tool.kt", "package demo.tool\n\nfun tool() = 3\n");
+        assert!(is_main_source(&android));
+        assert!(!is_main_source(&desktop));
+        assert!(is_main_source(&jvm_only));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
+

@@ -488,7 +488,8 @@ impl State {
                 self.assets = lc.assets;
                 // the project's Compose Multiplatform resources load like a library's assets
                 let pk = &self.reads.packages.as_ref().unwrap().1;
-                self.assets.extend(pk.compose_assets().map(|a| a.to_string_lossy().into_owned()));
+                let stage = dir().join("compose-assets");
+                self.assets.extend(pk.compose_assets().filter_map(|a| a.folder(&stage)).map(|a| a.to_string_lossy().into_owned()));
                 // the project's own Compose runs the preview when the Gradle cache has it
                 if cp.iter().any(|j| j.contains("/androidx.compose.runtime/")) {
                     match project_r(&self.reads.packages.as_ref().unwrap().1, &lib_r) {
@@ -1098,7 +1099,9 @@ struct ProjectRuntime {
 
 impl ProjectRuntime {
     fn key(&self) -> u32 {
-        if self.jars.is_empty() { 0 } else { fnv(&format!("{:?}{:?}{:?}", self.jars, self.module_res, self.res_packages)) as u32 }
+        // the assets too: the worker reads its list once, at start (a Compose Multiplatform module's
+        // resources added to it need a worker of their own)
+        if self.jars.is_empty() { 0 } else { fnv(&format!("{:?}{:?}{:?}{:?}", self.jars, self.module_res, self.res_packages, self.assets)) as u32 }
     }
 
     /// Every file of the resource and assets folders the renderer reads (path, time, size), so an
@@ -2550,9 +2553,25 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
         assert!(cards[0].1.is_ok(), "{:?}", cards[0].1.as_ref().err());
     }
 
+    /// The worker reads its assets list once, at start: another list (a Compose Multiplatform
+    /// module's resources added) is another worker, not the old one with the old list.
+    #[test]
+    fn another_assets_list_is_another_worker() {
+        let rt = |assets: &[&str]| ProjectRuntime {
+            jars: vec!["a.jar".into()],
+            assets: assets.iter().map(|a| a.to_string()).collect(),
+            res_packages: vec![],
+            module_res: vec![],
+            exploded: vec![],
+        };
+        assert_ne!(rt(&["/libs/assets"]).key(), rt(&["/libs/assets", "/stage/demo.kit"]).key());
+        assert_eq!(rt(&["/libs/assets"]).key(), rt(&["/libs/assets"]).key());
+    }
+
     /// A Compose Multiplatform module's `composeResources`: the `Res` code its Gradle build generated
-    /// compiles with the preview, and `painterResource(Res.drawable.star)` reads the file from the
-    /// module's assets folder. Generic names only. Not run by default (see above).
+    /// compiles with the preview, also as common code of a module with `expect`/`actual` (common code
+    /// uses it), and `painterResource(Res.drawable.star)` reads the file from the module's assets
+    /// folder. Generic names only. Not run by default (see above).
     #[test]
     #[ignore]
     fn real_worker_draws_a_compose_multiplatform_resource() {
@@ -2572,23 +2591,32 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
             &[
                 ("gradle/libs.versions.toml", &versions),
                 ("kit/build.gradle.kts", "kotlin {\n    androidLibrary {\n        namespace = \"demo.kit\"\n    }\n}\n"),
-                (&res, "package demo.kit.generated.resources\n\ninternal object Res {\n  public object drawable\n}\n"),
+                (
+                    &res,
+                    "package demo.kit.generated.resources\n\ninternal object Res {\n  const val DIR = \"composeResources/demo.kit.generated.resources/\"\n  public object drawable\n}\n",
+                ),
                 (
                     &star,
                     "@file:OptIn(InternalResourceApi::class)\n\npackage demo.kit.generated.resources\n\nimport org.jetbrains.compose.resources.DrawableResource\nimport org.jetbrains.compose.resources.InternalResourceApi\nimport org.jetbrains.compose.resources.ResourceItem\n\ninternal val Res.drawable.star: DrawableResource by lazy {\n    DrawableResource(\"drawable:star\", setOf(ResourceItem(setOf(), \"composeResources/demo.kit.generated.resources/drawable/star.png\", -1, -1)))\n}\n",
                 ),
                 (
+                    "kit/src/commonMain/kotlin/demo/kit/Star.kt",
+                    "package demo.kit\n\nimport androidx.compose.foundation.Image\nimport androidx.compose.runtime.Composable\nimport demo.kit.generated.resources.Res\nimport demo.kit.generated.resources.star\nimport org.jetbrains.compose.resources.painterResource\n\nexpect fun label(): String\n\n@Composable\nfun Star() {\n    Image(painterResource(Res.drawable.star), label())\n}\n",
+                ),
+                ("kit/src/androidMain/kotlin/demo/kit/Star.android.kt", "package demo.kit\n\nactual fun label(): String = \"star\"\n"),
+                (
                     "app/src/main/kotlin/demo/ui/screen/Screen.kt",
-                    "package demo.ui.screen\n\nimport androidx.compose.foundation.Image\nimport androidx.compose.runtime.Composable\nimport androidx.compose.ui.tooling.preview.Preview\nimport demo.kit.generated.resources.Res\nimport demo.kit.generated.resources.star\nimport org.jetbrains.compose.resources.painterResource\n\n@Preview\n@Composable\nfun StarPreview() {\n    Image(painterResource(Res.drawable.star), null)\n}\n",
+                    "package demo.ui.screen\n\nimport androidx.compose.runtime.Composable\nimport androidx.compose.ui.tooling.preview.Preview\nimport demo.kit.Star\n\n@Preview\n@Composable\nfun StarPreview() {\n    Star()\n}\n",
                 ),
             ],
         );
-        let png = d.join("kit/build/generated/assets/copyAndroidMainComposeResourcesToAndroidAssets/composeResources/demo.kit.generated.resources/drawable/star.png");
+        // the module's own composeResources (no build copied them): Res's package reads them
+        let png = d.join("kit/src/commonMain/composeResources/drawable/star.png");
         std::fs::create_dir_all(png.parent().unwrap()).unwrap();
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-256.png"), &png).unwrap();
         // the project's file list has the build file and sources, not the build output
-        let list = vec![files[1].clone(), files[4].clone()];
-        let cards = real_draw(&pv, &d, &files[4], "demo.ui.screen.ScreenKt", &["StarPreview"], list).expect("drawn");
+        let list = vec![files[1].clone(), files[4].clone(), files[5].clone(), files[6].clone()];
+        let cards = real_draw(&pv, &d, &files[6], "demo.ui.screen.ScreenKt", &["StarPreview"], list).expect("drawn");
         assert_eq!(cards.len(), 1);
         assert!(cards[0].1.is_ok(), "{:?}", cards[0].1.as_ref().err());
     }

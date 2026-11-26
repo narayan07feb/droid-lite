@@ -513,9 +513,11 @@ public class PreviewWorker {
         return host;
     }
 
-    /** A file of the common source set of a Kotlin Multiplatform module (`.../commonMain/...`). */
+    /** A file of the common source set of a Kotlin Multiplatform module (`.../commonMain/...`), or
+     *  the common `Res` code a Compose Multiplatform build generated for it, which common code uses. */
     static boolean inCommonMain(String file) {
-        return file.replace('\\', '/').contains("/commonMain/");
+        String f = file.replace('\\', '/');
+        return f.contains("/commonMain/") || f.contains("/resourceGenerator/kotlin/common");
     }
 
     /** Whether a common-source file declares an `expect` (a top-level or member one, at a line start). */
