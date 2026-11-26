@@ -339,14 +339,41 @@ pub fn show(dir: &Path, sha: &str, path: Option<&Path>) -> String {
     }
 }
 
-/// The checked-out branch, or `None` outside a repository.
+/// The checked-out branch, or `None` outside a repository. On a detached HEAD (a PR checked out by
+/// its commit) the branch at that commit, so the PR's name shows: a local one, else a remote one
+/// without its remote's name, else a tag, as `name (detached)`; else `detached at abc1234`.
 pub fn branch(dir: &Path) -> Option<String> {
     let out = git(dir)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()?;
     let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !b.is_empty()).then_some(b)
+    if !out.status.success() || b.is_empty() {
+        return None;
+    }
+    if b != "HEAD" {
+        return Some(b);
+    }
+    let refs = git(dir)
+        .args(["for-each-ref", "--points-at", "HEAD", "--format=%(refname)"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let refs: Vec<&str> = refs.lines().collect();
+    let name = refs
+        .iter()
+        .find_map(|r| r.strip_prefix("refs/heads/"))
+        .or_else(|| {
+            refs.iter()
+                .filter(|r| !r.ends_with("/HEAD"))
+                .find_map(|r| r.strip_prefix("refs/remotes/")?.split_once('/').map(|(_, n)| n))
+        })
+        .or_else(|| refs.iter().find_map(|r| r.strip_prefix("refs/tags/")));
+    Some(match name {
+        Some(n) => format!("{n} (detached)"),
+        None => format!("detached at {}", head_sha(dir)?.get(..7)?),
+    })
 }
 
 /// Where the repository at `dir` stands: HEAD's commit and ref, and what is staged (by blob, so
@@ -1460,6 +1487,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// A PR checked out by its commit (a detached HEAD) shows the branch at that commit, not "HEAD".
+    #[test]
+    fn a_detached_head_shows_the_branch_at_its_commit() {
+        let d = std::env::temp_dir().join(format!("dl-git-detached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sh = |s: &str| {
+            let ok = std::process::Command::new("sh").args(["-c", s]).current_dir(&d).status().unwrap().success();
+            assert!(ok, "{s}");
+        };
+        sh("git init -q -b main && git -c user.email=a@b -c user.name=a commit -q --allow-empty -m one \
+            && git -c user.email=a@b -c user.name=a commit -q --allow-empty -m two");
+        assert_eq!(branch(&d).as_deref(), Some("main"));
+        sh("git checkout -q --detach && git update-ref refs/remotes/origin/ana/fix-login HEAD \
+            && git update-ref refs/remotes/origin/HEAD HEAD");
+        assert_eq!(branch(&d).as_deref(), Some("main (detached)"), "a local branch first");
+        sh("git branch -q -f main HEAD~1");
+        assert_eq!(branch(&d).as_deref(), Some("ana/fix-login (detached)"), "then a remote one, without origin/");
+        sh("git update-ref -d refs/remotes/origin/ana/fix-login && git update-ref -d refs/remotes/origin/HEAD && git tag v1");
+        assert_eq!(branch(&d).as_deref(), Some("v1 (detached)"), "then a tag");
+        sh("git tag -d v1 >/dev/null");
+        let sha = head_sha(&d).unwrap();
+        assert_eq!(branch(&d), Some(format!("detached at {}", &sha[..7])));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn sidebar_pr_items_are_read() {
