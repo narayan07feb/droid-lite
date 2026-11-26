@@ -1,6 +1,6 @@
 [package]
 name = "droid-lite"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A light, Mac-first IDE for Android and Jetpack Compose code"
 license = "MIT"
