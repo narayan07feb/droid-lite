@@ -363,6 +363,15 @@ public class PreviewWorker {
             args.addAll(List.of("-d", lib.toString(), "-classpath", cp + ":" + lib, "-no-stdlib", "-no-reflect",
                 "-jvm-target", "17", "-nowarn", "-module-name", "project", "-Xskip-metadata-version-check",
                 "-Xskip-prerelease-check"));
+            // a Kotlin Multiplatform module: its `expect` declarations (commonMain) and their `actual`
+            // ones (androidMain, jvmMain) are one multiplatform compilation, not two plain files
+            if (multiplatformExpect(kt)) {
+                List<String> common = kt.stream().filter(PreviewWorker::inCommonMain).toList();
+                List<String> platform = kt.stream().filter(s -> !inCommonMain(s)).toList();
+                args.add("-Xmulti-platform");
+                args.add("-Xcommon-sources=" + String.join(",", common));
+                if (!platform.isEmpty()) args.add("-Xfragment-sources=jvm:" + String.join(",", platform));
+            }
             args.addAll(plugins());
             ByteArrayOutputStream log = new ByteArrayOutputStream();
             var code = new org.jetbrains.kotlin.cli.jvm.K2JVMCompiler().exec(new PrintStream(log, true, StandardCharsets.UTF_8), args.toArray(String[]::new));
@@ -502,6 +511,20 @@ public class PreviewWorker {
             System.err.println("preview host: " + e);
         }
         return host;
+    }
+
+    /** A file of the common source set of a Kotlin Multiplatform module (`.../commonMain/...`). */
+    static boolean inCommonMain(String file) {
+        return file.replace('\\', '/').contains("/commonMain/");
+    }
+
+    /** Whether a common-source file declares an `expect` (a top-level or member one, at a line start). */
+    static boolean multiplatformExpect(List<String> kt) throws IOException {
+        var expect = java.util.regex.Pattern.compile("(?m)^\\s*(?:(?:public|internal|private)\\s+)?expect\\s");
+        for (String f : kt) {
+            if (inCommonMain(f) && expect.matcher(Files.readString(Path.of(f))).find()) return true;
+        }
+        return false;
     }
 
     static String handle(Request r, Path work, PaparazziSdk sdk) throws Exception {

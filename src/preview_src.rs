@@ -532,7 +532,11 @@ mod tests {
     #[test]
     fn library_r_comes_from_r_txt() {
         let mut next = 0x7f00_0000;
-        let java = r_txt_java("org.example.kit.font", "int font circular_std_book 0x0\nint id holder 0x0\nint[] styleable Neem { 0x7f010001, 0x7f010002 }\nint styleable Neem_tint 0\n", &mut next);
+        let java = r_txt_java(
+            "org.example.kit.font",
+            "int font circular_std_book 0x0\nint id holder 0x0\nint[] styleable Neem { 0x7f010001, 0x7f010002 }\nint styleable Neem_tint 0\n",
+            &mut next,
+        );
         assert!(java.contains("package org.example.kit.font;"));
         assert!(java.contains("class font {\n    public static final int circular_std_book = 0x7f000001;"), "{java}");
         assert!(java.contains("public static final int holder = 0x7f000002;"), "placeholder ids become app ids: {java}");

@@ -2503,4 +2503,47 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
             assert!(c.is_ok(), "{n}: {:?}", c.as_ref().err());
         }
     }
+
+    /// A Kotlin Multiplatform module: `expect fun` in commonMain and its `actual` in androidMain are
+    /// one multiplatform compilation (the worker's project-code compile), not two plain files that
+    /// Kotlin rejects ("expect and actual declarations can be used only in multiplatform projects").
+    /// Generic names only (the public repo). Not run by default: see `real_worker_draws_one_card_per_preview_parameter_value`.
+    #[test]
+    #[ignore]
+    fn real_worker_compiles_an_expect_in_common_with_its_actual_in_android() {
+        let Some(pv) = std::env::var_os("DROID_LITE_REAL_PREVIEW_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let _lock = crate::app::test_lock();
+        let d = tmp("realexpect");
+        let files = write_project(
+            &d,
+            &[
+                ("gradle/libs.versions.toml", REAL_VERSIONS),
+                (
+                    "shared/src/commonMain/kotlin/demo/ui/Greeting.kt",
+                    "package demo.ui\n\nimport androidx.compose.foundation.text.BasicText\nimport androidx.compose.runtime.Composable\n\nexpect fun shout(s: String): String\n\n@Composable\nfun Greeting(name: String) {\n    BasicText(shout(name))\n}\n",
+                ),
+                (
+                    "shared/src/androidMain/kotlin/demo/ui/Greeting.android.kt",
+                    "package demo.ui\n\nactual fun shout(s: String): String = s.uppercase()\n",
+                ),
+                (
+                    "app/src/main/kotlin/demo/ui/screen/Screen.kt",
+                    "package demo.ui.screen\n\nimport androidx.compose.runtime.Composable\nimport androidx.compose.ui.tooling.preview.Preview\nimport demo.ui.Greeting\n\n@Preview\n@Composable\nfun GreetingPreview() {\n    Greeting(\"ana\")\n}\n",
+                ),
+            ],
+        );
+        let cards = real_draw(
+            &pv,
+            &d,
+            &files[3],
+            "demo.ui.screen.ScreenKt",
+            &["GreetingPreview"],
+            files[1..].to_vec(),
+        )
+        .expect("drawn");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].1.is_ok(), "{:?}", cards[0].1.as_ref().err());
+    }
 }

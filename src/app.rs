@@ -3575,7 +3575,7 @@ impl App {
         skeleton_lines(ui.painter(), ui.available_rect_before_wrap().shrink2(egui::vec2(24.0, 20.0)), 16);
         let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f32());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        egui::Area::new(egui::Id::new("opening_card"))
+        egui::Area::new(egui::Id::unique("opening_card"))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
