@@ -446,6 +446,8 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
             {
                 queue.extend(pom_deps(&p));
             } else if f.extension().is_some_and(|e| e == "module")
+                // only a root with no code of its own (no -android / -jvm artifact either) needs it
+                && !has_code(&art.files)
                 && let Ok(m) = std::fs::read_to_string(f)
             {
                 queue.extend(module_android_deps(&m));
