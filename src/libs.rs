@@ -218,10 +218,12 @@ fn newest_with_code(cache: &Path, group: &str, name: &str) -> Option<(String, Ve
     })
 }
 
+/// A jar or an aar, not a multiplatform root's `-metadata` jar (common declarations, no JVM code).
 fn has_code(files: &[PathBuf]) -> bool {
-    files
-        .iter()
-        .any(|f| f.extension().is_some_and(|e| e == "jar" || e == "aar"))
+    files.iter().any(|f| {
+        f.extension().is_some_and(|e| e == "jar" || e == "aar")
+            && !f.file_name().is_some_and(|n| n.to_string_lossy().contains("-metadata-"))
+    })
 }
 
 /// `group:name` in the cache. A Kotlin Multiplatform root keeps its pom (for the dependencies)
@@ -870,15 +872,19 @@ pub(crate) mod tests {
         put("demo.kmp/runtime/1.0/h1/runtime-1.0.pom", "<project></project>");
         put("demo.kmp/runtime/1.0/h2/runtime-1.0.module", module);
         let code = put("demo.androidx/runtime/1.2/h3/runtime-1.2.jar", "jar");
+        // a root with only its -metadata jar (common declarations): its code is in the -jvm variant
+        put("demo.kmp/coll/0.4/h4/coll-0.4.pom", "<project></project>");
+        put("demo.kmp/coll/0.4/h5/coll-metadata-0.4.jar", "klib metadata");
+        let coll = put("demo.kmp/coll-jvm/0.4/h6/coll-jvm-0.4.jar", "jar");
         let root = home.join("project");
         std::fs::create_dir_all(root.join("gradle")).unwrap();
-        std::fs::write(root.join("gradle/libs.versions.toml"), "[libraries]\nruntime = { module = \"demo.kmp:runtime\", version = \"1.0\" }\n").unwrap();
+        std::fs::write(root.join("gradle/libs.versions.toml"), "[libraries]\nruntime = { module = \"demo.kmp:runtime\", version = \"1.0\" }\ncoll = { module = \"demo.kmp:coll\", version = \"0.4\" }\n").unwrap();
         let _guard = crate::app::test_lock();
         // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
         unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
         let archives = class_archives(&root, &[]);
         unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
-        assert_eq!(archives, [code]);
+        assert!(archives.contains(&code) && archives.contains(&coll), "{archives:?}");
         std::fs::remove_dir_all(&home).ok();
     }
 
