@@ -17,9 +17,10 @@ pub type WorkspaceEdits = Vec<(PathBuf, Vec<LspEdit>)>;
 
 pub enum Event {
     Completion {
-        /// The file and byte offset the answer belongs to, so a late answer can be ignored.
+        /// The file, word start and cursor the answer belongs to, so a late answer can be ignored.
         path: PathBuf,
         at: usize,
+        cursor: usize,
         items: Vec<(String, String, Option<String>)>,
     },
     Definition(Vec<(PathBuf, u32, u32)>),
@@ -34,7 +35,7 @@ pub enum Event {
 #[derive(Clone)]
 enum Pending {
     Init,
-    Completion(PathBuf, usize),
+    Completion(PathBuf, usize, usize),
     Definition,
     Rename,
     References,
@@ -60,7 +61,7 @@ pub struct Lsp {
     /// sent when it catches up (`poll`).
     held: HashMap<PathBuf, String>,
     /// Disk changes reported while the server was busy, one entry per file (the latest kind).
-    held_disk: Vec<(PathBuf, u8)>,
+    held_disk: HashMap<PathBuf, u8>,
     /// A hash of the text last sent per file: the same text is not sent twice.
     sent: HashMap<PathBuf, u64>,
 }
@@ -187,7 +188,7 @@ impl Lsp {
             versions: HashMap::new(),
             queued: Vec::new(),
             held: HashMap::new(),
-            held_disk: Vec::new(),
+            held_disk: HashMap::new(),
             sent: HashMap::new(),
         };
         let params = json!({
@@ -245,6 +246,9 @@ impl Lsp {
     }
 
     fn request(&mut self, method: &str, params: Value, kind: Pending, now: bool) {
+        if self.dead.load(Ordering::Relaxed) {
+            return;
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, kind);
@@ -285,6 +289,9 @@ impl Lsp {
     }
 
     fn send_change(&mut self, path: &Path, text: &str) {
+        if self.dead.load(Ordering::Relaxed) {
+            return;
+        }
         // the keystroke and the typing pause often send the same text
         let h = text_hash(text);
         if self.sent.insert(path.to_path_buf(), h) == Some(h) {
@@ -317,19 +324,26 @@ impl Lsp {
 
     /// Files created (1), changed (2) or deleted (3) on disk, so the server's own index does not
     /// keep answering with files that are gone.
+    /// An empty `changes` sends what was held while the server was busy.
     pub fn files_changed(&mut self, changes: &[(PathBuf, u8)]) {
-        if changes.is_empty() {
+        if changes.is_empty() && self.held_disk.is_empty() {
             return;
         }
         if self.busy() {
             // a Gradle build touching thousands of files must not queue a message per batch
             for (p, kind) in changes {
-                self.held_disk.retain(|(q, _)| q != p);
-                self.held_disk.push((p.clone(), *kind));
+                self.held_disk.insert(p.clone(), *kind);
             }
             return;
         }
-        self.send_files_changed(changes);
+        // anything held goes first; a new change wins for the same file
+        let mut held = std::mem::take(&mut self.held_disk);
+        for (p, _) in changes {
+            held.remove(p);
+        }
+        let mut all: Vec<(PathBuf, u8)> = held.into_iter().collect();
+        all.extend_from_slice(changes);
+        self.send_files_changed(&all);
     }
 
     fn send_files_changed(&mut self, changes: &[(PathBuf, u8)]) {
@@ -343,10 +357,11 @@ impl Lsp {
         );
     }
 
-    /// `at` is the byte offset the answer belongs to, so a late answer can be ignored.
-    pub fn completion(&mut self, path: &Path, line: u32, col: u32, at: usize) {
+    /// `at` (the word start) and `cursor` are byte offsets the answer belongs to, so a late
+    /// answer can be ignored.
+    pub fn completion(&mut self, path: &Path, line: u32, col: u32, at: usize, cursor: usize) {
         self.sync(path);
-        self.request("textDocument/completion", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Completion(path.to_path_buf(), at), false);
+        self.request("textDocument/completion", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Completion(path.to_path_buf(), at, cursor), false);
     }
 
     /// Before a request whose answer reaches other files (definition, rename, references): every
@@ -355,7 +370,7 @@ impl Lsp {
         for (p, t) in std::mem::take(&mut self.held) {
             self.send_change(&p, &t);
         }
-        let disk = std::mem::take(&mut self.held_disk);
+        let disk: Vec<(PathBuf, u8)> = std::mem::take(&mut self.held_disk).into_iter().collect();
         if !disk.is_empty() {
             self.send_files_changed(&disk);
         }
@@ -386,8 +401,7 @@ impl Lsp {
             for (p, t) in std::mem::take(&mut self.held) {
                 self.did_change(&p, &t);
             }
-            let disk = std::mem::take(&mut self.held_disk);
-            self.files_changed(&disk);
+            self.files_changed(&[]);
         }
         let mut out = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
@@ -405,7 +419,7 @@ impl Lsp {
                             self.write(&m);
                         }
                     }
-                    Some(Pending::Completion(path, at)) => {
+                    Some(Pending::Completion(path, at, cursor)) => {
                         let list = result.get("items").cloned().unwrap_or(result);
                         let items = list
                             .as_array()
@@ -428,7 +442,7 @@ impl Lsp {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        out.push(Event::Completion { path, at, items });
+                        out.push(Event::Completion { path, at, cursor, items });
                     }
                     Some(Pending::Definition) => out.push(Event::Definition(locations(&result))),
                     Some(Pending::Rename) => out.push(Event::Rename(workspace_edits(&result))),

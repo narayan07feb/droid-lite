@@ -2301,11 +2301,13 @@ impl App {
         let events = self.lsp.as_mut().map(|l| l.poll()).unwrap_or_default();
         for e in events {
             match e {
-                lsp::Event::Completion { path, at, items } => {
+                lsp::Event::Completion { path, at, cursor, items } => {
+                    // an answer for an earlier keystroke of the same word would replace a newer list
+                    let current = self.tabs.get(self.active).is_some_and(|t| t.cursor == cursor);
                     if let Some(c) = self
                         .completion
                         .as_mut()
-                        .filter(|c| c.start == at && c.path == path)
+                        .filter(|c| current && c.start == at && c.path == path)
                     {
                         let mut lsp_items: Vec<Item> = items
                             .into_iter()
@@ -3734,7 +3736,13 @@ impl App {
             // the cursor left the word: accepting would replace the wrong range
             self.completion = None;
         }
-        if let Some(c) = self.completion.as_mut().filter(|c| !c.items.is_empty()) {
+        let editor = egui::Id::unique(("editor", &self.tabs[self.active].path));
+        let focused = ui.memory(|m| m.has_focus(editor));
+        if let Some(c) = self
+            .completion
+            .as_mut()
+            .filter(|c| focused && !c.items.is_empty())
+        {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
             }
@@ -4437,7 +4445,7 @@ impl App {
             l.did_change(&t.path, &t.text);
         }
         let (line, col) = lsp::position(&t.text, t.cursor);
-        l.completion(&t.path, line, col, start);
+        l.completion(&t.path, line, col, start, t.cursor);
         true
     }
 

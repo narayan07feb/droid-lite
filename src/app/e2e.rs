@@ -390,7 +390,7 @@ fn e2e_a_click_on_a_completion_row_inserts_it() {
 }
 
 #[test]
-fn e2e_the_completion_popup_under_the_pointer_does_not_take_focus_back_from_find() {
+fn e2e_find_keeps_its_focus_with_the_pointer_resting_on_the_completion_popup() {
     let f = Fixture::new("complete-find");
     let mut h = f.harness();
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
@@ -467,7 +467,7 @@ fn slow_lsp_at_end(name: &str, delay: &str) -> (Fixture, Harness<'static, App>, 
 
 #[test]
 fn e2e_an_empty_completion_list_keeps_enter_and_its_indent() {
-    let (_f, mut h, _) = slow_lsp_at_end("lsp-empty", "3");
+    let (_f, mut h, _) = slow_lsp_at_end("lsp-empty", "8");
     // inside Column { … }: smart Enter indents the new line by 8
     place_cursor(&mut h, "Text(user.name)", "Text(user.name)".len());
     key(&mut h, Modifiers::NONE, Key::Enter);
