@@ -55,7 +55,11 @@ while True:
             send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": doc["uri"], "diagnostics": [
                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 7}}, "severity": 1, "message": "fake error from lsp"}]}})
     elif method == "textDocument/completion":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": [{"label": "lspSuggestion", "detail": "from fake lsp"}]}})
+        # a second item names the word at the cursor in the text the server holds, so a test sees what it was sent
+        pos, text = params["position"], docs.get(params["textDocument"]["uri"], "")
+        typed = word_at(text, pos["line"], pos["character"]) if pos["line"] < text.count("\n") + 1 else ""
+        send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": [
+            {"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]}})
     elif method == "textDocument/definition":
         uri = params["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]})

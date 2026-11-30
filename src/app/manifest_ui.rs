@@ -1621,7 +1621,9 @@ mod tests {
             let saved = tab.saved.clone();
             h.event(egui::Event::Text("x".into()));
             h.step();
+            let tab_path = h.state().tabs[h.state().active].path.clone();
             h.state_mut().completion = Some(Completion {
+                path: tab_path,
                 start: 0,
                 items: vec![Item {
                     label: "x".into(),

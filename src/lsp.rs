@@ -52,6 +52,9 @@ pub struct Lsp {
     pending: HashMap<i64, Pending>,
     versions: HashMap<PathBuf, i32>,
     queued: Vec<Value>,
+    /// The newest text of each file changed while the server was busy: one copy per file,
+    /// sent when it catches up (`poll`).
+    held: HashMap<PathBuf, String>,
 }
 
 /// Finds a Kotlin language server: `$DROID_LITE_LSP`, then `kotlin-lsp`, then `kotlin-language-server`.
@@ -106,13 +109,19 @@ impl Lsp {
         let (out, to_write) = channel::<Vec<u8>>();
         let backlog = Arc::new(AtomicUsize::new(0));
         let left = backlog.clone();
+        let wake = ctx.clone();
         std::thread::spawn(move || {
             // ends when the Lsp is dropped (channel closed) or the server is gone (write fails)
             for m in to_write {
                 if stdin.write_all(&m).and_then(|_| stdin.flush()).is_err() {
+                    // the server is gone: nothing is behind any more (later sends fail and undo)
+                    left.store(0, Ordering::Relaxed);
                     return;
                 }
-                left.fetch_sub(m.len(), Ordering::Relaxed);
+                // caught up: the window sends what it held meanwhile (`poll`)
+                if left.fetch_sub(m.len(), Ordering::Relaxed) == m.len() {
+                    wake.request_repaint();
+                }
             }
         });
         let (tx, rx) = channel();
@@ -160,6 +169,7 @@ impl Lsp {
             pending: HashMap::new(),
             versions: HashMap::new(),
             queued: Vec::new(),
+            held: HashMap::new(),
         };
         let params = json!({
             "processId": std::process::id(),
@@ -182,14 +192,22 @@ impl Lsp {
     fn write(&mut self, msg: &Value) {
         let body = msg.to_string();
         let bytes = format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes();
-        self.backlog.fetch_add(bytes.len(), Ordering::Relaxed);
-        let _ = self.out.send(bytes);
+        let n = bytes.len();
+        self.backlog.fetch_add(n, Ordering::Relaxed);
+        if self.out.send(bytes).is_err() {
+            self.backlog.fetch_sub(n, Ordering::Relaxed);
+        }
     }
 
     /// The server is behind on reading (over 1 MB queued, e.g. kotlin-lsp busy indexing): typing
     /// skips it until it catches up, and the typing pause sends the text then.
     pub fn busy(&self) -> bool {
         self.backlog.load(Ordering::Relaxed) > 1 << 20
+    }
+
+    #[cfg(test)]
+    pub fn held_files(&self) -> usize {
+        self.held.len()
     }
 
     fn send(&mut self, msg: Value, now: bool) {
@@ -227,6 +245,11 @@ impl Lsp {
     }
 
     pub fn did_change(&mut self, path: &Path, text: &str) {
+        if self.busy() {
+            self.held.insert(path.to_path_buf(), text.to_string());
+            return;
+        }
+        self.held.remove(path);
         let v = self.versions.entry(path.to_path_buf()).or_insert(1);
         *v += 1;
         let v = *v;
@@ -234,6 +257,7 @@ impl Lsp {
     }
 
     pub fn did_close(&mut self, path: &Path) {
+        self.held.remove(path);
         if self.versions.remove(path).is_some() {
             self.notify(
                 "textDocument/didClose",
@@ -288,6 +312,11 @@ impl Lsp {
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
+        if !self.busy() {
+            for (p, t) in std::mem::take(&mut self.held) {
+                self.did_change(&p, &t);
+            }
+        }
         let mut out = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             if let Some(id) = msg.get("id").and_then(Value::as_i64)

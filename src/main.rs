@@ -188,10 +188,11 @@ fn bench(dir: &std::path::Path) {
             .collect::<Vec<_>>()
     );
     // the library part of the completion list, ranked on each keystroke of a name
-    median(
-        &format!("complete library names \"Te\" ({})", libs.names().count()),
-        &|| index::rank_by("Te", libs.names(), |n| n, 20).len(),
-    );
+    // (labels stay within 34 characters: scripts/perf_check.py reads that column)
+    println!("  library names: {}", libs.names().count());
+    median("complete library names \"Te\"", &|| {
+        index::rank_by("Te", libs.names(), |n| n, 20).len()
+    });
     // the editor's per-parameter stability hints, rebuilt after each edit: the Kotlin file with
     // the most composable parameters, median of 25
     let (big, big_src, params) = p

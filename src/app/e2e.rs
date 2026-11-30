@@ -390,6 +390,25 @@ fn e2e_a_click_on_a_completion_row_inserts_it() {
 }
 
 #[test]
+fn e2e_the_completion_popup_under_the_pointer_does_not_take_focus_back_from_find() {
+    let f = Fixture::new("complete-find");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    type_text(&mut h, "val c = UserRe");
+    let row = h.get_by_label("UserRepository").rect().center();
+    h.event(Event::PointerMoved(row));
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::COMMAND, Key::F);
+    type_text(&mut h, "zz");
+    let text = tab(&h).text.clone();
+    assert!(text.ends_with("val c = UserRe"), "typing went to the editor: {text}");
+    assert!(h.state().completion.is_none());
+}
+
+#[test]
 fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
     let f = Fixture::new("lsp-typing");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
@@ -410,11 +429,11 @@ fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
         tab(&h).dirty_since.is_some(),
         "a completion keystroke must not run the whole-file analysis"
     );
-    // the server still got the text and the request
-    wait(&mut h, "lsp completion", |a| {
+    // the server got the typed text before the request: its item names the word at the cursor
+    wait(&mut h, "lsp completion of the typed text", |a| {
         a.completion
             .as_ref()
-            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:UserRe"))
     });
     wait(&mut h, "analysis at the pause", |a| a.tabs[a.active].dirty_since.is_none());
 }
@@ -445,6 +464,10 @@ fn e2e_a_server_slow_to_read_does_not_stop_the_window() {
     l.did_change(&card, &big);
     assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     assert!(l.busy(), "the queued text counts as backlog");
+    // while it is behind, more changes keep only the newest text per file, not another copy each
+    l.did_change(&card, "one");
+    l.did_change(&card, "two");
+    assert_eq!(l.held_files(), 1);
 }
 
 /// Run by hand: the frame time of each keystroke while typing names in a large file, with the
@@ -5740,7 +5763,9 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
         (before.clone(), wait_note)
     );
     h.state_mut().status.clear();
+    let path = tab(&h).path.clone();
     h.state_mut().completion = Some(Completion {
+        path,
         start: 0,
         items: vec![Item {
             label: "zzz".into(),

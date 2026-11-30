@@ -400,6 +400,8 @@ struct UsagesPopup {
 }
 
 struct Completion {
+    /// The file it was opened in: another tab never shows it.
+    path: PathBuf,
     start: usize,
     items: Vec<Item>,
     selected: usize,
@@ -4277,8 +4279,7 @@ impl App {
         }
         // a click on the popup takes the editor's focus (egui surrenders it on a click elsewhere)
         // before the popup is drawn: keep it at the last caret so that click still lands
-        let focused = ui.memory(|m| m.has_focus(id));
-        self.completion_popup(ui, popup_pos.or(self.caret_pos), focused);
+        self.completion_popup(ui, popup_pos.or(self.caret_pos), id);
     }
 
     fn update_completion(&mut self, forced: bool) {
@@ -4393,6 +4394,7 @@ impl App {
             return;
         }
         self.completion = Some(Completion {
+            path: self.tabs[self.active].path.clone(),
             start,
             items,
             selected: 0,
@@ -4606,8 +4608,12 @@ impl App {
         }
     }
 
-    fn completion_popup(&mut self, ui: &mut Ui, pos: Option<egui::Pos2>, focused: bool) {
+    fn completion_popup(&mut self, ui: &mut Ui, pos: Option<egui::Pos2>, editor: egui::Id) {
         let Some(c) = &self.completion else { return };
+        if self.tabs.get(self.active).is_none_or(|t| t.path != c.path) {
+            self.completion = None;
+            return;
+        }
         if c.items.is_empty() {
             return;
         }
@@ -4649,11 +4655,18 @@ impl App {
                         });
                 });
             });
-        // the editor lost focus to a click outside the popup: close it, as before
-        let over = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| shown.response.rect.contains(p));
-        if !focused && pick.is_none() && !over {
-            self.completion = None;
-            return;
+        if pick.is_none() && !ui.memory(|m| m.has_focus(editor)) {
+            let over = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| shown.response.rect.contains(p));
+            if over && ui.input(|i| i.pointer.any_click()) {
+                // a click on the popup's edge or scroll bar: typing goes on in the editor
+                ui.memory_mut(|m| m.request_focus(editor));
+            } else {
+                // focus went elsewhere (a click outside, ⌘F, another panel): close it, as before
+                self.completion = None;
+                return;
+            }
         }
         if let Some(i) = pick {
             if let Some(c) = self.completion.as_mut() {
