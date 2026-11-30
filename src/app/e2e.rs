@@ -423,7 +423,9 @@ fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
     let end = tab(&h).text.len();
     h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
     steps(&mut h, 3);
-    type_text(&mut h, "\nval x = UserRe");
+    // one frame, well inside the typing pause (SETTLE): a slow machine cannot reach it first
+    h.event(Event::Text("\nval x = UserRe".into()));
+    h.step();
     assert!(h.state().completion.is_some());
     assert!(
         tab(&h).dirty_since.is_some(),
@@ -436,6 +438,62 @@ fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
             .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:UserRe"))
     });
     wait(&mut h, "analysis at the pause", |a| a.tabs[a.active].dirty_since.is_none());
+}
+
+/// Starts the fake kotlin-lsp (reading each change `delay` seconds late), opens UserCard.kt and
+/// puts the cursor at its end.
+fn slow_lsp_at_end(name: &str, delay: &str) -> (Fixture, Harness<'static, App>, PathBuf) {
+    let f = Fixture::new(name);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_DELAY", delay);
+    }
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_DELAY");
+    }
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    (f, h, card)
+}
+
+#[test]
+fn e2e_enter_is_a_newline_while_the_completion_list_is_still_empty() {
+    let (_f, mut h, _) = slow_lsp_at_end("lsp-empty", "3");
+    type_text(&mut h, "\nval q = zzq");
+    let c = h.state().completion.as_ref().expect("waiting for kotlin-lsp");
+    assert!(c.items.is_empty(), "no local match for zzq");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let text = tab(&h).text.clone();
+    assert!(text.contains("val q = zzq\n"), "Enter was eaten: {text}");
+}
+
+#[test]
+fn e2e_a_completion_typed_while_kotlin_lsp_is_behind_asks_it_when_it_catches_up() {
+    let (_f, mut h, card) = slow_lsp_at_end("lsp-behind", "1");
+    // far more than a pipe holds: the server is behind for a few seconds
+    let big = "x".repeat(2 << 20);
+    let l = h.state_mut().lsp.as_mut().unwrap();
+    l.did_change(&card, &big);
+    l.did_change(&card, &big);
+    assert!(l.busy());
+    type_text(&mut h, "\nval x = UserRe");
+    let c = h.state().completion.as_ref().expect("local items");
+    assert!(!c.asked, "kotlin-lsp is not asked while it is behind");
+    // once it caught up: the editor's text, then the request, so its item names the typed word
+    wait(&mut h, "asked after it caught up", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:UserRe"))
+    });
 }
 
 #[test]
@@ -5775,6 +5833,7 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
             template: None,
         }],
         selected: 0,
+        asked: true,
     });
     h.state_mut().accept_completion();
     assert_eq!(

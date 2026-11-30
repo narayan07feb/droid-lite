@@ -405,6 +405,8 @@ struct Completion {
     start: usize,
     items: Vec<Item>,
     selected: usize,
+    /// kotlin-lsp was asked; not yet when it was starting or behind
+    asked: bool,
 }
 
 #[derive(Clone)]
@@ -2367,6 +2369,17 @@ impl App {
                 }
             }
         }
+        // a completion typed while kotlin-lsp was starting or behind asks it once it can
+        if let Some(c) = self.completion.as_ref().filter(|c| !c.asked)
+            && self.tabs.get(self.active).is_some_and(|t| t.path == c.path)
+        {
+            let start = c.start;
+            if self.ask_completion(start)
+                && let Some(c) = self.completion.as_mut()
+            {
+                c.asked = true;
+            }
+        }
     }
 
     // ---------- keyboard ----------
@@ -3709,9 +3722,10 @@ impl App {
         }
         ui.separator();
 
-        // keys the completion popup owns
+        // keys the completion popup owns, only while it lists something: an empty one (the
+        // server not answered yet) must not eat Enter
         let (mut accept, mut esc) = (false, false);
-        if let Some(c) = self.completion.as_mut() {
+        if let Some(c) = self.completion.as_mut().filter(|c| !c.items.is_empty()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
             }
@@ -4379,16 +4393,7 @@ impl App {
                 }
             }
         }
-        // the server needs the typed text, but analysis, the index and colouring wait for the
-        // typing pause (`settle`): doing them per keystroke made typing slow in large files
-        let t = &self.tabs[self.active];
-        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready && !l.busy()) {
-            if t.dirty_since.is_some() {
-                l.did_change(&t.path, &t.text);
-            }
-            let (line, col) = lsp::position(&t.text, t.cursor);
-            l.completion(&t.path, line, col, start);
-        }
+        let asked = self.ask_completion(start);
         if items.is_empty() && self.lsp.is_none() {
             self.completion = None;
             return;
@@ -4398,7 +4403,24 @@ impl App {
             start,
             items,
             selected: 0,
+            asked,
         });
+    }
+
+    /// Asks kotlin-lsp for completions at the cursor; false while it is starting or behind
+    /// (`poll` asks again then). The server needs the typed text, but analysis, the index and
+    /// colouring wait for the typing pause (`settle`): per keystroke they made typing slow.
+    fn ask_completion(&mut self, start: usize) -> bool {
+        let t = &self.tabs[self.active];
+        let Some(l) = self.lsp.as_mut().filter(|l| l.ready && !l.busy()) else {
+            return false;
+        };
+        if t.dirty_since.is_some() {
+            l.did_change(&t.path, &t.text);
+        }
+        let (line, col) = lsp::position(&t.text, t.cursor);
+        l.completion(&t.path, line, col, start);
+        true
     }
 
     fn accept_completion(&mut self) {
@@ -4615,6 +4637,10 @@ impl App {
             return;
         }
         if c.items.is_empty() {
+            // nothing shown yet: it ends when the editor loses focus, like a shown one
+            if !ui.memory(|m| m.has_focus(editor)) {
+                self.completion = None;
+            }
             return;
         }
         let Some(pos) = pos else { return };

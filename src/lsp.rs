@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// One LSP text edit: start line, start col, end line, end col (UTF-16), new text.
@@ -47,6 +47,8 @@ pub struct Lsp {
     out: Sender<Vec<u8>>,
     /// Bytes handed to the writer thread and not yet written.
     backlog: Arc<AtomicUsize>,
+    /// A write failed: the server is gone, nothing more is sent and nothing is behind.
+    dead: Arc<AtomicBool>,
     rx: Receiver<Value>,
     next_id: i64,
     pending: HashMap<i64, Pending>,
@@ -109,13 +111,14 @@ impl Lsp {
         let (out, to_write) = channel::<Vec<u8>>();
         let backlog = Arc::new(AtomicUsize::new(0));
         let left = backlog.clone();
+        let dead = Arc::new(AtomicBool::new(false));
+        let gone = dead.clone();
         let wake = ctx.clone();
         std::thread::spawn(move || {
             // ends when the Lsp is dropped (channel closed) or the server is gone (write fails)
             for m in to_write {
                 if stdin.write_all(&m).and_then(|_| stdin.flush()).is_err() {
-                    // the server is gone: nothing is behind any more (later sends fail and undo)
-                    left.store(0, Ordering::Relaxed);
+                    gone.store(true, Ordering::Relaxed);
                     return;
                 }
                 // caught up: the window sends what it held meanwhile (`poll`)
@@ -164,6 +167,7 @@ impl Lsp {
             child,
             out,
             backlog,
+            dead,
             rx,
             next_id: 1,
             pending: HashMap::new(),
@@ -190,6 +194,9 @@ impl Lsp {
     }
 
     fn write(&mut self, msg: &Value) {
+        if self.dead.load(Ordering::Relaxed) {
+            return;
+        }
         let body = msg.to_string();
         let bytes = format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes();
         let n = bytes.len();
@@ -202,7 +209,7 @@ impl Lsp {
     /// The server is behind on reading (over 1 MB queued, e.g. kotlin-lsp busy indexing): typing
     /// skips it until it catches up, and the typing pause sends the text then.
     pub fn busy(&self) -> bool {
-        self.backlog.load(Ordering::Relaxed) > 1 << 20
+        !self.dead.load(Ordering::Relaxed) && self.backlog.load(Ordering::Relaxed) > 1 << 20
     }
 
     #[cfg(test)]
@@ -250,6 +257,18 @@ impl Lsp {
             return;
         }
         self.held.remove(path);
+        self.send_change(path, text);
+    }
+
+    /// Before anything about `path` (a request, a save): its held text goes first, busy or not,
+    /// so the server never answers for text older than the editor's.
+    fn sync(&mut self, path: &Path) {
+        if let Some(t) = self.held.remove(path) {
+            self.send_change(path, &t);
+        }
+    }
+
+    fn send_change(&mut self, path: &Path, text: &str) {
         let v = self.versions.entry(path.to_path_buf()).or_insert(1);
         *v += 1;
         let v = *v;
@@ -267,6 +286,7 @@ impl Lsp {
     }
 
     pub fn did_save(&mut self, path: &Path) {
+        self.sync(path);
         self.notify(
             "textDocument/didSave",
             json!({ "textDocument": { "uri": uri(path) } }),
@@ -291,18 +311,22 @@ impl Lsp {
 
     /// `at` is the byte offset the answer belongs to, so a late answer can be ignored.
     pub fn completion(&mut self, path: &Path, line: u32, col: u32, at: usize) {
+        self.sync(path);
         self.request("textDocument/completion", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Completion(at), false);
     }
 
     pub fn definition(&mut self, path: &Path, line: u32, col: u32) {
+        self.sync(path);
         self.request("textDocument/definition", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Definition, false);
     }
 
     pub fn rename(&mut self, path: &Path, line: u32, col: u32, new_name: &str) {
+        self.sync(path);
         self.request("textDocument/rename", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col }, "newName": new_name }), Pending::Rename, false);
     }
 
     pub fn references(&mut self, path: &Path, line: u32, col: u32) {
+        self.sync(path);
         self.request(
             "textDocument/references",
             json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col }, "context": { "includeDeclaration": true } }),

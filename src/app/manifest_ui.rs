@@ -1633,6 +1633,7 @@ mod tests {
                     template: None,
                 }],
                 selected: 0,
+                asked: true,
             });
             h.state_mut().accept_completion();
             assert_eq!(h.state().tabs[active].text, saved, "{}", path.display());
