@@ -466,19 +466,45 @@ fn slow_lsp_at_end(name: &str, delay: &str) -> (Fixture, Harness<'static, App>, 
 }
 
 #[test]
-fn e2e_enter_is_a_newline_while_the_completion_list_is_still_empty() {
+fn e2e_an_empty_completion_list_keeps_enter_and_its_indent() {
     let (_f, mut h, _) = slow_lsp_at_end("lsp-empty", "3");
-    type_text(&mut h, "\nval q = zzq");
+    // inside Column { … }: smart Enter indents the new line by 8
+    place_cursor(&mut h, "Text(user.name)", "Text(user.name)".len());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "zzq");
     let c = h.state().completion.as_ref().expect("waiting for kotlin-lsp");
     assert!(c.items.is_empty(), "no local match for zzq");
     key(&mut h, Modifiers::NONE, Key::Enter);
     let text = tab(&h).text.clone();
-    assert!(text.contains("val q = zzq\n"), "Enter was eaten: {text}");
+    assert!(
+        text.contains("\n        zzq\n        "),
+        "Enter was eaten or lost its indent: {text}"
+    );
+}
+
+#[test]
+fn e2e_moving_the_cursor_out_of_the_word_closes_the_completion() {
+    let f = Fixture::new("complete-move");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    type_text(&mut h, "val a = UserRe");
+    assert!(h.state().completion.is_some());
+    // to just after "val a": out of "UserRe"
+    for _ in 0.."= UserRe ".len() {
+        key(&mut h, Modifiers::NONE, Key::ArrowLeft);
+    }
+    assert!(h.state().completion.is_none(), "the cursor left the word");
+    // Enter is a plain newline there, not an accept over the wrong range (that panicked)
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(tab(&h).text.contains("val a\n"), "{}", tab(&h).text);
 }
 
 #[test]
 fn e2e_a_completion_typed_while_kotlin_lsp_is_behind_asks_it_when_it_catches_up() {
-    let (_f, mut h, card) = slow_lsp_at_end("lsp-behind", "1");
+    let (_f, mut h, card) = slow_lsp_at_end("lsp-behind", "3");
     // far more than a pipe holds: the server is behind for a few seconds
     let big = "x".repeat(2 << 20);
     let l = h.state_mut().lsp.as_mut().unwrap();
@@ -497,7 +523,7 @@ fn e2e_a_completion_typed_while_kotlin_lsp_is_behind_asks_it_when_it_catches_up(
 }
 
 #[test]
-fn e2e_a_server_slow_to_read_does_not_stop_the_window() {
+fn e2e_lsp_writes_do_not_wait_for_a_slow_server_and_hold_one_copy_per_file() {
     let f = Fixture::new("lsp-slow");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
     // SAFETY: tests run one at a time (SERIAL); the fake reads each change 5 s late

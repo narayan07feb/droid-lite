@@ -18,7 +18,10 @@ impl App {
             return;
         }
         let id = egui::Id::unique(("editor", &t.path));
-        if t.readonly || !ui.memory(|m| m.has_focus(id)) || self.completion.is_some() {
+        // the completion keys belong to a list that shows something; an empty one (kotlin-lsp
+        // not answered) keeps smart Enter, pairs and Backspace
+        let listing = self.completion.as_ref().is_some_and(|c| !c.items.is_empty());
+        if t.readonly || !ui.memory(|m| m.has_focus(id)) || listing {
             return;
         }
         if self.template_key(ui) {

@@ -2301,8 +2301,12 @@ impl App {
         let events = self.lsp.as_mut().map(|l| l.poll()).unwrap_or_default();
         for e in events {
             match e {
-                lsp::Event::Completion { at, items } => {
-                    if let Some(c) = self.completion.as_mut().filter(|c| c.start == at) {
+                lsp::Event::Completion { path, at, items } => {
+                    if let Some(c) = self
+                        .completion
+                        .as_mut()
+                        .filter(|c| c.start == at && c.path == path)
+                    {
                         let mut lsp_items: Vec<Item> = items
                             .into_iter()
                             .map(|(label, detail, insert)| Item {
@@ -2320,6 +2324,7 @@ impl App {
                         );
                         c.items = lsp_items;
                         c.items.truncate(80);
+                        c.selected = c.selected.min(c.items.len().saturating_sub(1));
                     }
                 }
                 lsp::Event::Definition(locs) => {
@@ -2371,7 +2376,7 @@ impl App {
         }
         // a completion typed while kotlin-lsp was starting or behind asks it once it can
         if let Some(c) = self.completion.as_ref().filter(|c| !c.asked)
-            && self.tabs.get(self.active).is_some_and(|t| t.path == c.path)
+            && self.completion_here()
         {
             let start = c.start;
             if self.ask_completion(start)
@@ -3725,6 +3730,10 @@ impl App {
         // keys the completion popup owns, only while it lists something: an empty one (the
         // server not answered yet) must not eat Enter
         let (mut accept, mut esc) = (false, false);
+        if self.completion.is_some() && !self.completion_here() {
+            // the cursor left the word: accepting would replace the wrong range
+            self.completion = None;
+        }
         if let Some(c) = self.completion.as_mut().filter(|c| !c.items.is_empty()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
@@ -4407,6 +4416,15 @@ impl App {
         });
     }
 
+    /// The open completion still belongs to the word at the cursor in the active tab (the
+    /// cursor can move away from it, or another tab can be in front).
+    fn completion_here(&self) -> bool {
+        let (Some(c), Some(t)) = (&self.completion, self.tabs.get(self.active)) else {
+            return false;
+        };
+        t.path == c.path && t.cursor >= c.start && word_bounds(&t.text, t.cursor).0 == c.start
+    }
+
     /// Asks kotlin-lsp for completions at the cursor; false while it is starting or behind
     /// (`poll` asks again then). The server needs the typed text, but analysis, the index and
     /// colouring wait for the typing pause (`settle`): per keystroke they made typing slow.
@@ -4631,11 +4649,11 @@ impl App {
     }
 
     fn completion_popup(&mut self, ui: &mut Ui, pos: Option<egui::Pos2>, editor: egui::Id) {
-        let Some(c) = &self.completion else { return };
-        if self.tabs.get(self.active).is_none_or(|t| t.path != c.path) {
+        if !self.completion_here() {
             self.completion = None;
             return;
         }
+        let Some(c) = &self.completion else { return };
         if c.items.is_empty() {
             // nothing shown yet: it ends when the editor loses focus, like a shown one
             if !ui.memory(|m| m.has_focus(editor)) {
