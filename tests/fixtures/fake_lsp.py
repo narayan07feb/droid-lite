@@ -5,8 +5,10 @@ It speaks LSP over stdio and answers initialize, completion, definition, referen
 It publishes one diagnostic when a document opens, and one per file change it is told about. Every answer is fixed or derived from the
 text the editor sent, so the tests can assert exact results."""
 import json
+import os
 import re
 import sys
+import time
 
 docs = {}
 
@@ -45,6 +47,8 @@ while True:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        # a busy server: the typing measurement sets this to read changes slowly
+        time.sleep(float(os.environ.get("FAKE_LSP_DELAY", "0")))
         doc = params["textDocument"]
         docs[doc["uri"]] = doc["text"] if method.endswith("didOpen") else params["contentChanges"][0]["text"]
         if method.endswith("didOpen"):

@@ -361,6 +361,156 @@ fn e2e_editing_completion_with_import_and_save() {
 }
 
 #[test]
+fn e2e_a_click_on_a_completion_row_inserts_it() {
+    let f = Fixture::new("complete-click");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    // the name
+    type_text(&mut h, "val a = UserRe");
+    let name = h.get_by_label("UserRepository").rect().center();
+    click_at(&mut h, name, egui::PointerButton::Primary);
+    let text = tab(&h).text.clone();
+    assert!(text.ends_with("val a = UserRepository"), "{text}");
+    assert!(text.contains("import com.demo.data.UserRepository\n"), "{text}");
+    assert!(h.state().completion.is_none());
+    // the detail text on the same row
+    type_text(&mut h, "\nval b = UserRe");
+    let c = h.state().completion.as_ref().expect("completion popup");
+    assert_eq!(c.items[0].label, "UserRepository");
+    assert!(c.items[0].import.is_none(), "imported by the first click");
+    let detail = c.items[0].detail.clone();
+    let detail = h.get_by_label(&detail).rect().center();
+    click_at(&mut h, detail, egui::PointerButton::Primary);
+    let text = tab(&h).text.clone();
+    assert!(text.ends_with("val b = UserRepository"), "{text}");
+}
+
+#[test]
+fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
+    let f = Fixture::new("lsp-typing");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe { std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display())) };
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above
+    unsafe { std::env::remove_var("DROID_LITE_LSP") };
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 3);
+    type_text(&mut h, "\nval x = UserRe");
+    assert!(h.state().completion.is_some());
+    assert!(
+        tab(&h).dirty_since.is_some(),
+        "a completion keystroke must not run the whole-file analysis"
+    );
+    // the server still got the text and the request
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+    });
+    wait(&mut h, "analysis at the pause", |a| a.tabs[a.active].dirty_since.is_none());
+}
+
+#[test]
+fn e2e_a_server_slow_to_read_does_not_stop_the_window() {
+    let f = Fixture::new("lsp-slow");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL); the fake reads each change 5 s late
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_DELAY", "5");
+    }
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_DELAY");
+    }
+    // far more than a pipe holds (64 KB on macOS): a direct write would wait for the server
+    let big = "x".repeat(2 << 20);
+    let t = std::time::Instant::now();
+    let l = h.state_mut().lsp.as_mut().unwrap();
+    l.did_change(&card, &big);
+    l.did_change(&card, &big);
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(l.busy(), "the queued text counts as backlog");
+}
+
+/// Run by hand: the frame time of each keystroke while typing names in a large file, with the
+/// window's slowest parts. `DL_TYPING_LINES` sizes the file (default 4000), `DL_TYPING_LSP=1` adds
+/// the fake kotlin-lsp, `FAKE_LSP_DELAY` (seconds) makes it slow to read each change.
+#[test]
+#[ignore]
+fn measure_typing_keystroke_frames() {
+    let f = Fixture::new("typing-measure");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let lines: usize = std::env::var("DL_TYPING_LINES").map_or(4000, |v| v.parse().unwrap());
+    let mut text = std::fs::read_to_string(&card).unwrap();
+    for i in 0..lines / 5 {
+        text.push_str(&format!(
+            "\nfun helper{i}(x: Int): Int {{\n    val y = x + {i}\n    return y\n}}\n"
+        ));
+    }
+    std::fs::write(&card, &text).unwrap();
+    let lsp = std::env::var("DL_TYPING_LSP").is_ok_and(|v| v == "1");
+    if lsp {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+        // SAFETY: tests run one at a time (SERIAL)
+        unsafe { std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display())) };
+    }
+    let mut h = f.harness();
+    open(&mut h, &card);
+    if lsp {
+        wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    }
+    let end = tab(&h).text.len();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
+    steps(&mut h, 5);
+    let mut ms = Vec::new();
+    let mut stages: std::collections::BTreeMap<&str, f32> = Default::default();
+    for _ in 0..5 {
+        type_text(&mut h, "\n    val v = ");
+        for ch in "UserRepository.load".chars() {
+            h.event(Event::Text(ch.to_string()));
+            let t = std::time::Instant::now();
+            h.step();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            for (s, v) in &h.state().perf.last {
+                *stages.entry(s).or_default() += v;
+            }
+            steps(&mut h, 2);
+        }
+    }
+    let mut sorted = ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let pick = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];
+    println!(
+        "TYPING lines={lines} lsp={lsp} delay={} keys={} median={:.2}ms p90={:.2}ms max={:.2}ms",
+        std::env::var("FAKE_LSP_DELAY").unwrap_or_default(),
+        ms.len(),
+        pick(0.5),
+        pick(0.9),
+        pick(1.0)
+    );
+    let mut st: Vec<_> = stages.into_iter().collect();
+    st.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (s, v) in st.iter().take(6) {
+        println!("  stage {s}: {:.2} ms per key", v / ms.len() as f32);
+    }
+}
+
+#[test]
 fn e2e_compose_panel_tree_stability_lints_preview_render() {
     let f = Fixture::new("compose");
     let mut h = f.harness();

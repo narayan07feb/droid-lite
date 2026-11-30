@@ -4275,7 +4275,10 @@ impl App {
         if popup_pos.is_some() {
             self.caret_pos = popup_pos;
         }
-        self.completion_popup(ui, popup_pos);
+        // a click on the popup takes the editor's focus (egui surrenders it on a click elsewhere)
+        // before the popup is drawn: keep it at the last caret so that click still lands
+        let focused = ui.memory(|m| m.has_focus(id));
+        self.completion_popup(ui, popup_pos.or(self.caret_pos), focused);
     }
 
     fn update_completion(&mut self, forced: bool) {
@@ -4375,13 +4378,13 @@ impl App {
                 }
             }
         }
-        if self.lsp.as_ref().is_some_and(|l| l.ready)
-            && self.tabs[self.active].dirty_since.is_some()
-        {
-            self.settle(true);
-        }
+        // the server needs the typed text, but analysis, the index and colouring wait for the
+        // typing pause (`settle`): doing them per keystroke made typing slow in large files
         let t = &self.tabs[self.active];
-        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready) {
+        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready && !l.busy()) {
+            if t.dirty_since.is_some() {
+                l.did_change(&t.path, &t.text);
+            }
             let (line, col) = lsp::position(&t.text, t.cursor);
             l.completion(&t.path, line, col, start);
         }
@@ -4603,14 +4606,14 @@ impl App {
         }
     }
 
-    fn completion_popup(&mut self, ui: &mut Ui, pos: Option<egui::Pos2>) {
+    fn completion_popup(&mut self, ui: &mut Ui, pos: Option<egui::Pos2>, focused: bool) {
         let Some(c) = &self.completion else { return };
         if c.items.is_empty() {
             return;
         }
         let Some(pos) = pos else { return };
         let mut pick = None;
-        egui::Area::new(egui::Id::unique("completion"))
+        let shown = egui::Area::new(egui::Id::unique("completion"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
@@ -4628,19 +4631,30 @@ impl App {
                                     if i == c.selected {
                                         r.scroll_to_me(None);
                                     }
-                                    if r.clicked() {
-                                        pick = Some(i);
-                                    }
                                     let mut d = it.detail.clone();
                                     if it.import.is_some() {
                                         d.push_str("  (+import)");
                                     }
-                                    ui.label(RichText::new(d).weak().small());
+                                    // the whole row picks, not only the name
+                                    let detail = ui.add(
+                                        egui::Label::new(RichText::new(d).weak().small())
+                                            .selectable(false)
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    if r.clicked() || detail.clicked() {
+                                        pick = Some(i);
+                                    }
                                 });
                             }
                         });
                 });
             });
+        // the editor lost focus to a click outside the popup: close it, as before
+        let over = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| shown.response.rect.contains(p));
+        if !focused && pick.is_none() && !over {
+            self.completion = None;
+            return;
+        }
         if let Some(i) = pick {
             if let Some(c) = self.completion.as_mut() {
                 c.selected = i;

@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// One LSP text edit: start line, start col, end line, end col (UTF-16), new text.
 pub type LspEdit = (u32, u32, u32, u32, String);
@@ -40,7 +42,11 @@ pub struct Lsp {
     pub name: String,
     pub ready: bool,
     child: Child,
-    stdin: ChildStdin,
+    /// Messages for the server's stdin: a writer thread sends them, so a server slow to read
+    /// never stops the window thread.
+    out: Sender<Vec<u8>>,
+    /// Bytes handed to the writer thread and not yet written.
+    backlog: Arc<AtomicUsize>,
     rx: Receiver<Value>,
     next_id: i64,
     pending: HashMap<i64, Pending>,
@@ -95,8 +101,20 @@ impl Lsp {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let stdin = child.stdin.take()?;
+        let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
+        let (out, to_write) = channel::<Vec<u8>>();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let left = backlog.clone();
+        std::thread::spawn(move || {
+            // ends when the Lsp is dropped (channel closed) or the server is gone (write fails)
+            for m in to_write {
+                if stdin.write_all(&m).and_then(|_| stdin.flush()).is_err() {
+                    return;
+                }
+                left.fetch_sub(m.len(), Ordering::Relaxed);
+            }
+        });
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
@@ -135,7 +153,8 @@ impl Lsp {
             name,
             ready: false,
             child,
-            stdin,
+            out,
+            backlog,
             rx,
             next_id: 1,
             pending: HashMap::new(),
@@ -162,8 +181,15 @@ impl Lsp {
 
     fn write(&mut self, msg: &Value) {
         let body = msg.to_string();
-        let _ = write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body);
-        let _ = self.stdin.flush();
+        let bytes = format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes();
+        self.backlog.fetch_add(bytes.len(), Ordering::Relaxed);
+        let _ = self.out.send(bytes);
+    }
+
+    /// The server is behind on reading (over 1 MB queued, e.g. kotlin-lsp busy indexing): typing
+    /// skips it until it catches up, and the typing pause sends the text then.
+    pub fn busy(&self) -> bool {
+        self.backlog.load(Ordering::Relaxed) > 1 << 20
     }
 
     fn send(&mut self, msg: Value, now: bool) {
