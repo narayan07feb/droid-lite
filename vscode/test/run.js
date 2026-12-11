@@ -131,6 +131,7 @@ const fake = {
     onDidCloseTextDocument: (l) => { docCloses.push(l); return { dispose() {} }; },
     onDidChangeWorkspaceFolders: (l) => { folderChanges.push(l); return { dispose() {} }; },
     onDidSaveTextDocument: () => ({}),
+    registerTextDocumentContentProvider: () => ({ dispose() {} }),
     createFileSystemWatcher: (glob, noCreate, noChange, noDelete) => {
       const w = { glob, noCreate, noChange, noDelete, ls: {}, dispose() {} };
       for (const k of ['Create', 'Change', 'Delete']) w[`onDid${k}`] = (l) => { w.ls[k] = l; return {}; };
@@ -178,6 +179,8 @@ const fake = {
       dispose() {},
     }),
     registerTreeDataProvider: (id, p) => { tree = p; return { dispose() {} }; },
+    createTreeView: () => ({ dispose() {} }),
+    onDidChangeWindowState: () => ({ dispose() {} }),
   },
   TreeItem: class { constructor(label, state) { this.label = label; this.state = state; } },
   TreeItemCollapsibleState: { Expanded: 2 },
@@ -259,7 +262,7 @@ const titles = async (d) => (await provider.provideCodeLenses(d)).map((l) => [l.
   const props = pkg.contributes.configuration.properties;
   check('enginePath is a machine setting', props['droidLite.enginePath'].scope === 'machine');
   check('logcatMaxLines setting', props['droidLite.logcatMaxLines'].default === 20000);
-  check('version 0.5.9', pkg.version === '0.5.9');
+  check('version 0.6.0', pkg.version === '0.6.0');
   // ▶ and ■ on a case in the Droid Lite sidebar: inline, by the node's contextValue, not in the palette
   const inline = (cmd, ctx) => pkg.contributes.menus['view/item/context'].some((m) => m.command === cmd && m.group === 'inline'
     && m.when === `view == droidLite.testPlugins && viewItem == ${ctx}`);

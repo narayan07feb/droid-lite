@@ -359,6 +359,7 @@ function guard(fn) {
 }
 
 function activate(ctx) {
+  require('./branchChanges').register(ctx); // what this branch's pull request changes
   // by file name: VS Code has no Kotlin language without a Kotlin extension
   const sel = { scheme: 'file', pattern: '**/*.{kt,kts,java}' };
   const out = vscode.window.createOutputChannel('Logcat', 'log');
