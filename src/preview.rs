@@ -717,10 +717,21 @@ fn stop_worker(sock: &Path, only: Option<i32>, grace: Duration) {
 /// The pid of the process at the other end of a Unix socket.
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: getsockopt writes at most `len` bytes into `pid`, a valid pid_t.
-    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    compile_error!("peer_pid supports only macOS and Linux");
+    #[cfg(target_os = "macos")]
+    let (level, name, mut out, pid_of) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t, |p: libc::pid_t| p);
+    #[cfg(target_os = "linux")]
+    let (level, name, mut out, pid_of) = (
+        libc::SOL_SOCKET,
+        libc::SO_PEERCRED,
+        libc::ucred { pid: 0, uid: 0, gid: 0 },
+        |c: libc::ucred| c.pid,
+    );
+    let mut len = std::mem::size_of_val(&out) as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `out`, a value of exactly that size.
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), level, name, (&raw mut out).cast(), &mut len) };
+    let pid = pid_of(out);
     (r == 0 && pid > 0).then_some(pid)
 }
 

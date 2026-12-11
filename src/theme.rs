@@ -98,7 +98,10 @@ pub fn set_font_size(size: f32) {
     FONT_BITS.store(size.clamp(9.0, 28.0).to_bits(), Ordering::Relaxed);
 }
 
-/// SF Pro and SF Mono from macOS, with Phosphor icons behind both. Missing files keep egui's fonts.
+const DEJAVU_SANS: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const DEJAVU_MONO: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+
+/// SF Pro and SF Mono from macOS (DejaVu on Linux), with Phosphor icons behind both. Missing files keep egui's fonts.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, family: FontFamily, data: Option<Vec<u8>>, first: bool| {
@@ -113,19 +116,15 @@ pub fn install_fonts(ctx: &egui::Context) {
             list.push(name.into())
         }
     };
+    // Linux is only the test server: egui's own fonts lack ▾ and other symbols the UI tests draw
+    let (sans, mono) = if cfg!(target_os = "linux") {
+        (DEJAVU_SANS, DEJAVU_MONO)
+    } else {
+        ("/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/SFNSMono.ttf")
+    };
     let read = |p: &str| std::fs::read(p).ok();
-    add(
-        "sf-pro",
-        FontFamily::Proportional,
-        read("/System/Library/Fonts/SFNS.ttf"),
-        true,
-    );
-    add(
-        "sf-mono",
-        FontFamily::Monospace,
-        read("/System/Library/Fonts/SFNSMono.ttf"),
-        true,
-    );
+    add("sf-pro", FontFamily::Proportional, read(sans), true);
+    add("sf-mono", FontFamily::Monospace, read(mono), true);
     let icons = include_bytes!("../assets/Phosphor.ttf").to_vec();
     add(
         "phosphor",
@@ -468,6 +467,14 @@ pub fn problem_row(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_test_fonts_are_installed() {
+        for p in [super::DEJAVU_SANS, super::DEJAVU_MONO] {
+            assert!(std::path::Path::new(p).exists(), "{p} is missing: install fonts-dejavu-core, or the UI tests lack glyphs");
+        }
+    }
+
     #[test]
     fn ease_glides_to_a_new_target_with_ease_out_and_then_rests() {
         let ctx = egui::Context::default();
