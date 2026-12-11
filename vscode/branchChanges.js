@@ -6,52 +6,68 @@ const path = require('path');
 const run = (cmd, args, cwd) => new Promise(res =>
   cp.execFile(cmd, args, { cwd, maxBuffer: 64 << 20 }, (e, out) => res(e ? null : String(out))));
 
-/** `git diff --name-status -M` lines -> [{code, path, old}] (a rename keeps its old name). */
+/** `git diff --name-status -z -M` output -> [{code, path, old}] (a rename or copy keeps its old name). */
 function parseNameStatus(out) {
-  return String(out || '').split('\n').filter(Boolean).map(l => {
-    const f = l.split('\t');
-    return { code: f[0][0], path: f[f.length - 1], old: f.length > 2 ? f[1] : f[f.length - 1] };
-  });
+  const t = String(out || '').split('\0');
+  const files = [];
+  for (let i = 0; i + 1 < t.length && t[i];) {
+    const code = t[i][0];
+    const two = code === 'R' || code === 'C';
+    files.push({ code, path: t[i + (two ? 2 : 1)], old: t[i + 1] });
+    i += two ? 3 : 2;
+  }
+  return files;
 }
 
 /** The base: the pull request's base branch when `gh` knows one, else origin/main or origin/master. */
 async function findBase(top) {
+  const ok = async b => await run('git', ['rev-parse', '--verify', '-q', b], top) !== null;
   const pr = (await run('gh', ['pr', 'view', '--json', 'baseRefName', '-q', '.baseRefName'], top) || '').trim();
-  for (const b of [pr && `origin/${pr}`, 'origin/main', 'origin/master', 'main', 'master'].filter(Boolean)) {
-    if (await run('git', ['rev-parse', '--verify', '-q', b], top) !== null) return b;
-  }
-  return null;
+  if (pr) return (await ok(`origin/${pr}`)) ? { base: `origin/${pr}` } : { note: `Fetch origin/${pr}, the pull request's base` };
+  for (const b of ['origin/main', 'origin/master', 'main', 'master']) if (await ok(b)) return { base: b };
+  return { note: 'No base branch found (origin/main or origin/master)' };
 }
 
 function register(ctx) {
   const vscode = require('vscode');
   const SCHEME = 'droidlite-base';
-  // left side of a diff: the file as it was where the branch left its base ('' = did not exist)
+  // Left sides by id: the URI carries only an id this view issued, so a crafted URI reads nothing.
+  let sides = new Map();
+  let next = 0; // never reused, so a diff left open from an earlier refresh reads nothing, not another file
   ctx.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
     provideTextDocumentContent: async uri => {
-      const q = JSON.parse(uri.query);
-      return q.sha ? (await run('git', ['show', `${q.sha}:${q.path}`], q.top)) || '' : '';
+      const s = sides.get(uri.query);
+      return s && s.sha ? (await run('git', ['show', `${s.sha}:${s.path}`], s.top)) || '' : '';
     },
   }));
-  const side = (top, sha, rel) => vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: JSON.stringify({ top, sha, path: rel }) });
+  const side = (top, sha, rel) => {
+    const id = String(next++);
+    sides.set(id, { top, sha, path: rel });
+    return vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: id });
+  };
   const note = text => new vscode.TreeItem(text);
 
   const changed = new vscode.EventEmitter();
   let view;
+  let found = null; // the base, found again only by the Refresh button (gh is a network call)
   const provider = {
     onDidChangeTreeData: changed.event,
     getTreeItem: x => x,
     async getChildren() {
+      // shortcut: only the first workspace folder's repository; add one root per folder if multi-root is needed
       const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!root) return [note('Open a project folder')];
       const top = (await run('git', ['rev-parse', '--show-toplevel'], root) || '').trim();
       if (!top) return [note('Not a git repository')];
-      const base = await findBase(top);
-      if (!base) return [note('No base branch found (origin/main or origin/master)')];
+      if (!found || found.top !== top) found = { top, ...(await findBase(top)) };
+      const { base } = found;
+      if (!base) return [note(found.note)];
       const sha = (await run('git', ['merge-base', base, 'HEAD'], top) || '').trim();
-      const files = parseNameStatus(await run('git', ['diff', '--no-ext-diff', '--name-status', '-M', `${base}...HEAD`], top));
+      if (!sha) return [note(`No common ancestor with ${base}`)];
+      const files = parseNameStatus(await run('git', ['diff', '--no-ext-diff', '--name-status', '-z', '-M', `${base}...HEAD`], top));
       if (view) view.description = `${files.length} files vs ${base}`;
       if (!files.length) return [note(`No changes since ${base}`)];
+      sides = new Map();
       return files.map(f => {
         const uri = vscode.Uri.file(path.join(top, f.path));
         const item = new vscode.TreeItem(path.basename(f.path));
@@ -59,6 +75,7 @@ function register(ctx) {
         item.description = `${f.code}  ${path.dirname(f.path) === '.' ? '' : path.dirname(f.path)}`;
         item.tooltip = `${f.code} ${f.old !== f.path ? f.old + ' -> ' : ''}${f.path}`;
         const left = side(top, f.code === 'A' ? '' : sha, f.old);
+        // the right side is the file on disk, so uncommitted edits to a listed file show too
         const right = f.code === 'D' ? side(top, '', f.path) : uri;
         item.command = { command: 'vscode.diff', title: 'Open diff', arguments: [left, right, `${path.basename(f.path)} (${base}...HEAD)`] };
         return item;
@@ -66,10 +83,9 @@ function register(ctx) {
     },
   };
   view = vscode.window.createTreeView('droidLite.branchChanges', { treeDataProvider: provider });
-  const refresh = () => changed.fire();
   ctx.subscriptions.push(view,
-    vscode.commands.registerCommand('droidLite.refreshBranchChanges', refresh),
-    vscode.window.onDidChangeWindowState(s => s.focused && refresh()));
+    vscode.commands.registerCommand('droidLite.refreshBranchChanges', () => { found = null; changed.fire(); }),
+    vscode.window.onDidChangeWindowState(s => s.focused && changed.fire()));
 }
 
 module.exports = { register, parseNameStatus };
