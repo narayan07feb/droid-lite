@@ -113,17 +113,18 @@ pub fn install_fonts(ctx: &egui::Context) {
             list.push(name.into())
         }
     };
-    let read = |p: &str| std::fs::read(p).ok();
+    // macOS first; DejaVu on Linux (the test server), whose ▾ and other symbols egui's own fonts lack
+    let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     add(
         "sf-pro",
         FontFamily::Proportional,
-        read("/System/Library/Fonts/SFNS.ttf"),
+        read(&["/System/Library/Fonts/SFNS.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]),
         true,
     );
     add(
         "sf-mono",
         FontFamily::Monospace,
-        read("/System/Library/Fonts/SFNSMono.ttf"),
+        read(&["/System/Library/Fonts/SFNSMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]),
         true,
     );
     let icons = include_bytes!("../assets/Phosphor.ttf").to_vec();
