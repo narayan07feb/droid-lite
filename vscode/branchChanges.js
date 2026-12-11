@@ -23,9 +23,9 @@ function parseNameStatus(out) {
 async function findBase(top) {
   const ok = async b => await run('git', ['rev-parse', '--verify', '-q', b], top) !== null;
   const pr = (await run('gh', ['pr', 'view', '--json', 'baseRefName', '-q', '.baseRefName'], top) || '').trim();
-  if (pr) return (await ok(`origin/${pr}`)) ? { base: `origin/${pr}` } : { note: `Fetch origin/${pr}, the pull request's base` };
+  if (pr) return (await ok(`origin/${pr}`)) ? { base: `origin/${pr}` } : { note: `Fetch origin/${pr} (the pull request's base), then press Refresh` };
   for (const b of ['origin/main', 'origin/master', 'main', 'master']) if (await ok(b)) return { base: b };
-  return { note: 'No base branch found (origin/main or origin/master)' };
+  return { note: 'No base branch (origin/main or origin/master): fetch one, then press Refresh' };
 }
 
 function register(ctx) {
@@ -70,7 +70,7 @@ function register(ctx) {
       if (!top) return [note('Not a git repository')];
       if (!found || found.top !== top) found = { top, ...(await findBase(top)) };
       const { base } = found;
-      if (!base) { const n = found.note; found = null; return [note(n)]; } // only a found base is kept
+      if (!base) return [note(found.note)];
       const sha = (await run('git', ['merge-base', base, 'HEAD'], top) || '').trim();
       if (!sha) return [note(`No common ancestor with ${base}`)];
       const out = await run('git', ['diff', '--no-ext-diff', '--name-status', '-z', '-M', `${base}...HEAD`], top);
