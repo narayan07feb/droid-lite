@@ -717,6 +717,8 @@ fn stop_worker(sock: &Path, only: Option<i32>, grace: Duration) {
 /// The pid of the process at the other end of a Unix socket.
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    compile_error!("peer_pid supports only macOS and Linux");
     #[cfg(target_os = "macos")]
     let (level, name, mut out, pid_of) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t, |p: libc::pid_t| p);
     #[cfg(target_os = "linux")]
