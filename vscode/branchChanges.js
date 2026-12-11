@@ -40,7 +40,9 @@ function register(ctx) {
     provideTextDocumentContent: async uri => {
       const s = sides.get(uri.query);
       if (!s || uri.path !== '/' + s.path) return '(Open this diff again from the Branch changes view.)';
-      return s.sha ? (await run('git', ['show', `${s.sha}:${s.path}`], s.top)) || '' : '';
+      if (!s.sha) return '';
+      const text = await run('git', ['show', `${s.sha}:${s.path}`], s.top);
+      return text ?? '(git show failed or timed out: reopen the diff to retry.)';
     },
   }));
   const side = (top, sha, rel) => {
@@ -68,10 +70,12 @@ function register(ctx) {
       if (!top) return [note('Not a git repository')];
       if (!found || found.top !== top) found = { top, ...(await findBase(top)) };
       const { base } = found;
-      if (!base) return [note(found.note)];
+      if (!base) { const n = found.note; found = null; return [note(n)]; } // only a found base is kept
       const sha = (await run('git', ['merge-base', base, 'HEAD'], top) || '').trim();
       if (!sha) return [note(`No common ancestor with ${base}`)];
-      const files = parseNameStatus(await run('git', ['diff', '--no-ext-diff', '--name-status', '-z', '-M', `${base}...HEAD`], top));
+      const out = await run('git', ['diff', '--no-ext-diff', '--name-status', '-z', '-M', `${base}...HEAD`], top);
+      if (out === null) return [note('git diff failed or timed out: press Refresh to retry')];
+      const files = parseNameStatus(out);
       if (view) view.description = `${files.length} files vs ${base}`;
       if (!files.length) return [note(`No changes since ${base}`)];
       return files.map(f => {
