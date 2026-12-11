@@ -1,6 +1,6 @@
 // Branch changes: `git diff --raw -z` parsing, remotes, decoding, then the view against a real repository.
 const assert = require('assert');
-const { parseRaw, pickRemote, decode, env, commitOf } = require('../branchChanges.js');
+const { parseRaw, pickRemotes, decode, env, commitOf } = require('../branchChanges.js');
 const A = 'a'.repeat(40), B = 'b'.repeat(40), Z = '0'.repeat(40);
 const raw = s => Buffer.from(s.replace(/\|/g, '\0'), 'utf8');
 const files = parseRaw(raw(`:100644 100644 ${A} ${B} M|src/a.kt|:000000 100644 ${Z} ${B} A|b.kt|`
@@ -18,11 +18,12 @@ assert.deepStrictEqual(parseRaw(Buffer.alloc(0)), []);
 const remotes = 'origin\tgit@github.com:me/app.git (fetch)\norigin\thttps://github.com/team/app (push)\n'
   + 'upstream\thttps://github.com/Team/App (fetch)\nupstream\thttps://github.com/Team/App (push)\n'
   + 'ghe\tssh://git@git.corp.example:22/team/app.git (fetch)\nslash\thttps://gitlab.example/team/app.git/ (fetch)\n';
-assert.strictEqual(pickRemote(remotes, 'github.com', 'team/app'), 'upstream');
-assert.strictEqual(pickRemote(remotes, 'github.com', 'me/app'), 'origin');
-assert.strictEqual(pickRemote(remotes, 'git.corp.example', 'team/app'), 'ghe');
-assert.strictEqual(pickRemote(remotes, 'gitlab.com', 'team/app'), null);
-assert.strictEqual(pickRemote(remotes, 'gitlab.example', 'team/app'), 'slash'); // .git/ at the end
+assert.deepStrictEqual(pickRemotes(remotes, 'github.com', 'team/app'), ['upstream']);
+assert.deepStrictEqual(pickRemotes(remotes, 'github.com', 'me/app'), ['origin']);
+assert.deepStrictEqual(pickRemotes(remotes, 'git.corp.example', 'team/app'), ['ghe']);
+assert.deepStrictEqual(pickRemotes(remotes, 'gitlab.com', 'team/app'), []);
+assert.deepStrictEqual(pickRemotes(remotes, 'gitlab.example', 'team/app'), ['slash']); // .git/ at the end
+assert.deepStrictEqual(pickRemotes(remotes + 'mirror\thttps://github.com/team/app (fetch)\n', 'github.com', 'team/app'), ['upstream', 'mirror']);
 assert.strictEqual(decode(Buffer.from([0xff, 0xfe, 0x68, 0, 0x69, 0])), 'hi');
 assert.strictEqual(decode(Buffer.from([0xfe, 0xff, 0, 0x68, 0])), 'h'); // odd length: the last byte is dropped
 assert.strictEqual(decode(Buffer.from([0xef, 0xbb, 0xbf, 0x68])), 'h');
@@ -40,7 +41,7 @@ assert.ok(!Object.keys(env()).some(k => k.startsWith('GIT_') && !/SSH|ASKPASS|TE
 const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'droid-lite-branch-')));
 // no hooks (a developer's global commit hook must not stop the fixture), no inherited repository
 const git = (...a) => cp.execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
-  '-c', 'core.hooksPath=/dev/null', ...a], { cwd: repo, env: env() }).toString();
+  '-c', 'core.hooksPath=/dev/null', '-c', 'core.excludesFile=/dev/null', ...a], { cwd: repo, env: env() }).toString();
 git('init', '-q', '-b', 'main', '--object-format=sha1');
 git('config', 'diff.ignoreSubmodules', 'all'); // a user setting that must not hide the submodule change
 assert.strictEqual(git('rev-parse', '--show-toplevel').trim(), repo); // writes go only to the fixture
@@ -70,11 +71,12 @@ git('tag', 'origin/main', 'HEAD'); // a tag with a branch-like name must not sta
 let ghCalls = 0;
 let holdGh = null;
 let ghPr = null; // when set, gh answers with this pull request
+let ghErr = 'no pull requests found for branch "feature"';
 const execFile = cp.execFile;
 cp.execFile = (cmd, args, opts, cb) => {
   if (cmd !== 'gh') return execFile(cmd, args, opts, cb);
   ghCalls++;
-  const answer = () => (ghPr ? cb(null, ghPr, '') : cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'no pull requests found for branch "feature"'));
+  const answer = () => (ghPr ? cb(null, ghPr, '') : cb(Object.assign(new Error('exit 1'), { code: 1 }), '', ghErr));
   if (holdGh) holdGh.push(answer); else setImmediate(answer);
 };
 
@@ -131,7 +133,29 @@ const text = (u) => content.provideTextDocumentContent(u);
   commands['droidLite.refreshBranchChanges']();
   await tree.getChildren();
   assert.strictEqual(view.description, '6 files vs main (fetch release from github.com/team/app for the PR base)');
+  // two remotes for the PR's repository: the base is taken from the one that has it
+  git('remote', 'add', 'origin', 'https://github.com/team/app.git');
+  git('remote', 'add', 'upstream', 'git@github.com:team/app.git');
+  git('update-ref', 'refs/remotes/upstream/release', git('rev-parse', 'main').trim());
+  commands['droidLite.refreshBranchChanges']();
+  await tree.getChildren();
+  assert.strictEqual(view.description, '6 files vs upstream/release');
   ghPr = null;
+  // not a GitHub repository: the default branch; GitHub unreachable: a retry note
+  ghErr = 'none of the git remotes configured for this repository point to a known GitHub host';
+  commands['droidLite.refreshBranchChanges']();
+  assert.strictEqual((await tree.getChildren()).length, 6);
+  ghErr = 'error connecting to api.github.com';
+  commands['droidLite.refreshBranchChanges']();
+  assert.ok((await tree.getChildren())[0].label.startsWith('Could not read the base'));
+  ghErr = 'no pull requests found for branch "feature"';
+  // a branch switch finds the base again (the new branch can have another pull request)
+  commands['droidLite.refreshBranchChanges']();
+  await tree.getChildren();
+  const calls = ghCalls;
+  git('checkout', '-qb', 'hotfix');
+  await tree.getChildren();
+  assert.strictEqual(ghCalls, calls + 1, 'a new branch must look up its own base');
   // a ref that exists but is no commit is a failure, not a missing ref; a missing ref is null
   git('update-ref', 'refs/remotes/origin/odd', git('rev-parse', 'HEAD:a.kt').trim());
   assert.strictEqual(await commitOf('refs/remotes/origin/odd', repo), undefined);

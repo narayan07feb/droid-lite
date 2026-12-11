@@ -39,17 +39,18 @@ function parseRaw(buf) {
   return files;
 }
 
-/** The fetch remote whose URL is `host/owner/repo` (`git remote -v` output), or null. */
-function pickRemote(remotes, host, repo) {
+/** The fetch remotes whose URL is `host/owner/repo` (`git remote -v` output). */
+function pickRemotes(remotes, host, repo) {
   const want = `${host}/${repo}`.toLowerCase();
+  const names = [];
   for (const l of String(remotes || '').split('\n')) {
     const [name, url, kind] = l.split(/\s+/);
     if (kind !== '(fetch)') continue;
     // https://host/owner/repo(.git), ssh://git@host/owner/repo, git@host:owner/repo
     const m = url.toLowerCase().replace(/\/+$/, '').replace(/\.git$/, '').match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[/:]([^/]+\/[^/]+)$/);
-    if (m && `${m[1]}/${m[2]}` === want) return name;
+    if (m && `${m[1]}/${m[2]}` === want) names.push(name);
   }
-  return null;
+  return names;
 }
 
 /** Blob bytes as text: UTF-16 with a byte order mark, else UTF-8 (a UTF-8 mark is dropped). */
@@ -83,19 +84,20 @@ async function findBase(top) {
   if (!pr.e) {
     const [ref, url] = String(pr.out).trim().split(' ');
     const m = (url || '').match(/^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\//);
-    const remote = m && pickRemote(await run('git', ['remote', '-v'], top), m[1], m[2]);
-    if (remote) {
+    const remotes = m ? pickRemotes(await run('git', ['remote', '-v'], top), m[1], m[2]) : [];
+    for (const remote of remotes) {
       const tip = await commitOf(`refs/remotes/${remote}/${ref}`, top);
       if (tip === undefined) return { note: RETRY };
       if (tip) return { base: `${remote}/${ref}`, tip };
     }
     // the PR's base is not here: the usual default branch, and the header says which ref to fetch
     const d = await defaultBase(top);
-    const want = remote ? `${remote}/${ref}` : `${ref} from ${m ? m[1] + '/' + m[2] : url}`;
+    const want = remotes.length ? `${remotes[0]}/${ref}` : `${ref} from ${m ? m[1] + '/' + m[2] : url}`;
     return d.base ? { ...d, hint: `fetch ${want} for the PR base` } : d;
   }
-  // no gh, not signed in, no remote or no pull request: the usual default branch; any other failure (a timeout) says so
-  if (!(pr.e.code === 'ENOENT' || /no pull requests found|no git remotes|auth login|not logged in/i.test(pr.err))) return { note: RETRY };
+  // gh timed out or could not reach GitHub: say so. Anything else (no gh, not signed in, not a GitHub
+  // repository, no pull request) means there is no PR to ask: the usual default branch.
+  if (pr.e.killed || /HTTP [45]\d\d|timed? ?out|connect|network|could not resolve|TLS|rate limit/i.test(pr.err)) return { note: RETRY };
   return defaultBase(top);
 }
 
@@ -160,11 +162,14 @@ function register(ctx) {
       // shortcut: only the first workspace folder's repository; add one root per folder if multi-root is needed
       const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!root) return [note('Open a project folder')];
-      const top = line(await run('git', ['rev-parse', '--show-toplevel'], root));
-      if (!top) return [note('Not a git repository')];
+      const tl = await exec('git', ['rev-parse', '--show-toplevel'], root);
+      if (tl.e) return [note(/not a git repository/i.test(tl.err) ? 'Not a git repository' : `git: ${tl.err.split('\n')[0] || 'failed or timed out'}`)];
+      const top = line(String(tl.out));
+      // the base belongs to the checked-out branch: another branch can have another pull request
+      const branch = line(await run('git', ['rev-parse', '--symbolic-full-name', 'HEAD'], top));
       let f = found;
-      if (!f || f.top !== top) {
-        f = { top, ...(await findBase(top)) };
+      if (!f || f.top !== top || f.branch !== branch) {
+        f = { top, branch, ...(await findBase(top)) };
         if (g === generation) found = f;
       }
       if (!f.base) return [note(f.note)];
@@ -202,4 +207,4 @@ function register(ctx) {
     vscode.window.onDidChangeWindowState(s => s.focused && changed.fire()));
 }
 
-module.exports = { register, parseRaw, pickRemote, decode, env, commitOf };
+module.exports = { register, parseRaw, pickRemotes, decode, env, commitOf };
