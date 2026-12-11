@@ -109,6 +109,10 @@ const text = (u) => content.provideTextDocumentContent(u);
   assert.strictEqual(await text(by['link'][0]), 'one.txt'); // a symlink: its target name, never the target file
   assert.strictEqual(await text(by['link'][1]), 'two.txt');
   assert.strictEqual(await text(by['sub'][1]), `Subproject commit ${B}\n`);
+  // the base moves (a fetch): the next load uses its new commit without Refresh
+  git('update-ref', 'refs/heads/main', 'feature');
+  assert.strictEqual((await tree.getChildren())[0].label, 'No changes since main');
+  git('update-ref', 'refs/heads/main', 'feature~1');
   const again = await tree.getChildren(); // a refresh keeps the same ids
   assert.strictEqual(again[0].command.arguments[0].query, items[0].command.arguments[0].query);
   const stale = '(Open this diff again from the Branch changes view.)';

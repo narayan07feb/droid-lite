@@ -78,7 +78,7 @@ async function commitOf(ref, top) {
 
 const RETRY = 'Could not read the base (git or gh failed or timed out): press Refresh to retry';
 
-/** The base {base, tip}: the pull request's base branch on the remote of its repository, else origin/main or origin/master. */
+/** The base {base, ref} (ref: the full ref, read again on each load): the pull request's base branch on the remote of its repository, else origin/main or origin/master. */
 async function findBase(top) {
   const pr = await exec('gh', ['pr', 'view', '--json', 'baseRefName,url', '-q', '.baseRefName + " " + .url'], top);
   if (!pr.e) {
@@ -88,7 +88,7 @@ async function findBase(top) {
     for (const remote of remotes) {
       const tip = await commitOf(`refs/remotes/${remote}/${ref}`, top);
       if (tip === undefined) return { note: RETRY };
-      if (tip) return { base: `${remote}/${ref}`, tip };
+      if (tip) return { base: `${remote}/${ref}`, ref: `refs/remotes/${remote}/${ref}` };
     }
     // the PR's base is not here: the usual default branch, and the header says which ref to fetch
     const d = await defaultBase(top);
@@ -97,7 +97,7 @@ async function findBase(top) {
   }
   // No PR (no gh, not a GitHub repository, no pull request): the usual default branch. Any other gh
   // failure (a timeout, no network, an expired token) also shows the default branch, and the header says so.
-  const quiet = pr.e.code === 'ENOENT' || /no pull requests found|no git remotes|known GitHub host/i.test(pr.err);
+  const quiet = pr.e.code === 'ENOENT' || /no pull requests found|no git remotes|known GitHub host|auth login|could not determine current branch/i.test(pr.err);
   const d = await defaultBase(top);
   if (quiet || !d.base) return d;
   return { ...d, hint: `gh failed: ${pr.e.killed ? 'timed out' : pr.err.split('\n')[0].slice(0, 80)}; press Refresh to retry` };
@@ -108,7 +108,7 @@ async function defaultBase(top) {
     ['main', 'refs/heads/main'], ['master', 'refs/heads/master']]) {
     const tip = await commitOf(ref, top);
     if (tip === undefined) return { note: RETRY };
-    if (tip) return { base, tip };
+    if (tip) return { base, ref };
   }
   return { note: 'No base branch (origin/main or origin/master): fetch one, then press Refresh' };
 }
@@ -180,7 +180,10 @@ function register(ctx) {
       // one set of commits for the list and both sides, even if a branch moves meanwhile
       const head = await commitOf('HEAD', top);
       if (!head) return [note(RETRY)];
-      const mb = await exec('git', ['merge-base', f.tip, head], top);
+      // the cache keeps the ref name (gh is the slow part); its commit is read now, so a fetch or rebase shows at once
+      const tip = await commitOf(f.ref, top);
+      if (!tip) return [note(tip === null ? `${f.base} is gone: press Refresh` : RETRY)];
+      const mb = await exec('git', ['merge-base', tip, head], top);
       if (mb.e) {
         if (!missing(mb)) return [note(RETRY)];
         const shallow = line(await run('git', ['rev-parse', '--is-shallow-repository'], top)) === 'true';
