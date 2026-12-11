@@ -4,7 +4,7 @@ const cp = require('child_process');
 const path = require('path');
 
 const run = (cmd, args, cwd) => new Promise(res =>
-  cp.execFile(cmd, args, { cwd, maxBuffer: 64 << 20 }, (e, out) => res(e ? null : String(out))));
+  cp.execFile(cmd, args, { cwd, maxBuffer: 64 << 20, timeout: 15000 }, (e, out) => res(e ? null : String(out))));
 
 /** `git diff --name-status -z -M` output -> [{code, path, old}] (a rename or copy keeps its old name). */
 function parseNameStatus(out) {
@@ -31,19 +31,25 @@ async function findBase(top) {
 function register(ctx) {
   const vscode = require('vscode');
   const SCHEME = 'droidlite-base';
-  // Left sides by id: the URI carries only an id this view issued, so a crafted URI reads nothing.
-  let sides = new Map();
-  let next = 0; // never reused, so a diff left open from an earlier refresh reads nothing, not another file
+  // Left sides by id: the URI carries only an id this activation issued (a random token, one id
+  // per file and base), so a crafted URI or a tab restored after a reload reads no other file.
+  const token = require('crypto').randomBytes(8).toString('hex');
+  const sides = new Map(); // id -> side
+  const ids = new Map(); // top, sha, path -> id
   ctx.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
     provideTextDocumentContent: async uri => {
       const s = sides.get(uri.query);
-      return s && s.sha ? (await run('git', ['show', `${s.sha}:${s.path}`], s.top)) || '' : '';
+      if (!s || uri.path !== '/' + s.path) return '(Open this diff again from the Branch changes view.)';
+      return s.sha ? (await run('git', ['show', `${s.sha}:${s.path}`], s.top)) || '' : '';
     },
   }));
   const side = (top, sha, rel) => {
-    const id = String(next++);
-    sides.set(id, { top, sha, path: rel });
-    return vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: id });
+    const key = [top, sha, rel].join('\0');
+    if (!ids.has(key)) {
+      ids.set(key, `${token}-${ids.size}`);
+      sides.set(ids.get(key), { top, sha, path: rel });
+    }
+    return vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: ids.get(key) });
   };
   const note = text => new vscode.TreeItem(text);
 
@@ -54,6 +60,7 @@ function register(ctx) {
     onDidChangeTreeData: changed.event,
     getTreeItem: x => x,
     async getChildren() {
+      if (view) view.description = '';
       // shortcut: only the first workspace folder's repository; add one root per folder if multi-root is needed
       const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!root) return [note('Open a project folder')];
@@ -67,7 +74,6 @@ function register(ctx) {
       const files = parseNameStatus(await run('git', ['diff', '--no-ext-diff', '--name-status', '-z', '-M', `${base}...HEAD`], top));
       if (view) view.description = `${files.length} files vs ${base}`;
       if (!files.length) return [note(`No changes since ${base}`)];
-      sides = new Map();
       return files.map(f => {
         const uri = vscode.Uri.file(path.join(top, f.path));
         const item = new vscode.TreeItem(path.basename(f.path));
