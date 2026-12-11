@@ -3,10 +3,12 @@
 const cp = require('child_process');
 const path = require('path');
 
-// git reads these from the environment before its working folder: a value inherited from a terminal
-// would point every call at another repository
-const REPO_VARS = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX)$/;
-const env = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !REPO_VARS.test(k)));
+// git reads GIT_* variables before its working folder and config (GIT_DIR, GIT_CONFIG_COUNT with
+// core.worktree, ...): one inherited from a terminal could point every call at another repository.
+// Only the ones that sign in to a remote stay.
+const KEEP = /^GIT_(SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT)$/;
+const env = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_') || KEEP.test(k)));
+const MAX_BLOB = 16 << 20; // larger files are not shown
 const exec = (cmd, args, cwd, encoding = 'utf8') => new Promise(res =>
   cp.execFile(cmd, args, { cwd, env: env(), encoding, maxBuffer: 64 << 20, timeout: 15000 },
     (e, out, err) => res({ e, out, err: String(err || '') })));
@@ -44,7 +46,7 @@ function pickRemote(remotes, host, repo) {
     const [name, url, kind] = l.split(/\s+/);
     if (kind !== '(fetch)') continue;
     // https://host/owner/repo(.git), ssh://git@host/owner/repo, git@host:owner/repo
-    const m = url.toLowerCase().replace(/\.git$/, '').replace(/\/$/, '').match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[/:]([^/]+\/[^/]+)$/);
+    const m = url.toLowerCase().replace(/\/+$/, '').replace(/\.git$/, '').match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[/:]([^/]+\/[^/]+)$/);
     if (m && `${m[1]}/${m[2]}` === want) return name;
   }
   return null;
@@ -60,11 +62,17 @@ function decode(buf) {
   return buf.toString('utf8').replace(/^﻿/, '');
 }
 
-/** A full ref: its commit id, null when the ref does not exist, or undefined when git failed. */
+const missing = r => r.e && r.e.code === 1 && !r.e.killed && !r.err.trim(); // a normal "no", not a failure
+
+/** A full ref (or HEAD): its commit id, null when the ref does not exist, or undefined when git failed or it is no commit. */
 async function commitOf(ref, top) {
+  if (ref !== 'HEAD') {
+    const has = await exec('git', ['show-ref', '--verify', '-q', ref], top);
+    if (missing(has)) return null;
+    if (has.e) return undefined;
+  }
   const r = await exec('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], top);
-  if (!r.e) return line(String(r.out));
-  return r.e.code === 1 && !r.e.killed && !r.err.trim() ? null : undefined;
+  return r.e ? undefined : line(String(r.out));
 }
 
 const RETRY = 'Could not read the base (git or gh failed or timed out): press Refresh to retry';
@@ -76,13 +84,22 @@ async function findBase(top) {
     const [ref, url] = String(pr.out).trim().split(' ');
     const m = (url || '').match(/^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\//);
     const remote = m && pickRemote(await run('git', ['remote', '-v'], top), m[1], m[2]);
-    if (!remote) return { note: `No git remote fetches ${m ? m[1] + '/' + m[2] : url} (the pull request's repository): add it, then press Refresh` };
-    const tip = await commitOf(`refs/remotes/${remote}/${ref}`, top);
-    if (tip === undefined) return { note: RETRY };
-    return tip ? { base: `${remote}/${ref}`, tip } : { note: `Fetch ${remote}/${ref} (the pull request's base), then press Refresh` };
+    if (remote) {
+      const tip = await commitOf(`refs/remotes/${remote}/${ref}`, top);
+      if (tip === undefined) return { note: RETRY };
+      if (tip) return { base: `${remote}/${ref}`, tip };
+    }
+    // the PR's base is not here: the usual default branch, and the header says which ref to fetch
+    const d = await defaultBase(top);
+    const want = remote ? `${remote}/${ref}` : `${ref} from ${m ? m[1] + '/' + m[2] : url}`;
+    return d.base ? { ...d, hint: `fetch ${want} for the PR base` } : d;
   }
   // no gh, not signed in, no remote or no pull request: the usual default branch; any other failure (a timeout) says so
   if (!(pr.e.code === 'ENOENT' || /no pull requests found|no git remotes|auth login|not logged in/i.test(pr.err))) return { note: RETRY };
+  return defaultBase(top);
+}
+
+async function defaultBase(top) {
   for (const [base, ref] of [['origin/main', 'refs/remotes/origin/main'], ['origin/master', 'refs/remotes/origin/master'],
     ['main', 'refs/heads/main'], ['master', 'refs/heads/master']]) {
     const tip = await commitOf(ref, top);
@@ -106,9 +123,17 @@ function register(ctx) {
       if (!s || uri.path !== '/' + s.path) return '(Open this diff again from the Branch changes view.)';
       if (ZERO.test(s.sha)) return ''; // the file did not exist on this side
       if (s.mode === '160000') return `Subproject commit ${s.sha}\n`; // a submodule, shown as git shows it
+      const sized = await run('git', ['cat-file', '-s', s.sha], s.top);
+      if (sized === null) return '(git cat-file failed or timed out: reopen the diff to retry.)';
+      const size = Number(line(sized));
+      if (size > MAX_BLOB) return `(Object ${s.sha}: ${(size / 1048576).toFixed(1)} MB, too large to show here.)\n`;
       const r = await exec('git', ['cat-file', 'blob', s.sha], s.top, 'buffer');
       if (r.e) return '(git cat-file failed or timed out: reopen the diff to retry.)';
-      try { return decode(r.out); } catch { return '(This file cannot be shown as text.)'; }
+      const b = r.out;
+      // a binary or non-UTF-8 file would decode lossily, so two different versions could look the same
+      const utf16 = (b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff);
+      if (!utf16 && !Buffer.from(b.toString('utf8'), 'utf8').equals(b)) return `(Binary or not UTF-8 text: object ${s.sha}, ${size} bytes.)\n`;
+      return decode(b);
     },
   }));
   const side = (top, sha, mode, rel) => {
@@ -145,23 +170,28 @@ function register(ctx) {
       if (!f.base) return [note(f.note)];
       // one set of commits for the list and both sides, even if a branch moves meanwhile
       const head = await commitOf('HEAD', top);
-      const sha = head && line(await run('git', ['merge-base', f.tip, head], top));
-      if (!sha) return [note(head === undefined ? RETRY : `No common ancestor with ${f.base}`)];
-      const r = await exec('git', ['diff', '--no-ext-diff', '--raw', '-z', '-M', '--no-abbrev', sha, head], top, 'buffer');
+      if (!head) return [note(RETRY)];
+      const mb = await exec('git', ['merge-base', f.tip, head], top);
+      if (mb.e) return [note(missing(mb) ? `No common ancestor with ${f.base}` : RETRY)];
+      const sha = line(String(mb.out));
+      // the user's diff settings must not hide changes (ignored submodules, a relative diff)
+      const r = await exec('git', ['diff', '--no-ext-diff', '--raw', '-z', '-M', '--no-abbrev', '--ignore-submodules=none',
+        '--no-relative', sha, head], top, 'buffer');
       if (r.e) return [note('git diff failed or timed out: press Refresh to retry')];
       const files = parseRaw(r.out);
-      describe(`${files.length} files vs ${f.base}`);
+      describe(`${files.length} files vs ${f.base}${f.hint ? ` (${f.hint})` : ''}`);
       if (!files.length) return [note(`No changes since ${f.base}`)];
       return files.map(x => {
         if (x.bad) return note(`${x.code}  (a file name that is not UTF-8: open it with git)`);
         const item = new vscode.TreeItem(path.basename(x.path));
         item.resourceUri = vscode.Uri.file(path.join(top, x.path));
         item.description = `${x.code}  ${path.dirname(x.path) === '.' ? '' : path.dirname(x.path)}`;
-        item.tooltip = `${x.code} ${x.old !== x.path ? x.old + ' -> ' : ''}${x.path}`;
+        const mode = x.oldMode !== x.newMode && !ZERO.test(x.oldMode) && !ZERO.test(x.newMode) ? `, mode ${x.oldMode} -> ${x.newMode}` : '';
+        item.tooltip = `${x.code} ${x.old !== x.path ? x.old + ' -> ' : ''}${x.path}${mode}`;
         // both sides are the committed versions: what the pull request shows
         const left = side(top, x.oldSha, x.oldMode, x.old);
         const right = side(top, x.newSha, x.newMode, x.path);
-        item.command = { command: 'vscode.diff', title: 'Open diff', arguments: [left, right, `${path.basename(x.path)} (${f.base}...HEAD)`] };
+        item.command = { command: 'vscode.diff', title: 'Open diff', arguments: [left, right, `${path.basename(x.path)} (${f.base}...HEAD${mode})`] };
         return item;
       });
     },
@@ -172,4 +202,4 @@ function register(ctx) {
     vscode.window.onDidChangeWindowState(s => s.focused && changed.fire()));
 }
 
-module.exports = { register, parseRaw, pickRemote, decode, env };
+module.exports = { register, parseRaw, pickRemote, decode, env, commitOf };

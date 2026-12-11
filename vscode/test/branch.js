@@ -1,6 +1,6 @@
 // Branch changes: `git diff --raw -z` parsing, remotes, decoding, then the view against a real repository.
 const assert = require('assert');
-const { parseRaw, pickRemote, decode, env } = require('../branchChanges.js');
+const { parseRaw, pickRemote, decode, env, commitOf } = require('../branchChanges.js');
 const A = 'a'.repeat(40), B = 'b'.repeat(40), Z = '0'.repeat(40);
 const raw = s => Buffer.from(s.replace(/\|/g, '\0'), 'utf8');
 const files = parseRaw(raw(`:100644 100644 ${A} ${B} M|src/a.kt|:000000 100644 ${Z} ${B} A|b.kt|`
@@ -17,11 +17,12 @@ assert.deepStrictEqual(parseRaw(Buffer.alloc(0)), []);
 // a fork clone: only fetch URLs count, with their host
 const remotes = 'origin\tgit@github.com:me/app.git (fetch)\norigin\thttps://github.com/team/app (push)\n'
   + 'upstream\thttps://github.com/Team/App (fetch)\nupstream\thttps://github.com/Team/App (push)\n'
-  + 'ghe\tssh://git@git.corp.example:22/team/app.git (fetch)\n';
+  + 'ghe\tssh://git@git.corp.example:22/team/app.git (fetch)\nslash\thttps://gitlab.example/team/app.git/ (fetch)\n';
 assert.strictEqual(pickRemote(remotes, 'github.com', 'team/app'), 'upstream');
 assert.strictEqual(pickRemote(remotes, 'github.com', 'me/app'), 'origin');
 assert.strictEqual(pickRemote(remotes, 'git.corp.example', 'team/app'), 'ghe');
 assert.strictEqual(pickRemote(remotes, 'gitlab.com', 'team/app'), null);
+assert.strictEqual(pickRemote(remotes, 'gitlab.example', 'team/app'), 'slash'); // .git/ at the end
 assert.strictEqual(decode(Buffer.from([0xff, 0xfe, 0x68, 0, 0x69, 0])), 'hi');
 assert.strictEqual(decode(Buffer.from([0xfe, 0xff, 0, 0x68, 0])), 'h'); // odd length: the last byte is dropped
 assert.strictEqual(decode(Buffer.from([0xef, 0xbb, 0xbf, 0x68])), 'h');
@@ -34,16 +35,20 @@ const os = require('os');
 const path = require('path');
 // A GIT_DIR left in the environment must not send the view (or this fixture) to another repository.
 process.env.GIT_DIR = path.join(os.tmpdir(), 'droid-lite-no-such-repo');
-assert.ok(!('GIT_DIR' in env()));
+Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.worktree', GIT_CONFIG_VALUE_0: os.tmpdir(), GIT_DEFAULT_HASH: 'sha256' });
+assert.ok(!Object.keys(env()).some(k => k.startsWith('GIT_') && !/SSH|ASKPASS|TERMINAL_PROMPT/.test(k)));
 const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'droid-lite-branch-')));
 // no hooks (a developer's global commit hook must not stop the fixture), no inherited repository
 const git = (...a) => cp.execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
   '-c', 'core.hooksPath=/dev/null', ...a], { cwd: repo, env: env() }).toString();
-git('init', '-q', '-b', 'main');
+git('init', '-q', '-b', 'main', '--object-format=sha1');
+git('config', 'diff.ignoreSubmodules', 'all'); // a user setting that must not hide the submodule change
 assert.strictEqual(git('rev-parse', '--show-toplevel').trim(), repo); // writes go only to the fixture
 fs.writeFileSync(path.join(repo, 'a.kt'), 'base a\n');
 fs.writeFileSync(path.join(repo, 'one.txt'), '1\n');
 fs.writeFileSync(path.join(repo, 'two.txt'), '2\n');
+fs.writeFileSync(path.join(repo, 'gradlew'), 'run\n');
+fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.from([0x80]));
 fs.symlinkSync('one.txt', path.join(repo, 'link'));
 git('add', '-A');
 git('update-index', '--add', '--cacheinfo', `160000,${A},sub`); // a submodule entry
@@ -51,6 +56,8 @@ git('commit', '-qm', 'base');
 git('checkout', '-qb', 'feature');
 fs.writeFileSync(path.join(repo, 'a.kt'), 'new a\n');
 fs.writeFileSync(path.join(repo, 'b.kt'), 'b\n');
+fs.chmodSync(path.join(repo, 'gradlew'), 0o755);
+fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.from([0x81]));
 fs.unlinkSync(path.join(repo, 'link'));
 fs.symlinkSync('two.txt', path.join(repo, 'link'));
 git('add', '-A');
@@ -62,11 +69,12 @@ git('tag', 'origin/main', 'HEAD'); // a tag with a branch-like name must not sta
 // gh: "no pull request" unless a test holds it
 let ghCalls = 0;
 let holdGh = null;
+let ghPr = null; // when set, gh answers with this pull request
 const execFile = cp.execFile;
 cp.execFile = (cmd, args, opts, cb) => {
   if (cmd !== 'gh') return execFile(cmd, args, opts, cb);
   ghCalls++;
-  const answer = () => cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'no pull requests found for branch "feature"');
+  const answer = () => (ghPr ? cb(null, ghPr, '') : cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'no pull requests found for branch "feature"'));
   if (holdGh) holdGh.push(answer); else setImmediate(answer);
 };
 
@@ -88,8 +96,11 @@ const text = (u) => content.provideTextDocumentContent(u);
 (async () => {
   const items = await tree.getChildren();
   const by = Object.fromEntries(items.map(i => [i.label, i.command.arguments]));
-  assert.deepStrictEqual(Object.keys(by).sort(), ['a.kt', 'b.kt', 'link', 'sub']); // no PR: the main branch, not the tag
-  assert.strictEqual(view.description, '4 files vs main');
+  assert.deepStrictEqual(Object.keys(by).sort(), ['a.kt', 'b.kt', 'blob.bin', 'gradlew', 'link', 'sub']); // no PR: main, not the tag
+  assert.strictEqual(view.description, '6 files vs main');
+  assert.ok(by['gradlew'][2].endsWith('mode 100644 -> 100755)'), by['gradlew'][2]);
+  const [b0, b1] = [await text(by['blob.bin'][0]), await text(by['blob.bin'][1])];
+  assert.ok(b0.startsWith('(Binary') && b0 !== b1, 'two binary versions must not look the same');
   assert.strictEqual(await text(by['a.kt'][0]), 'base a\n');
   assert.strictEqual(await text(by['a.kt'][1]), 'new a\n'); // committed, not the edit on disk
   assert.strictEqual(await text(by['b.kt'][0]), ''); // added: no base side
@@ -115,6 +126,16 @@ const text = (u) => content.provideTextDocumentContent(u);
   const before = ghCalls;
   await tree.getChildren();
   assert.strictEqual(ghCalls, before + 1, 'a lookup from before Refresh must not fill the cache');
+  // a PR whose base is not fetched here: the default branch, and the header names the ref to fetch
+  ghPr = 'release https://github.com/team/app/pull/7\n';
+  commands['droidLite.refreshBranchChanges']();
+  await tree.getChildren();
+  assert.strictEqual(view.description, '6 files vs main (fetch release from github.com/team/app for the PR base)');
+  ghPr = null;
+  // a ref that exists but is no commit is a failure, not a missing ref; a missing ref is null
+  git('update-ref', 'refs/remotes/origin/odd', git('rev-parse', 'HEAD:a.kt').trim());
+  assert.strictEqual(await commitOf('refs/remotes/origin/odd', repo), undefined);
+  assert.strictEqual(await commitOf('refs/remotes/origin/none', repo), null);
   fs.rmSync(repo, { recursive: true, force: true });
   console.log('branch changes view: ok');
 })().catch(e => { console.error(e); process.exit(1); });
