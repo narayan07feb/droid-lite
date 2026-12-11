@@ -359,6 +359,11 @@ function guard(fn) {
 }
 
 function activate(ctx) {
+  try {
+    require('./branchChanges').register(ctx); // what this branch's pull request changes
+  } catch (e) {
+    vscode.window.showErrorMessage(`Droid Lite: Branch changes view failed: ${e.message}`);
+  }
   // by file name: VS Code has no Kotlin language without a Kotlin extension
   const sel = { scheme: 'file', pattern: '**/*.{kt,kts,java}' };
   const out = vscode.window.createOutputChannel('Logcat', 'log');

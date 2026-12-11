@@ -23,4 +23,5 @@ cp target/release/droid-lite vscode/bin/droid-lite
 cd vscode
 DROID_LITE_ENGINE=bin/droid-lite node test/run.js
 node test/plugins.js
+node test/branch.js
 npx --yes @vscode/vsce@3.6.2 package --target "$target" --allow-missing-repository

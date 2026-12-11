@@ -2,7 +2,7 @@
   "name": "droid-lite",
   "displayName": "Droid Lite",
   "description": "Android tools for VS Code and Cursor: test tools in the Test Explorer and the sidebar, Compose previews without Gradle, implementation links, Compose stability, device screenshot, screen recording and logcat.",
-  "version": "0.5.9",
+  "version": "0.6.0",
   "publisher": "forgebyte",
   "license": "MIT",
   "repository": {
@@ -96,6 +96,11 @@
       {
         "command": "droidLite.allowTestPlugin",
         "title": "Allow…"
+      },
+      {
+        "command": "droidLite.refreshBranchChanges",
+        "title": "Refresh",
+        "icon": "$(refresh)"
       }
     ],
     "configuration": {
@@ -130,6 +135,10 @@
     },
     "views": {
       "droidLite": [
+        {
+          "id": "droidLite.branchChanges",
+          "name": "Branch changes"
+        },
         {
           "id": "droidLite.tools",
           "name": "Tools"
@@ -172,6 +181,11 @@
         {
           "command": "droidLite.addTestPlugin",
           "when": "view == droidLite.testPlugins",
+          "group": "navigation"
+        },
+        {
+          "command": "droidLite.refreshBranchChanges",
+          "when": "view == droidLite.branchChanges",
           "group": "navigation"
         }
       ],
