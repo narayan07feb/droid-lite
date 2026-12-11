@@ -140,14 +140,19 @@ const text = (u) => content.provideTextDocumentContent(u);
   commands['droidLite.refreshBranchChanges']();
   await tree.getChildren();
   assert.strictEqual(view.description, '6 files vs upstream/release');
+  ghPr = 'release https://github.com:8443/team/app/pull/7\n'; // a host with a port still finds the remote
+  commands['droidLite.refreshBranchChanges']();
+  await tree.getChildren();
+  assert.strictEqual(view.description, '6 files vs upstream/release');
   ghPr = null;
   // not a GitHub repository: the default branch; GitHub unreachable: a retry note
   ghErr = 'none of the git remotes configured for this repository point to a known GitHub host';
   commands['droidLite.refreshBranchChanges']();
   assert.strictEqual((await tree.getChildren()).length, 6);
-  ghErr = 'error connecting to api.github.com';
+  ghErr = 'HTTP 401: Bad credentials (https://api.github.com/graphql)'; // an expired token: never stuck
   commands['droidLite.refreshBranchChanges']();
-  assert.ok((await tree.getChildren())[0].label.startsWith('Could not read the base'));
+  assert.strictEqual((await tree.getChildren()).length, 6);
+  assert.strictEqual(view.description, '6 files vs main (gh failed: HTTP 401: Bad credentials (https://api.github.com/graphql); press Refresh to retry)');
   ghErr = 'no pull requests found for branch "feature"';
   // a branch switch finds the base again (the new branch can have another pull request)
   commands['droidLite.refreshBranchChanges']();
@@ -156,6 +161,13 @@ const text = (u) => content.provideTextDocumentContent(u);
   git('checkout', '-qb', 'hotfix');
   await tree.getChildren();
   assert.strictEqual(ghCalls, calls + 1, 'a new branch must look up its own base');
+  git('checkout', '-qf', '--detach', 'feature');
+  await tree.getChildren();
+  git('checkout', '-qf', '--detach', 'main');
+  const detached = ghCalls;
+  await tree.getChildren();
+  assert.strictEqual(ghCalls, detached + 1, 'another detached checkout must look up its own base');
+  git('checkout', '-qf', 'hotfix');
   // a ref that exists but is no commit is a failure, not a missing ref; a missing ref is null
   git('update-ref', 'refs/remotes/origin/odd', git('rev-parse', 'HEAD:a.kt').trim());
   assert.strictEqual(await commitOf('refs/remotes/origin/odd', repo), undefined);

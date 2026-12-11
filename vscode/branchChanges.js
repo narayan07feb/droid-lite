@@ -83,7 +83,7 @@ async function findBase(top) {
   const pr = await exec('gh', ['pr', 'view', '--json', 'baseRefName,url', '-q', '.baseRefName + " " + .url'], top);
   if (!pr.e) {
     const [ref, url] = String(pr.out).trim().split(' ');
-    const m = (url || '').match(/^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\//);
+    const m = (url || '').match(/^https?:\/\/([^/:]+)(?::\d+)?\/([^/]+\/[^/]+)\/pull\//); // the host without a port, as for remotes
     const remotes = m ? pickRemotes(await run('git', ['remote', '-v'], top), m[1], m[2]) : [];
     for (const remote of remotes) {
       const tip = await commitOf(`refs/remotes/${remote}/${ref}`, top);
@@ -95,10 +95,12 @@ async function findBase(top) {
     const want = remotes.length ? `${remotes[0]}/${ref}` : `${ref} from ${m ? m[1] + '/' + m[2] : url}`;
     return d.base ? { ...d, hint: `fetch ${want} for the PR base` } : d;
   }
-  // gh timed out or could not reach GitHub: say so. Anything else (no gh, not signed in, not a GitHub
-  // repository, no pull request) means there is no PR to ask: the usual default branch.
-  if (pr.e.killed || /HTTP [45]\d\d|timed? ?out|connect|network|could not resolve|TLS|rate limit/i.test(pr.err)) return { note: RETRY };
-  return defaultBase(top);
+  // No PR (no gh, not a GitHub repository, no pull request): the usual default branch. Any other gh
+  // failure (a timeout, no network, an expired token) also shows the default branch, and the header says so.
+  const quiet = pr.e.code === 'ENOENT' || /no pull requests found|no git remotes|known GitHub host/i.test(pr.err);
+  const d = await defaultBase(top);
+  if (quiet || !d.base) return d;
+  return { ...d, hint: `gh failed: ${pr.e.killed ? 'timed out' : pr.err.split('\n')[0].slice(0, 80)}; press Refresh to retry` };
 }
 
 async function defaultBase(top) {
@@ -166,7 +168,9 @@ function register(ctx) {
       if (tl.e) return [note(/not a git repository/i.test(tl.err) ? 'Not a git repository' : `git: ${tl.err.split('\n')[0] || 'failed or timed out'}`)];
       const top = line(String(tl.out));
       // the base belongs to the checked-out branch: another branch can have another pull request
-      const branch = line(await run('git', ['rev-parse', '--symbolic-full-name', 'HEAD'], top));
+      // (a detached HEAD by its commit: each checkout can belong to another pull request)
+      let branch = line(await run('git', ['rev-parse', '--symbolic-full-name', 'HEAD'], top));
+      if (branch === 'HEAD') branch = line(await run('git', ['rev-parse', 'HEAD'], top));
       let f = found;
       if (!f || f.top !== top || f.branch !== branch) {
         f = { top, branch, ...(await findBase(top)) };
@@ -177,7 +181,11 @@ function register(ctx) {
       const head = await commitOf('HEAD', top);
       if (!head) return [note(RETRY)];
       const mb = await exec('git', ['merge-base', f.tip, head], top);
-      if (mb.e) return [note(missing(mb) ? `No common ancestor with ${f.base}` : RETRY)];
+      if (mb.e) {
+        if (!missing(mb)) return [note(RETRY)];
+        const shallow = line(await run('git', ['rev-parse', '--is-shallow-repository'], top)) === 'true';
+        return [note(shallow ? 'Shallow clone: run git fetch --unshallow, then press Refresh' : `No common ancestor with ${f.base}`)];
+      }
       const sha = line(String(mb.out));
       // the user's diff settings must not hide changes (ignored submodules, a relative diff)
       const r = await exec('git', ['diff', '--no-ext-diff', '--raw', '-z', '-M', '--no-abbrev', '--ignore-submodules=none',
