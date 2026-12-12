@@ -959,7 +959,11 @@ fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
     // SAFETY: tests run one at a time (SERIAL)
     unsafe { std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display())) };
     let mut h = f.harness();
-    h.state_mut().settings = comfort::Settings::load(); // a new user's settings
+    // settings saved by a version without this setting
+    std::fs::create_dir_all(&f.config).unwrap();
+    std::fs::write(f.config.join("settings.json"), r#"{ "font_size": 15.0 }"#).unwrap();
+    h.state_mut().settings = comfort::Settings::load();
+    assert_eq!(h.state().settings.font_size, 15.0, "read from the file");
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
     steps(&mut h, 5);
     assert!(h.state().lsp.is_none(), "off by default: opening a code file starts no server");

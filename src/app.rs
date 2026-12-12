@@ -3347,9 +3347,11 @@ impl App {
                     Some(l) => ui.label(RichText::new(format!("{} starting…", l.name)).color(weak)),
                     None => ui
                         .label(RichText::new("Built-in index").color(weak))
-                        .on_hover_text(if self.settings.lsp {
+                        .on_hover_text(if self.lsp_tried {
                             "No Kotlin language server found. Completion and go-to use the built-in \
                              index only. Install kotlin-lsp to get more (see README)."
+                        } else if self.settings.lsp {
+                            "kotlin-lsp starts when a Kotlin or Java file opens."
                         } else {
                             "Completion and go-to use the built-in index only. Turn on kotlin-lsp \
                              in Settings to get more (see README)."

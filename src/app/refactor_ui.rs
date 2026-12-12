@@ -706,7 +706,7 @@ impl App {
                     return;
                 }
                 if rx.is_none() && (self.lsp.is_none() || since.elapsed().as_secs() > 8) {
-                    self.status = "No answer from kotlin-lsp; using the project text search".into();
+                    self.status = "Renaming without kotlin-lsp: using the project text search".into();
                     self.start_text_search(old, new);
                     return;
                 }
