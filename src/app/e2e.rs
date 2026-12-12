@@ -971,9 +971,24 @@ fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
     toggle(&mut h);
     wait(&mut h, "fake error", |a| !a.tabs[a.active].diagnostics.is_empty());
     assert!(comfort::Settings::load().lsp, "saved");
+    // off in the middle of a rename and a Find references
+    h.state_mut().refactor = Some(refactor_ui::Refactor::Searching {
+        old: "count".into(),
+        new: "clicks".into(),
+        since: std::time::Instant::now(),
+        rx: None,
+    });
+    h.state_mut().lsp_found = Some(Vec::new());
     toggle(&mut h);
     assert!(h.state().lsp.is_none(), "off stops the server");
     assert!(tab(&h).diagnostics.is_empty(), "and its errors go");
+    assert!(h.state().lsp_found.is_none(), "and its references");
+    assert!(
+        !matches!(h.state().refactor, Some(refactor_ui::Refactor::Searching { rx: None, .. })),
+        "the rename does not wait for the stopped server"
+    );
+    wait(&mut h, "text search rename", |a| matches!(&a.refactor, Some(refactor_ui::Refactor::Preview(_))));
+    h.state_mut().refactor = None;
     toggle(&mut h);
     assert!(h.state().lsp.is_some(), "on again starts it again");
     // SAFETY: as above

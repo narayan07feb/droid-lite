@@ -1090,6 +1090,7 @@ impl App {
         if !self.settings.lsp {
             self.lsp = None;
             self.lsp_tried = false;
+            self.lsp_found = None;
             self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
         } else if self.tabs.iter().any(|t| is_code(&t.path)) {
             self.start_lsp();
@@ -3346,10 +3347,13 @@ impl App {
                     Some(l) => ui.label(RichText::new(format!("{} starting…", l.name)).color(weak)),
                     None => ui
                         .label(RichText::new("Built-in index").color(weak))
-                        .on_hover_text(
-                            "No Kotlin language server. Completion and go-to use the built-in \
-                             index only. Turn on kotlin-lsp in Settings to get more (see README).",
-                        ),
+                        .on_hover_text(if self.settings.lsp {
+                            "No Kotlin language server found. Completion and go-to use the built-in \
+                             index only. Install kotlin-lsp to get more (see README)."
+                        } else {
+                            "Completion and go-to use the built-in index only. Turn on kotlin-lsp \
+                             in Settings to get more (see README)."
+                        }),
                 };
                 if self.indexing.is_none() {
                     ui.label(
