@@ -166,6 +166,8 @@ impl Fixture {
         wait(&mut h, "index", |a| {
             a.indexing.is_none() && a.index.read().symbol_count() > 0
         });
+        // the setting is off by default; no server starts unless a test sets the fake one
+        h.state_mut().settings.lsp = true;
         h
     }
 }
@@ -948,6 +950,34 @@ fn e2e_git_blame_history_and_commit_diff() {
         a.commit_lines()
             .is_some_and(|l| l.iter().any(|l| l == "+class UserRepository {"))
     });
+}
+
+#[test]
+fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
+    let f = Fixture::new("lsp-off");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe { std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display())) };
+    let mut h = f.harness();
+    h.state_mut().settings = comfort::Settings::load(); // a new user's settings
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    steps(&mut h, 5);
+    assert!(h.state().lsp.is_none(), "off by default: opening a code file starts no server");
+    let toggle = |h: &mut Harness<'static, App>| {
+        h.get_by_label_contains("runs a Gradle sync").click();
+        steps(h, 3);
+    };
+    key(&mut h, Modifiers::COMMAND, Key::Comma);
+    toggle(&mut h);
+    wait(&mut h, "fake error", |a| !a.tabs[a.active].diagnostics.is_empty());
+    assert!(comfort::Settings::load().lsp, "saved");
+    toggle(&mut h);
+    assert!(h.state().lsp.is_none(), "off stops the server");
+    assert!(tab(&h).diagnostics.is_empty(), "and its errors go");
+    toggle(&mut h);
+    assert!(h.state().lsp.is_some(), "on again starts it again");
+    // SAFETY: as above
+    unsafe { std::env::remove_var("DROID_LITE_LSP") };
 }
 
 #[test]

@@ -1067,9 +1067,10 @@ impl App {
     }
 
     /// kotlin-lsp is a JVM that can use gigabytes, so it starts only when a code file opens,
-    /// with its heap capped (`DROID_LITE_LSP_HEAP`, default 2g).
+    /// with its heap capped (`DROID_LITE_LSP_HEAP`, default 2g). It runs a Gradle sync of the
+    /// project as it starts, so only when Settings turn it on.
     fn start_lsp(&mut self) {
-        if self.lsp_tried {
+        if self.lsp_tried || !self.settings.lsp {
             return;
         }
         let (Some(p), Some(ctx)) = (&self.project, &self.ctx) else {
@@ -1081,6 +1082,17 @@ impl App {
             for t in self.tabs.iter().filter(|t| is_code(&t.path)) {
                 l.did_open(&t.path, &t.text);
             }
+        }
+    }
+
+    /// The kotlin-lsp setting changed: On starts it for the open code files, Off stops it.
+    fn lsp_switched(&mut self) {
+        if !self.settings.lsp {
+            self.lsp = None;
+            self.lsp_tried = false;
+            self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
+        } else if self.tabs.iter().any(|t| is_code(&t.path)) {
+            self.start_lsp();
         }
     }
 
@@ -3336,7 +3348,7 @@ impl App {
                         .label(RichText::new("Built-in index").color(weak))
                         .on_hover_text(
                             "No Kotlin language server. Completion and go-to use the built-in \
-                             index only. Install kotlin-lsp to get more (see README).",
+                             index only. Turn on kotlin-lsp in Settings to get more (see README).",
                         ),
                 };
                 if self.indexing.is_none() {
