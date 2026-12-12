@@ -166,6 +166,8 @@ impl Fixture {
         wait(&mut h, "index", |a| {
             a.indexing.is_none() && a.index.read().symbol_count() > 0
         });
+        // the setting is off by default; no server starts unless a test sets the fake one
+        h.state_mut().settings.lsp = true;
         h
     }
 }
@@ -948,6 +950,53 @@ fn e2e_git_blame_history_and_commit_diff() {
         a.commit_lines()
             .is_some_and(|l| l.iter().any(|l| l == "+class UserRepository {"))
     });
+}
+
+#[test]
+fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
+    let f = Fixture::new("lsp-off");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe { std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display())) };
+    let mut h = f.harness();
+    // settings saved by a version without this setting
+    std::fs::create_dir_all(&f.config).unwrap();
+    std::fs::write(f.config.join("settings.json"), r#"{ "font_size": 15.0 }"#).unwrap();
+    h.state_mut().settings = comfort::Settings::load();
+    assert_eq!(h.state().settings.font_size, 15.0, "read from the file");
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    steps(&mut h, 5);
+    assert!(h.state().lsp.is_none(), "off by default: opening a code file starts no server");
+    let toggle = |h: &mut Harness<'static, App>| {
+        h.get_by_label_contains("runs a Gradle sync").click();
+        steps(h, 3);
+    };
+    key(&mut h, Modifiers::COMMAND, Key::Comma);
+    toggle(&mut h);
+    wait(&mut h, "fake error", |a| !a.tabs[a.active].diagnostics.is_empty());
+    assert!(comfort::Settings::load().lsp, "saved");
+    // off in the middle of a rename and a Find references
+    h.state_mut().refactor = Some(refactor_ui::Refactor::Searching {
+        old: "count".into(),
+        new: "clicks".into(),
+        since: std::time::Instant::now(),
+        rx: None,
+    });
+    h.state_mut().lsp_found = Some(Vec::new());
+    toggle(&mut h);
+    assert!(h.state().lsp.is_none(), "off stops the server");
+    assert!(tab(&h).diagnostics.is_empty(), "and its errors go");
+    assert!(h.state().lsp_found.is_none(), "and its references");
+    assert!(
+        !matches!(h.state().refactor, Some(refactor_ui::Refactor::Searching { rx: None, .. })),
+        "the rename does not wait for the stopped server"
+    );
+    wait(&mut h, "text search rename", |a| matches!(&a.refactor, Some(refactor_ui::Refactor::Preview(_))));
+    h.state_mut().refactor = None;
+    toggle(&mut h);
+    assert!(h.state().lsp.is_some(), "on again starts it again");
+    // SAFETY: as above
+    unsafe { std::env::remove_var("DROID_LITE_LSP") };
 }
 
 #[test]

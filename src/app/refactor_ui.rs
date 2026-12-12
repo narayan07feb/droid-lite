@@ -705,8 +705,8 @@ impl App {
                     self.show_preview(old, new, files, "text search (check each line)");
                     return;
                 }
-                if rx.is_none() && since.elapsed().as_secs() > 8 {
-                    self.status = "kotlin-lsp did not answer; using the project text search".into();
+                if rx.is_none() && (self.lsp.is_none() || since.elapsed().as_secs() > 8) {
+                    self.status = "Renaming without kotlin-lsp: using the project text search".into();
                     self.start_text_search(old, new);
                     return;
                 }

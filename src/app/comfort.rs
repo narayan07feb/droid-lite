@@ -13,6 +13,8 @@ pub(super) struct Settings {
     pub font_size: f32,
     pub light: bool,
     pub autosave: bool,
+    /// Start kotlin-lsp. Off by default: it runs a Gradle sync of the project as it starts.
+    pub lsp: bool,
     pub lsp_heap: String,
     /// Find usages filters (see `usage_filter`).
     pub hide_tests: bool,
@@ -29,6 +31,7 @@ impl Default for Settings {
             font_size: 13.0,
             light: false,
             autosave: true,
+            lsp: false,
             lsp_heap: "2g".into(),
             hide_tests: false,
             hide_imports: false,
@@ -52,6 +55,7 @@ impl Settings {
             font_size: v["font_size"].as_f64().map_or(d.font_size, |f| f as f32),
             light: v["light"].as_bool().unwrap_or(d.light),
             autosave: v["autosave"].as_bool().unwrap_or(d.autosave),
+            lsp: v["lsp"].as_bool().unwrap_or(d.lsp),
             lsp_heap: v["lsp_heap"].as_str().map_or(d.lsp_heap, String::from),
             hide_tests: v["hide_tests"].as_bool().unwrap_or(d.hide_tests),
             hide_imports: v["hide_imports"].as_bool().unwrap_or(d.hide_imports),
@@ -71,7 +75,7 @@ impl Settings {
     pub fn save(&self) {
         if let Some(c) = config_dir() {
             let _ = std::fs::create_dir_all(&c);
-            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "lsp_heap": self.lsp_heap,
+            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "lsp": self.lsp, "lsp_heap": self.lsp_heap,
                 "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases });
             let _ = std::fs::write(
                 c.join("settings.json"),
@@ -724,6 +728,9 @@ impl App {
                 ui.label("Auto-save");
                 ui.checkbox(&mut self.settings.autosave, "Save edited files when Droid Lite loses focus");
                 ui.end_row();
+                ui.label("kotlin-lsp");
+                ui.checkbox(&mut self.settings.lsp, "Live errors and typed completion (runs a Gradle sync)");
+                ui.end_row();
                 ui.label("kotlin-lsp memory");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.lsp_heap).desired_width(60.0));
                 ui.end_row();
@@ -738,6 +745,9 @@ impl App {
             self.settings.apply(ctx);
             for t in self.tabs.iter_mut() {
                 t.recolor = true;
+            }
+            if self.settings.lsp != before.lsp {
+                self.lsp_switched();
             }
         }
         self.show_settings = open;
