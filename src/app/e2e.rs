@@ -1000,6 +1000,87 @@ fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
 }
 
 #[test]
+fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
+    let f = Fixture::new("lsp-one-variant");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    let (log, cache) = (f.config.join("syncs.txt"), f.config.join("cache"));
+    std::fs::create_dir_all(&f.config).unwrap();
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_LOG", &log);
+        std::env::set_var("DROID_LITE_CACHE_DIR", &cache);
+    }
+    let syncs = || -> Vec<String> {
+        let t = std::fs::read_to_string(&log).unwrap_or_default();
+        t.lines().map(String::from).collect()
+    };
+    let scripts = || std::fs::read_dir(cache.join("kotlin-lsp")).map_or(0, |d| d.count());
+    let mut h = f.harness();
+    assert!(comfort::Settings::default().lsp_one_variant, "on when the server is on");
+    h.state_mut().variant = "freeDebug".into();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "first start", |a| !a.tabs[a.active].diagnostics.is_empty());
+    assert_eq!(syncs().len(), 1);
+    assert!(syncs()[0].starts_with("freeDebug True "), "the picked variant and the script: {:?}", syncs());
+    assert_eq!(scripts(), 1, "back after the server deleted it");
+
+    // a changed build file syncs again: limited too, and a half-typed one is no reason to lift the limit
+    let build = f.path("app/build.gradle.kts");
+    let good = std::fs::read_to_string(&build).unwrap();
+    for (text, status) in [(format!("{good}\nbroken("), "could not sync the project"), (good, "")] {
+        h.state_mut().status.clear();
+        std::fs::write(&build, text).unwrap();
+        let before = syncs().len();
+        h.state_mut().lsp.as_mut().unwrap().files_changed(&[(build.clone(), 2)]);
+        wait(&mut h, "sync again", |a| syncs().len() > before && a.status.contains(status));
+        assert!(syncs().iter().all(|s| s.starts_with("freeDebug True ")), "{:?}", syncs());
+    }
+    assert!(!h.state().lsp_every_variant);
+    let restart = |h: &mut Harness<'static, App>| {
+        for on in [false, true] {
+            h.state_mut().settings.lsp = on;
+            h.state_mut().lsp_switched();
+        }
+    };
+    h.state_mut().settings.lsp = false;
+    h.state_mut().lsp_switched();
+    assert_eq!(scripts(), 0, "the script goes with its server");
+
+    // the option off: every variant, as kotlin-lsp does it alone
+    h.state_mut().settings.lsp_one_variant = false;
+    restart(&mut h);
+    wait(&mut h, "start without the limit", |a| !a.tabs[a.active].diagnostics.is_empty());
+    assert_eq!(syncs().last().unwrap(), "None False None");
+    assert_eq!(scripts(), 0);
+
+    // the limited sync fails: one restart that syncs every variant
+    h.state_mut().settings.lsp_one_variant = true;
+    unsafe { std::env::set_var("FAKE_LSP_SYNC_FAILS", "one") };
+    let before = syncs().len();
+    restart(&mut h);
+    wait(&mut h, "fallback", |a| a.lsp_every_variant && !a.tabs[a.active].diagnostics.is_empty());
+    steps(&mut h, 10);
+    assert_eq!(syncs().len(), before + 2, "{:?}", syncs());
+    assert!(syncs()[before].starts_with("freeDebug True "));
+    assert_eq!(syncs()[before + 1], "None False None");
+    assert!(h.state().status.contains("syncing all of them"), "{}", h.state().status);
+    assert!(h.state().lsp.is_some());
+
+    // that sync fails too: said, and not started again
+    unsafe { std::env::set_var("FAKE_LSP_SYNC_FAILS", "all") };
+    restart(&mut h);
+    wait(&mut h, "failure in the status", |a| a.status.contains("could not sync the project"));
+    steps(&mut h, 10);
+    assert_eq!(syncs().len(), before + 3, "{:?}", syncs());
+    unsafe {
+        for v in ["DROID_LITE_LSP", "FAKE_LSP_LOG", "FAKE_LSP_SYNC_FAILS", "DROID_LITE_CACHE_DIR"] {
+            std::env::remove_var(v);
+        }
+    }
+}
+
+#[test]
 fn e2e_kotlin_lsp_completion_diagnostics_definition_rename() {
     let f = Fixture::new("lsp");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");

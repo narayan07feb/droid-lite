@@ -147,6 +147,13 @@ kotlin-lsp when a Kotlin or Java file opens, if it finds one (`kotlin-lsp` on th
 `/opt/homebrew/bin`, or in `~/.local/bin`), with its heap capped (Settings, default 2g).
 `DROID_LITE_LSP="cmd args"` picks another server.
 
+kotlin-lsp's own sync builds the generated code of every build variant, which on a large app costs like a
+full build. Droid Lite limits it to the variant picked in the toolbar ("Sync only the picked build variant"
+in Settings, on by default; it applies the next time kotlin-lsp starts). It gives that one sync a small
+Gradle script (`src/one_variant.gradle`) that switches off the tasks of the other variants: your build files
+and normal builds do not change. When the limited sync fails, Droid Lite starts kotlin-lsp once more without
+the limit and says so in the status line.
+
 Install with `brew install JetBrains/utils/kotlin-lsp`. If Homebrew refuses (it needs the newest
 Xcode command line tools), install the standalone build instead:
 

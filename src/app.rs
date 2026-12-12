@@ -595,6 +595,8 @@ pub struct App {
     open_progress: Arc<Mutex<OpenProgress>>,
     /// kotlin-lsp was started (or found missing) for this project.
     lsp_tried: bool,
+    /// The one-variant sync of this project failed: sync every variant until it is opened again.
+    lsp_every_variant: bool,
     stability: HashMap<String, Stability>,
     stability_rx: Option<Receiver<HashMap<String, Stability>>>,
     lsp: Option<Lsp>,
@@ -789,6 +791,7 @@ impl App {
             indexing: None,
             open_progress: Default::default(),
             lsp_tried: false,
+            lsp_every_variant: false,
             stability: HashMap::new(),
             stability_rx: None,
             lsp: None,
@@ -982,6 +985,7 @@ impl App {
         self.undo = None;
         self.lsp = None;
         self.lsp_tried = false;
+        self.lsp_every_variant = false;
         self.watcher = None;
         self.project = None;
         self.tree.clear();
@@ -1077,7 +1081,9 @@ impl App {
             return;
         };
         self.lsp_tried = true;
-        self.lsp = Lsp::start(&p.root, ctx.clone(), &self.settings.lsp_heap);
+        let one = self.settings.lsp_one_variant && !self.lsp_every_variant;
+        let variant = one.then_some(self.variant.as_str());
+        self.lsp = Lsp::start(&p.root, ctx.clone(), &self.settings.lsp_heap, variant);
         if let Some(l) = self.lsp.as_mut() {
             for t in self.tabs.iter().filter(|t| is_code(&t.path)) {
                 l.did_open(&t.path, &t.text);
@@ -2357,6 +2363,19 @@ impl App {
                     }
                 }
                 lsp::Event::Rename(edits) => self.on_lsp_rename(edits),
+                lsp::Event::SyncFailed { limited } => {
+                    // the limit can break a sync (a build script that needs another variant's output)
+                    if limited {
+                        self.lsp_every_variant = true;
+                        self.lsp = None; // gone before the next one starts: they share a lock
+                        self.lsp_tried = false;
+                        self.start_lsp();
+                        self.status = "kotlin-lsp could not sync one build variant: syncing all of them".into();
+                        break; // the rest is from the stopped server
+                    } else {
+                        self.status = "kotlin-lsp could not sync the project: completion and go-to use the built-in index".into();
+                    }
+                }
                 lsp::Event::References(locs) => {
                     let mut texts: HashMap<PathBuf, Option<String>> = HashMap::new();
                     let mut found = Vec::new();

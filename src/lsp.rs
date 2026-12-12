@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 /// One LSP text edit: start line, start col, end line, end col (UTF-16), new text.
 pub type LspEdit = (u32, u32, u32, u32, String);
@@ -30,6 +30,40 @@ pub enum Event {
     /// Every reference to a symbol: (file, line, UTF-16 column).
     References(Vec<(PathBuf, u32, u32)>),
     Diagnostics(PathBuf, Vec<(u32, u32, u8, String)>),
+    /// The Gradle sync failed, so the server may know no module and answer with nothing.
+    /// `limited`: no one-variant sync of this server has worked yet, so the limit may be the reason.
+    SyncFailed { limited: bool },
+}
+
+/// Limits kotlin-lsp's Gradle sync to one build variant (what it does is written in the file).
+const ONE_VARIANT: &str = include_str!("one_variant.gradle");
+
+/// The script file of one server, None when its sync is not limited.
+type Script = Arc<Mutex<Option<PathBuf>>>;
+
+/// Writes the script when it is not there: kotlin-lsp deletes the scripts it is given after each sync
+/// (Kotlin/kotlin-lsp#252) and syncs again when a build file changes. Without the file that sync would
+/// build every variant.
+fn put_script(script: &Script) {
+    if let Some(path) = &*script.lock().unwrap()
+        && !path.exists()
+    {
+        let _ = std::fs::write(path, ONE_VARIANT);
+    }
+}
+
+/// Where one server gets its own copy of the script. None when that path cannot be handed over:
+/// `JAVA_TOOL_OPTIONS` splits at spaces and kotlin-lsp at commas.
+fn script_path() -> Option<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = crate::words::cache_dir()?.with_file_name("kotlin-lsp");
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("one-variant-{}-{n}.gradle", std::process::id()));
+    if path.to_str()?.contains(|c: char| c == ',' || c.is_whitespace()) {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(path)
 }
 
 #[derive(Clone)]
@@ -64,6 +98,10 @@ pub struct Lsp {
     held_disk: HashMap<PathBuf, u8>,
     /// A hash of the text last sent per file: the same text is not sent twice.
     sent: HashMap<PathBuf, u64>,
+    /// The script that limits the sync to one variant, when this server got one.
+    one_variant: Script,
+    /// A sync of this server worked.
+    synced: bool,
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -107,19 +145,31 @@ fn path_of(uri: &str) -> PathBuf {
 }
 
 impl Lsp {
-    pub fn start(root: &Path, ctx: egui::Context, heap: &str) -> Option<Lsp> {
+    /// `variant`: the one build variant to sync; None syncs them all.
+    pub fn start(root: &Path, ctx: egui::Context, heap: &str, variant: Option<&str>) -> Option<Lsp> {
         let (bin, args) = find_server()?;
         let heap = std::env::var("DROID_LITE_LSP_HEAP").unwrap_or_else(|_| heap.to_string());
-        let mut child = Command::new(&bin)
+        let mut cmd = Command::new(&bin);
+        // every JVM reads JAVA_TOOL_OPTIONS, so this caps kotlin-lsp whatever its launcher does
+        let mut jvm = format!("-Xmx{heap}");
+        let script = variant.and_then(|v| {
+            let script = script_path()?;
+            jvm += &format!(" -Dcom.jetbrains.ls.imports.gradle.init.scripts={}", script.display());
+            cmd.env("LSP_ANDROID_VARIANT", v);
+            Some(script)
+        });
+        let mut child = cmd
             .args(&args)
-            // every JVM reads JAVA_TOOL_OPTIONS, so this caps kotlin-lsp whatever its launcher does
-            .env("JAVA_TOOL_OPTIONS", format!("-Xmx{heap}"))
+            .env("JAVA_TOOL_OPTIONS", jvm)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
+        let one_variant: Script = Arc::new(Mutex::new(script));
+        put_script(&one_variant);
+        let after_sync = one_variant.clone();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let (out, to_write) = channel::<Vec<u8>>();
@@ -164,6 +214,7 @@ impl Lsp {
                     return;
                 }
                 if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                    put_script(&after_sync); // the server talks as a sync ends
                     if tx.send(v).is_err() {
                         return;
                     }
@@ -190,6 +241,8 @@ impl Lsp {
             held: HashMap::new(),
             held_disk: HashMap::new(),
             sent: HashMap::new(),
+            one_variant,
+            synced: false,
         };
         let params = json!({
             "processId": std::process::id(),
@@ -316,6 +369,7 @@ impl Lsp {
 
     pub fn did_save(&mut self, path: &Path) {
         self.sync(path);
+        put_script(&self.one_variant);
         self.notify(
             "textDocument/didSave",
             json!({ "textDocument": { "uri": uri(path) } }),
@@ -351,6 +405,7 @@ impl Lsp {
             .iter()
             .map(|(p, kind)| json!({ "uri": uri(p), "type": kind }))
             .collect();
+        put_script(&self.one_variant);
         self.notify(
             "workspace/didChangeWatchedFiles",
             json!({ "changes": changes }),
@@ -479,6 +534,16 @@ impl Lsp {
                     path_of(p["uri"].as_str().unwrap_or("")),
                     diags,
                 ));
+            } else if msg["method"] == "intellij/workspaceImportState" {
+                // sent as each sync ends; a cancelled one (a newer change) has no folders
+                for folder in msg["params"]["folders"].as_array().into_iter().flatten() {
+                    if folder["status"] == "SUCCESS" {
+                        self.synced = true;
+                    } else if folder["status"] == "FAILED" {
+                        let limited = !self.synced && self.one_variant.lock().unwrap().is_some();
+                        out.push(Event::SyncFailed { limited });
+                    }
+                }
             } else if let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) {
                 // server-to-client request (e.g. workspace/configuration): answer with null
                 let id = id.clone();
@@ -493,6 +558,9 @@ impl Drop for Lsp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait(); // reap it, so no zombie process stays behind
+        if let Some(script) = self.one_variant.lock().unwrap().take() {
+            let _ = std::fs::remove_file(script);
+        }
     }
 }
 

@@ -15,6 +15,8 @@ pub(super) struct Settings {
     pub autosave: bool,
     /// Start kotlin-lsp. Off by default: it runs a Gradle sync of the project as it starts.
     pub lsp: bool,
+    /// Limit that sync to the picked build variant: every variant costs like a full build.
+    pub lsp_one_variant: bool,
     pub lsp_heap: String,
     /// Find usages filters (see `usage_filter`).
     pub hide_tests: bool,
@@ -32,6 +34,7 @@ impl Default for Settings {
             light: false,
             autosave: true,
             lsp: false,
+            lsp_one_variant: true,
             lsp_heap: "2g".into(),
             hide_tests: false,
             hide_imports: false,
@@ -56,6 +59,7 @@ impl Settings {
             light: v["light"].as_bool().unwrap_or(d.light),
             autosave: v["autosave"].as_bool().unwrap_or(d.autosave),
             lsp: v["lsp"].as_bool().unwrap_or(d.lsp),
+            lsp_one_variant: v["lsp_one_variant"].as_bool().unwrap_or(d.lsp_one_variant),
             lsp_heap: v["lsp_heap"].as_str().map_or(d.lsp_heap, String::from),
             hide_tests: v["hide_tests"].as_bool().unwrap_or(d.hide_tests),
             hide_imports: v["hide_imports"].as_bool().unwrap_or(d.hide_imports),
@@ -75,7 +79,7 @@ impl Settings {
     pub fn save(&self) {
         if let Some(c) = config_dir() {
             let _ = std::fs::create_dir_all(&c);
-            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "lsp": self.lsp, "lsp_heap": self.lsp_heap,
+            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "lsp": self.lsp, "lsp_one_variant": self.lsp_one_variant, "lsp_heap": self.lsp_heap,
                 "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases });
             let _ = std::fs::write(
                 c.join("settings.json"),
@@ -731,6 +735,9 @@ impl App {
                 ui.label("kotlin-lsp");
                 ui.checkbox(&mut self.settings.lsp, "Live errors and typed completion (runs a Gradle sync)");
                 ui.end_row();
+                ui.label("");
+                ui.add_enabled(self.settings.lsp, egui::Checkbox::new(&mut self.settings.lsp_one_variant, "Sync only the picked build variant (faster)"));
+                ui.end_row();
                 ui.label("kotlin-lsp memory");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.lsp_heap).desired_width(60.0));
                 ui.end_row();
@@ -738,7 +745,7 @@ impl App {
                 ui.label(RichText::new(self.keymap.name()).color(theme::t().weak));
                 ui.end_row();
             });
-            ui.label(RichText::new("Help → Keymap switches keymaps. kotlin-lsp memory applies the next time it starts.").color(theme::t().weak).small());
+            ui.label(RichText::new("Help → Keymap switches keymaps. The build variant and memory of kotlin-lsp apply the next time it starts.").color(theme::t().weak).small());
         });
         if self.settings != before {
             self.settings.save();

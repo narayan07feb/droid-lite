@@ -41,11 +41,32 @@ def word_at(text, line, col):
     return ""
 
 
+
+def sync(text=""):
+    """Like kotlin-lsp's Gradle sync: it deletes the init script it was given and says how it ended.
+    FAKE_LSP_LOG gets a line per sync: the picked variant, whether the script was there, its path.
+    FAKE_LSP_SYNC_FAILS: "one" fails a sync that has the script, "all" every sync."""
+    if "FAKE_LSP_LOG" not in os.environ:
+        return
+    script = re.search(r"init\.scripts=(\S+)", os.environ.get("JAVA_TOOL_OPTIONS", ""))
+    script = script and script.group(1)
+    there = bool(script) and os.path.exists(script)
+    with open(os.environ["FAKE_LSP_LOG"], "a") as f:
+        f.write("%s %s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), there, script))
+    if there:
+        os.remove(script)
+    fails = os.environ.get("FAKE_LSP_SYNC_FAILS")
+    ok = not (fails == "all" or fails == "one" and there or "broken(" in text)
+    send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {
+        "phase": "FINISHED", "folders": [{"tool": "gradle", "status": "SUCCESS" if ok else "FAILED"}]}})
+
+
 while True:
     msg = read()
     method, mid, params = msg.get("method"), msg.get("id"), msg.get("params", {})
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+        sync()
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
         # a busy server: the typing measurement sets this to read changes slowly
         time.sleep(float(os.environ.get("FAKE_LSP_DELAY", "0")))
@@ -75,6 +96,9 @@ while True:
         refs.append({"uri": uri.rsplit("/", 1)[0] + "/Gone.kt", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}})
         send({"jsonrpc": "2.0", "id": mid, "result": refs})
     elif method == "workspace/didChangeWatchedFiles":
+        for c in params["changes"]:
+            if c["uri"].endswith((".gradle", ".gradle.kts")):
+                sync(open(c["uri"][len("file://"):]).read())
         for c in params["changes"]:
             send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": c["uri"], "diagnostics": [
                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 3, "message": "watched %d" % c["type"]}]}})
