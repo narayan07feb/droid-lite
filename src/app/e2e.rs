@@ -10221,3 +10221,146 @@ fn e2e_format_on_save_never_loses_text() {
     steps(&mut h, 5);
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), runs);
 }
+
+/// Asks the real window the questions of `DROID_LITE_ASK` (JSON, made from a real project outside
+/// this repository) about the project `DROID_LITE_ACCURACY_PROJECT`, and writes its answers to
+/// `DROID_LITE_ANSWERS`. No kotlin-lsp runs: these are Droid Lite's own answers.
+///
+/// `{"requests": [{"id", "kind": "refs" | "def", "file", "line", "col"}, {"id", "kind": "sym" |
+/// "text", "query"}]}`, with lines from 1 and UTF-16 columns from 0. Each answer has its places as
+/// `[file, line, column]` in the same form, to compare with another tool's.
+#[test]
+#[ignore = "needs a real project: DROID_LITE_ACCURACY_PROJECT"]
+fn answers_on_a_real_project() {
+    use serde_json::{Value, json};
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let root = std::fs::canonicalize(env("DROID_LITE_ACCURACY_PROJECT")).unwrap();
+    let ask: Value = serde_json::from_str(&std::fs::read_to_string(env("DROID_LITE_ASK")).unwrap()).unwrap();
+    let _f = Fixture::new("answers"); // its settings folder; it deletes its root, so never the project's path
+    // the libraries and the SDK of this machine, as in the app; nothing is downloaded
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+    unsafe { std::env::remove_var("DROID_LITE_ANDROID_SDK") };
+    let project = root.clone();
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .build_eframe(move |cc| App::new(cc, Some(project)));
+    // a real project has text this machine has no font for: a box, as in the app
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let end = std::time::Instant::now() + Duration::from_secs(600);
+    let ready = |a: &App| {
+        a.indexing.is_none() && a.index.read().symbol_count() > 0 && a.libs_rx.is_none()
+    };
+    while !ready(h.state()) && std::time::Instant::now() < end {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready(h.state()), "the project or library index is not ready");
+    eprintln!("{} library names", h.state().libs.syms.len());
+    let place = |p: &Path, o: usize| {
+        let (l, c) = std::fs::read_to_string(p).map_or((0, 0), |t| lsp::position(&t, o));
+        json!([p.strip_prefix(&root).unwrap_or(p), l + 1, c])
+    };
+    // steps until `done`; false after 30 s
+    let until = |h: &mut Harness<'static, App>, done: &dyn Fn(&App) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            h.step();
+            if done(h.state()) {
+                return true;
+            }
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut out = serde_json::Map::new();
+    let requests = ask["requests"].as_array().unwrap();
+    for (n, q) in requests.iter().enumerate() {
+        let text = |k: &str| q[k].as_str().unwrap().to_string();
+        let ctx = h.ctx.clone();
+        let started;
+        let mut answer = match q["kind"].as_str().unwrap() {
+            "sym" => {
+                started = std::time::Instant::now();
+                let a = h.state();
+                let hits = |k| -> Vec<Value> {
+                    let hits = a.search_hits(k, &text("query"));
+                    hits.iter().map(|x| json!([place(&x.path, x.offset), x.name])).collect()
+                };
+                json!({"class": hits(SearchKind::Class), "symbol": hits(SearchKind::Symbol),
+                    "file": hits(SearchKind::File), "everywhere": hits(SearchKind::Everywhere)})
+            }
+            "text" => {
+                started = std::time::Instant::now();
+                h.state_mut().search_project(text("query"), false, None, &ctx);
+                let ok = until(&mut h, &|a| a.find_rx.is_none());
+                let found = &h.state().found;
+                json!({"ok": ok, "places": found.iter().map(|x| place(&x.path, x.offset)).collect::<Vec<_>>()})
+            }
+            kind @ ("refs" | "def") => {
+                let path = root.join(text("file"));
+                h.state_mut().tabs.truncate(8);
+                h.state_mut().open_file(&path, None);
+                let read = until(&mut h, &|a| {
+                    let t = a.tabs.get(a.active);
+                    t.is_some_and(|t| t.path == path && a.xref.for_file(&t.path, t.rev).is_some())
+                });
+                let a = h.state_mut();
+                let i = a.active;
+                let n = |k: &str| q[k].as_u64().unwrap() as u32;
+                let at = lsp::offset(&a.tabs[i].text, n("line") - 1, n("col"));
+                a.tabs[i].goto = Some(at);
+                steps(&mut h, 3);
+                let a = h.state_mut();
+                let read = read && a.tabs[a.active].cursor == at;
+                let means = match a.resolved_at(at) {
+                    Some(crate::resolve::Res::Decls(v)) => json!({"decls": v.iter().map(|d| place(&d.0, d.1)).collect::<Vec<_>>()}),
+                    Some(crate::resolve::Res::Local(o)) => json!({"local": place(&path, o)}),
+                    Some(crate::resolve::Res::Lib(c)) => json!({"lib": format!("{}.{}", c.class, c.member)}),
+                    Some(crate::resolve::Res::None) => json!("none"),
+                    None => json!("not read"),
+                };
+                (a.search, a.usages_popup) = (None, None);
+                a.found.clear();
+                a.status.clear();
+                started = std::time::Instant::now();
+                if kind == "refs" {
+                    a.find_references(&ctx);
+                    let ok = until(&mut h, &|a| a.goto_pending.is_none() && a.find_rx.is_none());
+                    let a = h.state();
+                    json!({"ok": read && ok, "means": means, "status": a.status,
+                        "places": a.found.iter().map(|x| place(&x.path, x.offset)).collect::<Vec<_>>()})
+                } else {
+                    a.goto_definition();
+                    let ok = until(&mut h, &|a| a.goto_pending.is_none() && !a.lib_reading());
+                    let a = h.state();
+                    let t = &a.tabs[a.active];
+                    let places = match &a.search {
+                        Some(s) => s.pinned.iter().map(|x| place(&x.path, x.offset)).collect(),
+                        None if a.usages_popup.is_some() => vec![place(&path, at)],
+                        None if t.path == path && t.goto.unwrap_or(t.cursor) == at => Vec::new(),
+                        None => vec![place(&t.path, t.goto.unwrap_or(t.cursor))],
+                    };
+                    json!({"ok": read && ok, "means": means, "status": a.status, "places": places})
+                }
+            }
+            kind => panic!("unknown kind {kind}"),
+        };
+        answer["ms"] = json!(started.elapsed().as_millis() as u64);
+        assert!(out.insert(text("id"), answer).is_none(), "two requests have one id");
+        if (n + 1).is_multiple_of(10) || n + 1 == requests.len() {
+            let failed = out.values().filter(|a| a["ok"] == false).count();
+            eprintln!("{} answers, {failed} not ok", out.len());
+            let files = &h.state().project.as_ref().unwrap().files;
+            let files: Vec<&Path> =
+                files.iter().map(|p| p.strip_prefix(&root).unwrap_or(p)).collect();
+            let all = json!({"answers": &out, "files": files}).to_string();
+            // (a run stopped while it writes keeps the last whole file)
+            let (to, part) = (env("DROID_LITE_ANSWERS"), env("DROID_LITE_ANSWERS") + ".part");
+            std::fs::write(&part, all).unwrap();
+            std::fs::rename(part, to).unwrap();
+        }
+    }
+}
