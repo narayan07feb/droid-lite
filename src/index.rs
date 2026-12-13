@@ -671,8 +671,10 @@ impl Index {
 
     /// Fuzzy "Go to class" (types only) or "Go to symbol" (everything).
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
-        let items = self
-            .decls()
+        // (files in path order: the map's own order changes with each start)
+        let items = (self.shared.keys())
+            .filter_map(|p| self.files.get_key_value(p))
+            .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
             .filter(|(_, _, d)| !types_only || d.kind.is_type());
         rank_by(query, items, |(_, _, d)| &d.name, limit)
             .into_iter()
@@ -1091,7 +1093,8 @@ pub fn describe(f: &FileSyms, d: &Decl) -> String {
 }
 
 /// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item.
-/// Exact matches and prefix matches score higher; shorter names win ties. An empty query keeps the input order.
+/// Exact matches and prefix matches score higher; shorter names win ties, then the name's order,
+/// then the input order. An empty query keeps the input order.
 pub fn rank_by<T>(
     query: &str,
     items: impl Iterator<Item = T>,
@@ -1104,8 +1107,9 @@ pub fn rank_by<T>(
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
-    let mut scored: Vec<(u32, T)> = items
-        .filter_map(|t| {
+    let mut scored: Vec<(u32, usize, T)> = items
+        .enumerate()
+        .filter_map(|(i, t)| {
             let k = key(&t);
             let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k
@@ -1118,21 +1122,48 @@ pub fn rank_by<T>(
             } else {
                 0
             };
-            Some(((s + bonus).saturating_sub(k.len() as u32), t))
+            Some(((s + bonus).saturating_sub(k.len() as u32), i, t))
         })
         .collect();
+    // a full order, so the same query always gives the same list
+    let order = |a: &(u32, usize, T), b: &(u32, usize, T)| {
+        (b.0.cmp(&a.0))
+            .then_with(|| key(&a.2).cmp(key(&b.2)))
+            .then(a.1.cmp(&b.1))
+    };
     if scored.len() > limit {
-        scored.select_nth_unstable_by_key(limit, |(s, _)| std::cmp::Reverse(*s));
+        scored.select_nth_unstable_by(limit, order);
         scored.truncate(limit);
     }
-    scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-    scored
+    scored.sort_unstable_by(order);
+    scored.into_iter().map(|(s, _, t)| (s, t)).collect()
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn a_search_gives_the_same_list_each_time() {
+        // two indexes: each has its own hash order, as two starts of the app
+        let lists = [(); 2].map(|_| {
+            let mut i = Index::default();
+            for n in 0..40 {
+                let file = format!("package p{n}\nclass Same\nfun same{:02}() {{}}\n", n % 20);
+                i.update(Path::new(&format!("/p/F{n:02}.kt")), &file);
+            }
+            let hits = |q| -> Vec<_> {
+                let found = i.search(q, false, 15);
+                found.into_iter().map(|h| (h.name, h.path)).collect()
+            };
+            let names = i.complete("same", 5).into_iter().map(|h| h.name);
+            let names: Vec<_> = names.collect();
+            (hits("same"), hits("Same"), names)
+        });
+        assert_eq!(lists[0], lists[1]);
+        assert_eq!(lists[0].1[0].1, Path::new("/p/F00.kt"), "equal names in path order");
+    }
 
     #[test]
     fn a_change_queued_while_changes_apply_does_not_wait_for_them() {
