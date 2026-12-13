@@ -151,7 +151,7 @@ fn setup(files: &[String]) -> Result<Option<Setup>, String> {
         })),
         [] if named.is_empty() => Err("the build files name no ktlint version".into()),
         [] => Err(format!(
-            "the build files name no ktlint version from 1.0.0 to 1.8.0 (found {})",
+            "the build files name no ktlint version from 1.4.0 to 1.8.0 (found {})",
             named.into_iter().collect::<Vec<_>>().join(", ")
         )),
         _ => Err("the build files name more than one ktlint version".into()),
@@ -184,6 +184,22 @@ pub fn cursor(old: &str, at: usize, new: &str) -> usize {
     };
     let start = old[..at].rfind('\n').map_or(0, |i| i + 1);
     let mine = key(old[start..].lines().next().unwrap_or(""));
+    if mine.is_empty() {
+        // an empty line: the one after the last line with text, if there still is one
+        let text = old[..start].trim_end().len();
+        if text == 0 {
+            return 0;
+        }
+        let end = cursor(old, text, new);
+        let line = new[end..].find('\n').map_or(new.len(), |i| end + i + 1);
+        let next = new[line..].lines().next();
+        return if next.is_some_and(|l| l.trim().is_empty()) {
+            line
+        } else {
+            end
+        };
+    }
+    let before = blank(&old[start..at]);
     let nth = old[..start].lines().filter(|l| key(l) == mine).count();
     let mut from = 0;
     let mut same = new.split_inclusive('\n').filter_map(|l| {
@@ -192,8 +208,10 @@ pub fn cursor(old: &str, at: usize, new: &str) -> usize {
         (key(l) == mine).then_some(line)
     });
     match same.nth(nth) {
-        Some((from, l)) if !mine.is_empty() => from + after(l.trim_end(), blank(&old[start..at])),
-        _ => after(new, blank(&old[..at])),
+        // in the indentation: before the first character
+        Some((from, l)) if before == 0 && at > start => from + l.len() - l.trim_start().len(),
+        Some((from, l)) => from + after(l.trim_end(), before),
+        None => after(new, blank(&old[..at])),
     }
 }
 
@@ -237,7 +255,7 @@ mod tests {
                 .unwrap_err()
                 .contains("name no ktlint version")
         );
-        assert!(of(&["ktlint(\"0.50.0\")"]).unwrap_err().contains("0.50.0"));
+        assert!(of(&["ktlint(\"1.3.1\")"]).unwrap_err().contains("1.3.1"));
         assert!(
             of(&["ktlint(\"1.4.0\")", "ktlint(\"1.5.0\")"])
                 .unwrap_err()
@@ -315,6 +333,18 @@ mod tests {
         let new = "import b.B\n\nfun f() {\n    g(\n        1,\n        x,\n    )\n    g(\n        x,\n    )\n}\n";
         let at = old.rfind('x').unwrap();
         assert_eq!(cursor(old, at + 1, new), new.rfind('x').unwrap() + 1);
+        assert_eq!(
+            cursor(old, at - 1, new),
+            new.rfind('x').unwrap(),
+            "in the indentation"
+        );
+        // Enter, then save: the empty line, or the end of the line before when ktlint removed it
+        let typed = old.replace("fun f() {\n", "fun f() {\n  \n");
+        let at = typed.find("{\n").unwrap() + 4;
+        let kept = new.replace("fun f() {\n", "fun f() {\n\n");
+        assert_eq!(cursor(&typed, at, &kept), kept.find("{\n").unwrap() + 2);
+        assert_eq!(cursor(&typed, at, new), new.find("{\n").unwrap() + 1);
+        assert_eq!(cursor("\n\na\n", 1, "a\n"), 0);
     }
 
     #[test]

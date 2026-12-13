@@ -147,16 +147,9 @@ const fn ktlint_jar(version: &'static str, sha1: &'static str, size: u64) -> Pie
 }
 
 /// ktlint's self-contained jars: a version that is not here is never downloaded or run.
+/// Older ones do not know `--stdin-path`. Try a new one by hand before adding it: what it prints becomes the file.
 #[rustfmt::skip]
-const KTLINT: [Piece; 16] = [
-    ktlint_jar("1.0.0", "87432145384bb3b0e58fe0227fc95bf9c4d95250", 68772052),
-    ktlint_jar("1.0.1", "dac06894224aac0080b4890ca7474f521c5a944f", 68777586),
-    ktlint_jar("1.1.0", "d4b43fe0b390eadab7128f7c543b97473682488b", 70268333),
-    ktlint_jar("1.1.1", "aea26fbbe96eaf2d8162c114bbb167bcb3f505e7", 70271338),
-    ktlint_jar("1.2.0", "71c4e071a5b06a9989796a1be7f0d8358edb170d", 80183130),
-    ktlint_jar("1.2.1", "1ff338e99b91e9489f0ff858380deea5bb81e64a", 80179833),
-    ktlint_jar("1.3.0", "41ed5dd86c1b5fd696bf739e22fc37efa92b6228", 80474631),
-    ktlint_jar("1.3.1", "373d8909a19bdf5302425a7d61248a17fb63cb7d", 80471993),
+const KTLINT: [Piece; 8] = [
     ktlint_jar("1.4.0", "4cda0496ef51ef6a1ae676179e66ead073cf0d9d", 72748050),
     ktlint_jar("1.4.1", "decc1da68bdc9e7b9709cf495d9f206ca01c3f85", 72748175),
     ktlint_jar("1.5.0", "e47bd7e388251710b060eb0fc3e7ca4c5d2d354c", 73237683),
