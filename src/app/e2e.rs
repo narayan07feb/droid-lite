@@ -132,6 +132,7 @@ impl Fixture {
             );
             std::env::set_var("FAKE_PREVIEW_PNG", manifest.join("assets/icon-256.png"));
             std::env::set_var("DROID_LITE_MAC_GUARD", "/nonexistent/mac-guard");
+            std::env::remove_var("DROID_LITE_KTLINT");
         }
         // and never index the real Gradle cache of this Mac
         unsafe {
@@ -10054,4 +10055,169 @@ fn e2e_loader_snapshot() {
     steps(&mut h, 3);
     let img = h.render().expect("render needs the wgpu feature");
     img.save(&out).unwrap();
+}
+
+/// A project that names ktlint 1.4.0 through Spotless, with a stand-in ktlint: it makes runs of spaces
+/// one space, logs its arguments, and answers "broken" like ktlint does: no text and exit code 0. "slow" waits
+/// for the file `go`.
+fn ktlint_fixture(name: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new(name);
+    std::fs::write(
+        f.path("build.gradle.kts"),
+        "plugins { id(\"com.diffplug.spotless\") version \"8.3.0\" }\nspotless {\n  kotlin { ktlint(\"1.4.0\") }\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&f.config).unwrap();
+    let (tool, log) = (f.config.join("ktlint"), f.config.join("ktlint.log"));
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nin=$(cat)\ncase \"$in\" in\n*broken*) echo '<stdin>:1:7: Not a valid Kotlin file' >&2; exit 0;;\n*slow*) n=0; while [ ! -e '{}' ] && [ $n -lt 400 ]; do n=$((n+1)); sleep 0.05; done;;\nesac\nprintf '%s\\n' \"$in\" | tr -s ' '\n",
+            log.display(),
+            f.config.join("go").display()
+        ),
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_KTLINT", &tool) };
+    (f, log)
+}
+
+/// The active tab's text becomes `text`, as if typed.
+fn set_text(h: &mut Harness<'static, App>, text: &str) {
+    let a = h.state().active;
+    h.state_mut().tabs[a].text = text.into();
+    h.state_mut().tabs[a].mark_edited();
+}
+
+#[test]
+fn e2e_save_formats_with_the_projects_ktlint_only_when_asked() {
+    let (f, log) = ktlint_fixture("formatsave");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    let (typed, clean) = ("class  A\nval  b = 1\n", "class A\nval b = 1\n");
+    let disk = || std::fs::read_to_string(&user).unwrap();
+
+    // off by default
+    assert!(!h.state().settings.format_on_save);
+    set_text(&mut h, typed);
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    steps(&mut h, 5);
+    assert!(disk() == typed && !log.exists());
+
+    // auto-save does not format either
+    h.state_mut().settings.format_on_save = true;
+    set_text(&mut h, &format!("{typed}// 2\n"));
+    h.state_mut().autosave();
+    h.state_mut().wait_saves();
+    steps(&mut h, 5);
+    assert!(disk().contains("class  A") && !log.exists());
+
+    // the save does: the answer is in the tab and on disk, the cursor still after "b"
+    set_text(&mut h, typed);
+    let a = h.state().active;
+    focus_editor(&mut h);
+    h.state_mut().tabs[a].caret = Some(typed.find("b =").unwrap() + 1);
+    steps(&mut h, 2);
+    assert_eq!(tab(&h).cursor, typed.find("b =").unwrap() + 1);
+    h.state_mut().save();
+    wait(&mut h, "formatted", |a| a.tabs[a.active].text == clean);
+    h.state_mut().wait_saves();
+    steps(&mut h, 3);
+    assert!(disk() == clean && !tab(&h).dirty());
+    assert_eq!(&clean[..tab(&h).cursor], "class A\nval b");
+    let args = std::fs::read_to_string(&log).unwrap();
+    assert!(args.contains(&format!("--stdin-path={}", user.display())), "{args}");
+    assert!(args.contains("--editorconfig="), "Spotless's own style: {args}");
+    assert_eq!(args.lines().count(), 1, "the second write does not format again");
+
+    // another field has the keyboard when the answer comes: it keeps it
+    let other = egui::Id::unique("another field");
+    set_text(&mut h, typed);
+    h.state_mut().save();
+    h.ctx.memory_mut(|m| m.request_focus(other));
+    wait(&mut h, "formatted again", |a| a.tabs[a.active].text == clean);
+    steps(&mut h, 1);
+    let editor = egui::Id::unique(("editor", &user));
+    assert!(!h.ctx.memory(|m| m.has_focus(editor)), "the editor took the keyboard");
+}
+
+#[test]
+fn e2e_format_on_save_runs_one_at_a_time_and_skips_a_tab_whose_file_changed() {
+    let (f, log) = ktlint_fixture("formatqueue");
+    let mut h = f.harness();
+    let (user, card) = (
+        f.path("app/src/main/java/com/demo/data/User.kt"),
+        f.path("app/src/main/java/com/demo/ui/UserCard.kt"),
+    );
+    h.state_mut().settings.format_on_save = true;
+    open(&mut h, &user);
+    set_text(&mut h, "val  slow = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    open(&mut h, &card);
+    set_text(&mut h, "val  b = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    // the first waits for `go`; the second has not started
+    wait(&mut h, "the first run", |_| log.exists());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    // the first file's changed-on-disk bar is up: its answer is dropped, the second file's is used
+    let i = h.state().tabs.iter().position(|t| t.path == user).unwrap();
+    h.state_mut().tabs[i].disk_changed = true;
+    std::fs::write(f.config.join("go"), "").unwrap();
+    wait(&mut h, "the second", |a| a.tabs[a.active].text == "val b = 1\n");
+    assert_eq!(h.state().tabs[i].text, "val  slow = 1\n");
+}
+
+#[test]
+fn e2e_format_on_save_never_loses_text() {
+    let (f, log) = ktlint_fixture("formatsafe");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    h.state_mut().settings.format_on_save = true;
+    let disk = || std::fs::read_to_string(&user).unwrap();
+
+    // a file ktlint cannot read: no text and exit code 0. The save stays as typed
+    let broken = "fun  broken( {\n";
+    set_text(&mut h, broken);
+    h.state_mut().save();
+    wait(&mut h, "reason", |a| a.status.contains("not formatted"));
+    assert!(h.state().status.contains("Not a valid Kotlin file"), "{}", h.state().status);
+    assert!(disk() == broken && tab(&h).text == broken);
+
+    // typed on and auto-saved while it runs: the answer, for the older text, is dropped
+    set_text(&mut h, "val  slow = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    let typed = "val  slow = 1\nval  more = 2\n";
+    set_text(&mut h, typed);
+    h.state_mut().autosave();
+    h.state_mut().wait_saves();
+    std::fs::write(f.config.join("go"), "").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let note = loop {
+        if let Ok(n) = h.state_mut().format_rx.try_recv() {
+            break n;
+        }
+        assert!(Instant::now() < until, "no answer");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    h.state_mut().format_tx.send(note).unwrap_or_else(|_| panic!("closed"));
+    steps(&mut h, 3);
+    assert!(tab(&h).text == typed && disk() == typed);
+
+    // a build script is not formatted
+    let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+    open(&mut h, &f.path("app/build.gradle.kts"));
+    set_text(&mut h, "val  x = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    steps(&mut h, 5);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), runs);
 }

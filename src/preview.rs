@@ -1040,7 +1040,7 @@ fn start_worker(
 /// The JVM for the worker: `DROID_LITE_JAVA`, else `$JAVA_HOME/bin/java`, else a JDK 17 (what layoutlib
 /// is built for: macOS's java_home, then Homebrew's openjdk@17), else a newer one, else `java`. An app
 /// opened from Finder has no JAVA_HOME, so the lookup must not depend on the shell.
-fn java() -> PathBuf {
+pub fn java() -> PathBuf {
     if let Some(j) = std::env::var_os("DROID_LITE_JAVA") {
         return j.into();
     }

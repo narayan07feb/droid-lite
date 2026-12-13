@@ -9,6 +9,7 @@ mod classfile;
 mod compose;
 mod device;
 mod edit;
+mod format;
 mod git;
 mod gradle;
 mod highlight;

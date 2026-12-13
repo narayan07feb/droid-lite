@@ -139,6 +139,47 @@ const PIECES: [Piece; 17] = [
     },
 ];
 
+const fn ktlint_jar(version: &'static str, sha1: &'static str, size: u64) -> Piece {
+    Piece {
+        classifier: "all",
+        ..jar("com.pinterest.ktlint", "ktlint-cli", version, sha1, size, Repo::Central)
+    }
+}
+
+/// ktlint's self-contained jars: a version that is not here is never downloaded or run.
+/// Older ones do not know `--stdin-path`. Try a new one by hand before adding it: what it prints becomes the file.
+#[rustfmt::skip]
+const KTLINT: [Piece; 8] = [
+    ktlint_jar("1.4.0", "4cda0496ef51ef6a1ae676179e66ead073cf0d9d", 72748050),
+    ktlint_jar("1.4.1", "decc1da68bdc9e7b9709cf495d9f206ca01c3f85", 72748175),
+    ktlint_jar("1.5.0", "e47bd7e388251710b060eb0fc3e7ca4c5d2d354c", 73237683),
+    ktlint_jar("1.6.0", "8472fc01536baff452190e47762f5879a3104977", 71493825),
+    ktlint_jar("1.7.0", "db390508de6e58d5aff75bd4bde3e53aa4623f6b", 70255255),
+    ktlint_jar("1.7.1", "3a4678aed84d332bcaebe83a4fe1eac765f2c49c", 70256310),
+    ktlint_jar("1.7.2", "00ee008a254d2a6d467b92ac985b71dca156d779", 70797649),
+    ktlint_jar("1.8.0", "e6eb21468a7d321c436b7b191bb2cf5ed4585489", 71470431),
+];
+
+pub fn knows_ktlint(version: &str) -> bool {
+    KTLINT.iter().any(|p| p.version == version)
+}
+
+/// ktlint's jar in `own`, downloaded and checked the first time.
+pub fn ktlint(
+    version: &str,
+    own: &Path,
+    status: &dyn Fn(String, Option<(u64, u64)>),
+) -> Result<PathBuf, String> {
+    let p = KTLINT
+        .iter()
+        .find(|p| p.version == version)
+        .ok_or_else(|| format!("no checksum for ktlint {version}"))?;
+    let text = || format!("Downloading ktlint {version} ({})", mb(p.size));
+    let report = |now: u64| status(text(), Some((now / 1_000_000, p.size / 1_000_000)));
+    let waiting = || status(format!("Waiting for another window: {}", text()), None);
+    download(p, own, &Curl, &report, &waiting)
+}
+
 /// The pieces for this Mac (the native runtime of its CPU).
 fn pieces() -> Vec<Piece> {
     let native = if std::env::consts::ARCH == "aarch64" {
