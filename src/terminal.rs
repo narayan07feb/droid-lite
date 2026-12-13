@@ -8,7 +8,8 @@ use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-const SCROLLBACK: usize = 10_000;
+/// Lines kept above the screen. Each cell takes 32 bytes: 32 MB at 200 columns.
+const SCROLLBACK: usize = 5_000;
 /// Output is read in pieces of this size; at most [`QUEUED`] wait, then the shell waits for us.
 const PIECE: usize = 4096;
 const QUEUED: usize = 16;
@@ -16,6 +17,8 @@ const QUEUED: usize = 16;
 const TYPED: usize = 1024;
 /// The most time one frame spends on output: a flood (`yes`) never holds the window.
 const BUDGET: Duration = Duration::from_millis(4);
+/// The same in a hidden window, which gets only a few turns a second and draws nothing.
+const HIDDEN_BUDGET: Duration = Duration::from_millis(50);
 /// How long a closed shell may take to end (it passes the hangup on to its jobs) before it is killed.
 const GRACE: Duration = Duration::from_millis(300);
 
@@ -56,7 +59,6 @@ impl Terminal {
         }
         let (rows, cols) = (size(rows), size(cols));
         let (master, child) = spawn(cmd, rows.get(), cols.get())?;
-        let (mut from, mut to) = (master.try_clone()?, master.try_clone()?);
         let (out, output) = sync_channel::<Vec<u8>>(QUEUED);
         let (input, typed) = sync_channel::<Vec<u8>>(TYPED);
         // a job that outlives the shell keeps the terminal open, so its end is not the end of the output
@@ -65,6 +67,16 @@ impl Terminal {
             wait_for(pid);
             c.request_repaint();
         });
+        let terminal = Terminal {
+            parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Answers::default()),
+            output,
+            input,
+            master,
+            child,
+            ended: None,
+        };
+        // from here an error ends the shell (Drop)
+        let (mut from, mut to) = (terminal.master.try_clone()?, terminal.master.try_clone()?);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut piece = [0; PIECE];
@@ -74,10 +86,11 @@ impl Terminal {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if out.send(piece[..n].to_vec()).is_err() {
-                            return;
+                        // after the terminal closed, what still comes is read and dropped: a job that
+                        // was detached goes on, and the shell can end (macOS waits for the output)
+                        if out.send(piece[..n].to_vec()).is_ok() {
+                            ctx.request_repaint();
                         }
-                        ctx.request_repaint();
                     }
                 }
             }
@@ -89,24 +102,19 @@ impl Terminal {
                 }
             }
         });
-        Ok(Terminal {
-            parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Answers::default()),
-            output,
-            input,
-            master,
-            child,
-            ended: None,
-        })
+        Ok(terminal)
     }
 
-    /// Takes the output that arrived, for at most [`BUDGET`]. True when the screen changed.
+    /// Takes the output that arrived, for a bounded time. True when the screen changed.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        let budget = if hidden { HIDDEN_BUDGET } else { BUDGET };
         let start = Instant::now();
         let mut changed = false;
         while let Ok(piece) = self.output.try_recv() {
             self.parser.process(&piece);
             changed = true;
-            if start.elapsed() > BUDGET {
+            if start.elapsed() > budget {
                 ctx.request_repaint();
                 break;
             }
@@ -124,6 +132,14 @@ impl Terminal {
             self.ended = self.child.try_wait().ok().flatten();
         }
         self.ended
+    }
+
+    fn ends_within(&mut self, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        while self.ended().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.ended.is_some()
     }
 
     pub fn send(&self, bytes: Vec<u8>) {
@@ -172,14 +188,11 @@ impl Drop for Terminal {
         if self.ended().is_some() {
             return;
         }
+        self.output = sync_channel(0).1; // the reader thread no longer waits for us
         hang_up(&self.child);
-        let end = Instant::now() + GRACE;
-        while self.ended().is_none() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if self.ended().is_none() {
+        if !self.ends_within(GRACE) {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.ends_within(GRACE); // never longer: this is the window's thread
         }
     }
 }
@@ -270,8 +283,11 @@ fn spawn(mut cmd: Command, rows: u16, cols: u16) -> io::Result<(std::fs::File, C
     // SAFETY: only system calls that are safe between fork and exec
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-            // an app started with nohup passes "ignore the hangup" on, and no command would end with us
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            // an app started by `nohup` or by `&` in a script passes "ignore the hangup" or "ignore
+            // Ctrl+C" on to every command
+            for signal in 1..32 {
+                libc::signal(signal, libc::SIG_DFL); // the two that cannot change stay as they are
+            }
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -453,7 +469,7 @@ mod tests {
         ctx.set_request_repaint_callback(move |_| a.store(true, Ordering::SeqCst));
         let mut t = Terminal::start(OsStr::new("/bin/sh"), Path::new("/"), 24, 80, &ctx).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
-        t.send(b"nohup sleep 20 & sleep 1; exit\r".to_vec());
+        t.send(b"nohup sleep 12 > /dev/null 2>&1 & sleep 1; exit\r".to_vec());
         // only frames that were asked for look at the shell
         while t.ended.is_none() {
             assert!(Instant::now() < end, "no frame was asked for:\n{}", t.screen().contents());
@@ -469,11 +485,10 @@ mod tests {
     #[test]
     fn backspace_takes_out_a_whole_character() {
         let mut t = sh();
-        t.send(b"read x; echo \"got-$x-end\"\r".to_vec());
-        until(&mut t, "read runs", |t| t.screen().contents().trim_end().ends_with("-end\""));
-        std::thread::sleep(Duration::from_millis(100));
-        t.send("aé\x7fb\r".into());
-        shows(&mut t, "got-ab-end");
+        t.send(b"echo go-$((1+1)); cat | sed s/b/B/\r".to_vec());
+        shows(&mut t, "go-2"); // the shell no longer edits the line
+        t.send("aé\x7fb\r\x04".into()); // sed shows its last line at the end of the input
+        shows(&mut t, "\naB\n");
     }
 
     #[test]
@@ -524,5 +539,29 @@ mod tests {
         // the title, the clipboard, the window size, settings, a second kind of device question
         p.process(b"\x1b]2;rm x\x07\x1b[21t\x1b]52;c;?\x07\x1b]52;c;cm0=\x07\x1b[18t\x1b]10;?\x07\x1b[>c\x1bP$qm\x1b\\\x05");
         assert_eq!(p.callbacks().0, b"");
+    }
+
+    /// The closed terminal no longer takes output: the job that floods it ends, and nothing waits.
+    #[test]
+    fn closing_during_a_flood_takes_no_time_and_a_detached_job_goes_on() {
+        let file = std::env::temp_dir().join(format!("droid-lite-term-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut t = sh();
+        // more output than the waiting pieces and the terminal's own buffer hold, then the mark
+        let job = "i=0; while [ $i -lt 9000 ]; do i=$((i+1)); echo some-words-to-fill-it-$i; done; echo x >";
+        let line = format!("(trap '' HUP; {job} {}) & sleep 1000\r", file.display());
+        t.send(line.into_bytes());
+        until(&mut t, "the flood", |t| {
+            t.screen().contents().lines().any(|l| l.starts_with("some-words-"))
+        });
+        let start = Instant::now();
+        drop(t);
+        assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());
+        let end = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < end, "the detached job stands still");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&file);
     }
 }

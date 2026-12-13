@@ -190,7 +190,7 @@ impl App {
             r.request_focus();
             view.selection = None;
         }
-        if r.has_focus() {
+        if r.has_focus() && ended.is_none() {
             // Tab, the arrows and Esc are the shell's: they do not move the focus
             let filter = EventFilter {
                 tab: true,

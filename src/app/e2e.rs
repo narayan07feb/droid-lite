@@ -10272,7 +10272,10 @@ fn e2e_terminal_runs_commands_in_the_project_and_keeps_its_keys() {
     }
     type_text(&mut h, "x");
     key(&mut h, Modifiers::NONE, Key::Enter);
-    wait(&mut h, "the keys", |a| a.terminal.text().contains("^[^[[Ax"));
+    wait(&mut h, "the keys", |a| {
+        let text = a.terminal.text();
+        text.contains("^H^[[18~") && text.contains("^[^[[Ax")
+    });
     assert!(h.state().search.is_none() && h.state().run.launching.is_none());
     assert_eq!(h.state().status, before);
     // ⌘ keys stay the app's, but none changes the file behind the terminal
