@@ -1,7 +1,7 @@
 # Droid Lite roadmap
 
-Agreed 23 Nov 2026. Goal: Droid Lite has the Android Studio tools used in a normal working week. It does not aim
-for full Android Studio parity.
+Agreed 23 Nov 2026; since 13 Dec only [one part](#now-the-right-place-every-time) is worked on. Goal: Droid Lite
+has the Android Studio tools used in a normal working week. It does not aim for full Android Studio parity.
 
 - Who it is for first: daily Android work on a large office project, then the ForgeByte games.
 - Scope: the tools opened in a normal week. Tools nobody opens weekly are left out.
@@ -27,7 +27,7 @@ Target: 99 % the same answers for each feature, and the perf check does not get 
 
 ## Parked until the owner asks
 
-All the work in the list below that is not done yet, and the terminal tab, whose pull request stays a draft. When
+All the work in the list below that is not done yet, the terminal tab too (its pull request stays a draft). When
 this work starts again, it goes in this order.
 
 1. Daily coding loop
