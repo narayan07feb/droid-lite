@@ -5,13 +5,15 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 const SCROLLBACK: usize = 10_000;
 /// Output is read in pieces of this size; at most [`QUEUED`] wait, then the shell waits for us.
 const PIECE: usize = 4096;
 const QUEUED: usize = 16;
+/// Key presses, pastes and answers that wait for a program that does not read; more are dropped.
+const TYPED: usize = 1024;
 /// The most time one frame spends on output: a flood (`yes`) never holds the window.
 const BUDGET: Duration = Duration::from_millis(4);
 /// How long a closed shell may take to end (it passes the hangup on to its jobs) before it is killed.
@@ -29,7 +31,7 @@ pub struct Terminal {
     parser: vt100::Parser<Answers>,
     output: Receiver<Vec<u8>>,
     /// To the thread that writes: a program that does not read its input never blocks the window.
-    input: Sender<Vec<u8>>,
+    input: SyncSender<Vec<u8>>,
     master: std::fs::File,
     child: Child,
     ended: Option<ExitStatus>,
@@ -56,7 +58,13 @@ impl Terminal {
         let (master, child) = spawn(cmd, rows.get(), cols.get())?;
         let (mut from, mut to) = (master.try_clone()?, master.try_clone()?);
         let (out, output) = sync_channel::<Vec<u8>>(QUEUED);
-        let (input, typed) = channel::<Vec<u8>>();
+        let (input, typed) = sync_channel::<Vec<u8>>(TYPED);
+        // a job that outlives the shell keeps the terminal open, so its end is not the end of the output
+        let (pid, c) = (child.id(), ctx.clone());
+        std::thread::spawn(move || {
+            wait_for(pid);
+            c.request_repaint();
+        });
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut piece = [0; PIECE];
@@ -73,8 +81,6 @@ impl Terminal {
                     }
                 }
             }
-            drop(out);
-            ctx.request_repaint();
         });
         std::thread::spawn(move || {
             while let Ok(bytes) = typed.recv() {
@@ -97,20 +103,9 @@ impl Terminal {
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let start = Instant::now();
         let mut changed = false;
-        loop {
-            match self.output.try_recv() {
-                Ok(piece) => {
-                    self.parser.process(&piece);
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if self.ended().is_none() {
-                        ctx.request_repaint_after(Duration::from_millis(50)); // not reaped yet
-                    }
-                    break;
-                }
-            }
+        while let Ok(piece) = self.output.try_recv() {
+            self.parser.process(&piece);
+            changed = true;
             if start.elapsed() > BUDGET {
                 ctx.request_repaint();
                 break;
@@ -132,7 +127,7 @@ impl Terminal {
     }
 
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.input.send(bytes); // the shell ended: nothing reads it
+        let _ = self.input.try_send(bytes); // full, or the shell ended: nothing reads it
     }
 
     /// Pasted text, as typed. Control characters are left out: text from a web page can neither end the
@@ -253,16 +248,30 @@ fn spawn(mut cmd: Command, rows: u16, cols: u16) -> io::Result<(std::fs::File, C
     // SAFETY: openpty just opened both and nothing else owns them
     let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     // a Gradle or adb started later must not keep this terminal open
+    // shortcut: one started by another thread before the next lines does, until it ends; take
+    // posix_openpt with O_CLOEXEC if that is ever seen
     for fd in [std::os::fd::AsRawFd::as_raw_fd(&master), std::os::fd::AsRawFd::as_raw_fd(&slave)] {
         // SAFETY: an open file number of ours
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }
+    // Backspace takes out a whole é, not one of its bytes, where the terminal itself edits the line
+    // SAFETY: an open terminal of ours; `t` is only used once the call filled it
+    unsafe {
+        let mut t = std::mem::zeroed::<libc::termios>();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&slave);
+        if libc::tcgetattr(fd, &raw mut t) == 0 {
+            t.c_iflag |= libc::IUTF8;
+            libc::tcsetattr(fd, libc::TCSANOW, &raw const t);
+        }
+    }
     cmd.stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave);
     // SAFETY: only system calls that are safe between fork and exec
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            // an app started with nohup passes "ignore the hangup" on, and no command would end with us
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -278,6 +287,19 @@ fn set_size(master: &std::fs::File, rows: u16, cols: u16) {
     let size = winsize(rows, cols);
     // SAFETY: reads one winsize
     unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(master), libc::TIOCSWINSZ as _, &size) };
+}
+
+/// Returns once the child `pid` ended, and leaves it to be reaped by its owner. If that was first, it
+/// returns at once.
+#[cfg(unix)]
+fn wait_for(pid: u32) {
+    // SAFETY: the call fills `info`, which is not read
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        while libc::waitid(libc::P_PID, pid as _, &raw mut info, libc::WEXITED | libc::WNOWAIT) < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
 }
 
 /// Only for a child that is not reaped yet: until then its pid cannot be another's.
@@ -297,6 +319,9 @@ fn set_size(_: &std::fs::File, _: u16, _: u16) {}
 
 #[cfg(not(unix))]
 fn hang_up(_: &Child) {}
+
+#[cfg(not(unix))]
+fn wait_for(_: u32) {}
 
 #[cfg(test)]
 impl Terminal {
@@ -408,22 +433,58 @@ mod tests {
     #[test]
     fn a_flood_takes_a_bounded_time_per_frame() {
         let mut t = sh();
-        t.send(b"while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done\r".to_vec());
-        shows(&mut t, "yyyy\nyyyy");
+        let (tx, rx) = sync_channel(5000);
+        for _ in 0..5000 {
+            tx.send(b"y\r\n".repeat(PIECE / 3)).unwrap(); // 20 MB: seconds of work
+        }
+        t.output = rx;
+        assert!(t.poll(&egui::Context::default()));
+        let left = t.output.try_iter().count();
+        assert!((1..5000).contains(&left), "{left}");
+    }
+
+    /// A job left behind keeps the terminal open: the window still hears that the shell ended.
+    #[test]
+    fn the_end_of_the_shell_asks_for_a_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let ctx = egui::Context::default();
-        std::thread::sleep(Duration::from_millis(200)); // the queue is full
-        let mut took: Vec<_> = (0..50)
-            .map(|_| {
-                let start = Instant::now();
+        let asked = std::sync::Arc::new(AtomicBool::new(false));
+        let a = asked.clone();
+        ctx.set_request_repaint_callback(move |_| a.store(true, Ordering::SeqCst));
+        let mut t = Terminal::start(OsStr::new("/bin/sh"), Path::new("/"), 24, 80, &ctx).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        t.send(b"nohup sleep 20 & sleep 1; exit\r".to_vec());
+        // only frames that were asked for look at the shell
+        while t.ended.is_none() {
+            assert!(Instant::now() < end, "no frame was asked for:\n{}", t.screen().contents());
+            if asked.swap(false, Ordering::SeqCst) {
+                ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); // egui asks once per frame
                 t.poll(&ctx);
-                start.elapsed()
-            })
-            .collect();
-        took.sort();
-        assert!(took[25] < BUDGET * 4, "{took:?}"); // the middle one: a busy machine stalls a few
-        t.send(vec![0x03]);
-        t.send(b"echo calm-$((1+1))\r".to_vec());
-        shows(&mut t, "calm-2");
+                t.ended();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn backspace_takes_out_a_whole_character() {
+        let mut t = sh();
+        t.send(b"read x; echo \"got-$x-end\"\r".to_vec());
+        until(&mut t, "read runs", |t| t.screen().contents().trim_end().ends_with("-end\""));
+        std::thread::sleep(Duration::from_millis(100));
+        t.send("aé\x7fb\r".into());
+        shows(&mut t, "got-ab-end");
+    }
+
+    #[test]
+    fn answers_to_a_program_that_does_not_read_do_not_pile_up() {
+        let mut t = sh();
+        let (tx, rx) = sync_channel(TYPED);
+        t.input = tx;
+        for _ in 0..TYPED + 10 {
+            t.send(b"x".to_vec());
+        }
+        assert_eq!(rx.try_iter().count(), TYPED);
     }
 
     /// The program reads none of it: more than the terminal's own buffer holds, and the caller goes on.
@@ -441,7 +502,7 @@ mod tests {
     fn pasted_text_cannot_press_keys() {
         let sent = |text: &str, bracketed: bool| {
             let mut t = sh();
-            let (tx, rx) = channel();
+            let (tx, rx) = sync_channel(1);
             t.input = tx;
             if bracketed {
                 t.parser.process(b"\x1b[?2004h");

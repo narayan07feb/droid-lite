@@ -5415,6 +5415,12 @@ impl eframe::App for App {
         self.close_terminal();
     }
 
+    /// Also runs while the window is hidden or minimized, when `ui` does not: a build in the terminal
+    /// would stop at a full pipe.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_terminal(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut watch = Watchdog::start();
@@ -5438,7 +5444,6 @@ impl eframe::App for App {
         }
         self.poll_usages();
         self.poll_logcat(&ctx);
-        self.poll_terminal(&ctx);
         self.poll_launch();
         self.poll_capture(&ctx);
         self.rescan_resources(&ctx);

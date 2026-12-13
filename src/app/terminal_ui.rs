@@ -56,7 +56,7 @@ impl App {
         self.terminal = Default::default();
     }
 
-    /// Output is read while the tab is hidden too: a build started there goes on.
+    /// Output is read while the tab or the window is hidden too: a build started there goes on.
     pub(super) fn poll_terminal(&mut self, ctx: &egui::Context) {
         let view = &mut self.terminal;
         let Some(shell) = &mut view.shell else { return };
@@ -74,7 +74,9 @@ impl App {
             return None;
         }
         let view = &mut self.terminal;
-        let shell = view.shell.as_mut()?;
+        let Some(shell) = view.shell.as_mut() else {
+            return Some(false); // it did not start: the file behind it is still not edited
+        };
         let app_cursor = shell.screen().application_cursor();
         let (mut taken, mut copy) = (false, false);
         let mut typed = Vec::new();
@@ -85,9 +87,10 @@ impl App {
                     Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => typed.extend(s.bytes()),
                     Event::Key { modifiers, .. } if modifiers.command && !modifiers.ctrl => return true,
                     Event::Key { key, pressed, modifiers, .. } => {
-                        if *pressed {
-                            typed.extend(key_bytes(*key, *modifiers, app_cursor));
+                        if !pressed {
+                            return false; // ⌘C: the C goes up after the ⌘, the selection stays
                         }
+                        typed.extend(key_bytes(*key, *modifiers, app_cursor));
                     }
                     // where Ctrl is the command key, Ctrl+C and Ctrl+X arrive as these
                     Event::Copy if ctrl => typed.push(0x03),

@@ -10307,6 +10307,15 @@ fn e2e_terminal_runs_commands_in_the_project_and_keeps_its_keys() {
         |c| matches!(c, egui::OutputCommand::CopyText(s) if s.trim_end() == "copy-2"),
     );
     assert!(copied);
+    h.event(Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 2);
+    assert_eq!(h.state().terminal.selected().trim_end(), "copy-2", "the C goes up");
     h.event(Event::Paste("echo pasted-$((2+2))\n".into()));
     steps(&mut h, 2);
     wait(&mut h, "pasted", |a| a.terminal.text().contains("\npasted-4"));
@@ -10347,6 +10356,11 @@ fn e2e_terminal_ends_with_its_project_and_says_why_it_did_not_start() {
     steps(&mut h, 5);
     let text = "/nonexistent/droid-lite-no-shell did not start";
     assert!(h.query_by_label_contains(text).is_some());
+    open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    open_terminal_again(&mut h);
+    let file = tab(&h).text.clone();
+    key(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(tab(&h).text, file, "no shell, and still no edit");
     unsafe { std::env::set_var("DROID_LITE_SHELL", "/bin/sh") };
     h.get_by_label("Start again").click();
     steps(&mut h, 5);
@@ -10374,4 +10388,24 @@ fn e2e_terminal_ends_with_its_project_and_says_why_it_did_not_start() {
     let pid = h.state().terminal.pid().unwrap() as i32;
     eframe::App::on_exit(h.state_mut());
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "quit ends the shell");
+}
+
+/// A hidden window runs `logic` and never `ui`: the output is read all the same, else the build stops.
+#[cfg(unix)]
+#[test]
+fn e2e_terminal_goes_on_while_the_window_is_hidden() {
+    let f = Fixture::new("terminalhidden");
+    let mut h = f.harness();
+    open_terminal(&mut h);
+    let done = f.path("done");
+    // more than the waiting pieces and the terminal's own buffer hold
+    type_text(&mut h, "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); echo a-long-line-of-output-$i; done; touch done");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let until = Instant::now() + Duration::from_secs(30);
+    let ctx = h.ctx.clone();
+    while !done.exists() {
+        assert!(Instant::now() < until, "the command stands still");
+        eframe::App::logic(h.state_mut(), &ctx, &mut eframe::Frame::_new_kittest());
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
