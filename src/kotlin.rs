@@ -1042,7 +1042,7 @@ typealias Users = List<User>
     #[test]
     fn a_function_type_does_not_hide_the_declarations_after_it() {
         let f = scan(
-            "class A(v: Int) : Base<(Int) -> Unit>(), Named {\n    var onDone: ((Int) -> Unit)? = null\n    val rng: () -> Double\n    fun maker(): (String) -> Boolean = { true }\n    fun <T : (Int) -> Unit> last(): Int = 1\n}\n\nfun after() {}\n",
+            "class A(v: Int) : Base<(Int) -> Unit>(), Named {\n    var onDone: ((Int) -> Unit)? = null\n    val rng: () -> Double\n    fun maker(): (String) -> Boolean = { true }\n    fun <T : (Int) -> Unit> last(): Int = 1\n}\n\nfun after() {}\n\nclass C<T : (Int) -> Unit>(val x: Int) : Named {\n    fun inC() {}\n}\n",
         );
         let found: Vec<_> = f.decls.iter().map(|d| (d.name.as_str(), d.ty.as_str())).collect();
         assert_eq!(
@@ -1054,10 +1054,14 @@ typealias Users = List<User>
                 ("maker", "(String) -> Boolean"),
                 ("last", "Int"),
                 ("after", ""),
+                ("C", ""),
+                ("x", "Int"),
+                ("inC", ""),
             ]
         );
         assert_eq!(f.decls[0].supers, ["Base", "Named"]);
         assert_eq!(f.decls[4].container.as_deref(), Some("A"));
+        assert_eq!(find(&f, "C").supers, ["Named"]);
     }
 
     #[test]

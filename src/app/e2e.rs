@@ -10236,22 +10236,26 @@ fn answers_on_a_real_project() {
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
     let root = std::fs::canonicalize(env("DROID_LITE_ACCURACY_PROJECT")).unwrap();
     let ask: Value = serde_json::from_str(&std::fs::read_to_string(env("DROID_LITE_ASK")).unwrap()).unwrap();
-    let mut f = Fixture::new("answers");
+    let _f = Fixture::new("answers"); // its settings folder; it deletes its root, so never the project's path
     // the libraries and the SDK of this machine, as in the app; nothing is downloaded
     // SAFETY: the fixture holds the SERIAL lock.
     unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
     unsafe { std::env::remove_var("DROID_LITE_ANDROID_SDK") };
-    let demo = std::mem::replace(&mut f.root, root.clone());
-    let mut h = f.harness();
-    f.root = demo; // the fixture deletes its own folder, never the project
+    let project = root.clone();
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .build_eframe(move |cc| App::new(cc, Some(project)));
     // a real project has text this machine has no font for: a box, as in the app
     h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     let end = std::time::Instant::now() + Duration::from_secs(600);
-    while h.state().libs_rx.is_some() && std::time::Instant::now() < end {
+    let ready = |a: &App| {
+        a.indexing.is_none() && a.index.read().symbol_count() > 0 && a.libs_rx.is_none()
+    };
+    while !ready(h.state()) && std::time::Instant::now() < end {
         h.step();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(h.state().libs_rx.is_none(), "the library index is not ready");
+    assert!(ready(h.state()), "the project or library index is not ready");
     eprintln!("{} library names", h.state().libs.syms.len());
     let place = |p: &Path, o: usize| {
         let (l, c) = std::fs::read_to_string(p).map_or((0, 0), |t| lsp::position(&t, o));
@@ -10295,13 +10299,13 @@ fn answers_on_a_real_project() {
                 let found = &h.state().found;
                 json!({"ok": ok, "places": found.iter().map(|x| place(&x.path, x.offset)).collect::<Vec<_>>()})
             }
-            kind => {
+            kind @ ("refs" | "def") => {
                 let path = root.join(text("file"));
                 h.state_mut().tabs.truncate(8);
                 h.state_mut().open_file(&path, None);
                 let read = until(&mut h, &|a| {
-                    let t = &a.tabs[a.active];
-                    t.path == path && a.xref.for_file(&t.path, t.rev).is_some()
+                    let t = a.tabs.get(a.active);
+                    t.is_some_and(|t| t.path == path && a.xref.for_file(&t.path, t.rev).is_some())
                 });
                 let a = h.state_mut();
                 let i = a.active;
@@ -10342,16 +10346,21 @@ fn answers_on_a_real_project() {
                     json!({"ok": read && ok, "means": means, "status": a.status, "places": places})
                 }
             }
+            kind => panic!("unknown kind {kind}"),
         };
         answer["ms"] = json!(started.elapsed().as_millis() as u64);
         assert!(out.insert(text("id"), answer).is_none(), "two requests have one id");
-        if (n + 1).is_multiple_of(100) || n + 1 == requests.len() {
-            eprintln!("{} answers", out.len());
+        if (n + 1).is_multiple_of(10) || n + 1 == requests.len() {
+            let failed = out.values().filter(|a| a["ok"] == false).count();
+            eprintln!("{} answers, {failed} not ok", out.len());
             let files = &h.state().project.as_ref().unwrap().files;
             let files: Vec<&Path> =
                 files.iter().map(|p| p.strip_prefix(&root).unwrap_or(p)).collect();
             let all = json!({"answers": &out, "files": files}).to_string();
-            std::fs::write(env("DROID_LITE_ANSWERS"), all).unwrap();
+            // (a run stopped while it writes keeps the last whole file)
+            let (to, part) = (env("DROID_LITE_ANSWERS"), env("DROID_LITE_ANSWERS") + ".part");
+            std::fs::write(&part, all).unwrap();
+            std::fs::rename(part, to).unwrap();
         }
     }
 }

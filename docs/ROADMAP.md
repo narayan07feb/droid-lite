@@ -20,17 +20,15 @@ and line, and searching must give the same results as Android Studio. Only this 
 - Go to declaration (the right file and the right line).
 - Search: everywhere, open type, open file, find in files.
 
-How: measure first, with JetBrains' kotlin-lsp as the reference on real projects (the lists stay outside this
-repository). Fix the biggest group of misses first, one small pull request each, with the numbers before and after.
+How: measure first, with JetBrains' kotlin-lsp in place of Android Studio, on real projects (the lists stay outside
+this repository). Fix the biggest group of misses first, one small pull request each, with the numbers before and
+after.
 Target: 99 % the same answers for each feature, and the perf check does not get worse.
 
 ## Parked until the owner asks
 
-The terminal tab (its pull request stays a draft) and everything below that is not done yet: the debugger, the
-Gradle sync view, the Testing agent and phases 2 to 4. The order for when that work starts again:
-
-0. Finish the open branches first: `usages-index` and `merged-manifest-fixes`. Merge them, then start phase 1.
-   Phase 1 design notes can be written before that; phase 1 code starts after the merge.
+All the work in the list below that is not done yet, and the terminal tab, whose pull request stays a draft. When
+this work starts again, it goes in this order.
 
 1. Daily coding loop
    - Debugger: attach to the app on a device (JDWP over adb), line breakpoints, step over / into / out,
