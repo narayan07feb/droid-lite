@@ -1,0 +1,42 @@
+// Droid Lite gives this script to kotlin-lsp's Gradle sync only, never to a normal build.
+// The sync builds the generated code of every build variant, but kotlin-lsp shows one of them.
+// This script keeps every variant (plugins name them) and switches off the tasks of the others.
+def limit = { Project p ->
+    def names = [:] // variant name -> build type
+    ['com.android.application', 'com.android.library'].each { id ->
+        p.pluginManager.withPlugin(id) {
+            try {
+                def android = p.extensions.getByName('androidComponents')
+                android.onVariants(android.selector().all()) { v -> names[v.name] = v.buildType ?: '' }
+            } catch (Throwable e) {
+                p.logger.lifecycle("droid-lite: ${p.path} syncs every variant (${e})")
+            }
+            // this hook comes after the Android plugin's own, so every variant is known
+            p.afterEvaluate {
+                if (names.size() < 2) return
+                // the same choice as kotlin-lsp (selectActiveVariant): the picked name, else the shortest
+                // one, names with `debug` first
+                def picked = p.providers.gradleProperty('lsp.android.variant')
+                    .orElse(p.providers.systemProperty('lsp.android.variant'))
+                    .orElse(p.providers.environmentVariable('LSP_ANDROID_VARIANT')).getOrElse('')
+                def keep = [picked]
+                if (!names.containsKey(picked)) {
+                    // the app's variant uses this module's variant of the same build type; when there is
+                    // none, only the Android plugin knows which one, so all stay
+                    keep = names.findAll { it.value && picked.toLowerCase().endsWith(it.value.toLowerCase()) }*.key
+                    if (keep) keep += names.keySet().toList().sort { it.contains('debug') ? 0 : 1 }.min { it.length() }
+                    else keep = names.keySet().toList()
+                }
+                def on = keep.collect { it.toLowerCase() }
+                def off = names.keySet().collect { it.toLowerCase() } - on
+                p.logger.lifecycle("droid-lite: ${p.path} syncs ${keep.unique().join(', ')} of ${names.size()} variants")
+                if (off) p.tasks.configureEach { t ->
+                    def n = t.name.toLowerCase()
+                    if (off.any { n.contains(it) } && !on.any { n.contains(it) }) t.enabled = false
+                }
+            }
+        }
+    }
+}
+// `lifecycle` also works with Isolated Projects; Gradle has it since 8.8
+if (gradle.hasProperty('lifecycle')) gradle.lifecycle.beforeProject(limit) else gradle.beforeProject(limit)

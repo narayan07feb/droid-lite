@@ -41,11 +41,50 @@ def word_at(text, line, col):
     return ""
 
 
+
+def sync(text=""):
+    """Like kotlin-lsp's Gradle sync: it takes the init scripts that exist, deletes them as it ends and
+    says how it went. FAKE_LSP_LOG gets a line per sync: the picked variant and whether it had a script.
+    FAKE_LSP_SYNC_FAILS: "one" fails a sync that has a script, "all" every sync."""
+    if "FAKE_LSP_LOG" not in os.environ:
+        return
+    log = lambda **p: send({"jsonrpc": "2.0", "method": "intellij/importLog", "params": {"type": 3, "message": "", "started": False, **p}})
+    log(started=True)
+    files = re.search(r'"-D\S+init\.scripts=([^"]+)"', os.environ.get("JAVA_TOOL_OPTIONS", ""))
+    files = files.group(1).split(",") if files else []
+    taken = [f for f in files if os.path.exists(f)]
+    with open(os.environ["FAKE_LSP_LOG"], "a") as f:
+        f.write("%s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), any("androidComponents" in open(s).read() for s in taken)))
+    if "cancel" in text:  # a newer change before Gradle prints: only this message says so
+        for s in taken:
+            os.remove(s)
+        send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {"phase": "CANCELLED", "folders": []}})
+        for _ in range(200):
+            if any(map(os.path.exists, files)):
+                break
+            time.sleep(0.01)
+        return sync()
+    log(message="> Configure project :app")
+    for _ in range(200):  # a sync takes a while: the editor has time for the next script
+        if len(taken) == len(files) or all(map(os.path.exists, files)):
+            break
+        time.sleep(0.01)
+    for f in taken:
+        os.remove(f)
+    fails = os.environ.get("FAKE_LSP_SYNC_FAILS")
+    ok = not (fails == "all" or fails == "one" and taken or "broken(" in text)
+    if "sync twice" in text:  # a change that waited for this sync: the next starts with no word in between
+        sync()
+    send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {
+        "phase": "FINISHED", "folders": [{"tool": "gradle", "status": "SUCCESS" if ok else "FAILED"}]}})
+
+
 while True:
     msg = read()
     method, mid, params = msg.get("method"), msg.get("id"), msg.get("params", {})
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+        sync()
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
         # a busy server: the typing measurement sets this to read changes slowly
         time.sleep(float(os.environ.get("FAKE_LSP_DELAY", "0")))
@@ -75,6 +114,9 @@ while True:
         refs.append({"uri": uri.rsplit("/", 1)[0] + "/Gone.kt", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}})
         send({"jsonrpc": "2.0", "id": mid, "result": refs})
     elif method == "workspace/didChangeWatchedFiles":
+        for c in params["changes"]:
+            if c["uri"].endswith((".gradle", ".gradle.kts")):
+                sync(open(c["uri"][len("file://"):]).read())
         for c in params["changes"]:
             send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": c["uri"], "diagnostics": [
                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 3, "message": "watched %d" % c["type"]}]}})
