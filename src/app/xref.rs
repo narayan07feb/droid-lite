@@ -625,7 +625,8 @@ impl Xref {
     }
 
     /// [`Xref::find_usages`] of several declarations one use may mean together (a Java getter and
-    /// setter that `x.foo++` calls): a place that means more than one is listed once.
+    /// setter that `x.foo++` calls): a place that means more than one is listed once. A target may
+    /// be a local name too: only a parameter, named at a call, has uses outside its file.
     pub fn find_usages_of(
         &mut self,
         kind: &'static str,
@@ -635,9 +636,13 @@ impl Xref {
         reply: impl FnOnce(Vec<FoundLine>) + Send + 'static,
     ) {
         self.submit(kind, move |s, stale| {
-            let files = s.code_files(&root);
+            let mut files = s.code_files(&root);
             let texts = Texts::new(open);
             let cache = Cache::default();
+            if s.resolve(&texts, &cache, |r| targets.iter().all(|t| r.stays_in_file(t))) {
+                let own = files.iter().filter(|f| targets.iter().any(|t| t.0 == **f));
+                files = Arc::new(own.cloned().collect());
+            }
             let mut found: Vec<super::FoundLine> = Vec::new();
             let mut seen = HashMap::new();
             let _ = uses_in_files(
@@ -668,7 +673,8 @@ impl Xref {
             );
             // the declaration is listed too, like the plain search does (the hover card and the
             // usages dropdown leave it out)
-            for t in &targets {
+            // (not in a file deleted on disk that is still open)
+            for t in targets.iter().filter(|t| files.contains(&t.0)) {
                 if let Some(text) = texts.read(&t.0) {
                     found.push(super::found_line(&t.0, &text, t.1));
                 }
