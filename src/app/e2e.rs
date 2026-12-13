@@ -10132,6 +10132,45 @@ fn e2e_save_formats_with_the_projects_ktlint_only_when_asked() {
     assert!(args.contains(&format!("--stdin-path={}", user.display())), "{args}");
     assert!(args.contains("--editorconfig="), "Spotless's own style: {args}");
     assert_eq!(args.lines().count(), 1, "the second write does not format again");
+
+    // another field has the keyboard when the answer comes: it keeps it
+    let other = egui::Id::unique("another field");
+    set_text(&mut h, typed);
+    h.state_mut().save();
+    h.ctx.memory_mut(|m| m.request_focus(other));
+    wait(&mut h, "formatted again", |a| a.tabs[a.active].text == clean);
+    steps(&mut h, 1);
+    let editor = egui::Id::unique(("editor", &user));
+    assert!(!h.ctx.memory(|m| m.has_focus(editor)), "the editor took the keyboard");
+}
+
+#[test]
+fn e2e_format_on_save_runs_one_at_a_time_and_skips_a_tab_whose_file_changed() {
+    let (f, log) = ktlint_fixture("formatqueue");
+    let mut h = f.harness();
+    let (user, card) = (
+        f.path("app/src/main/java/com/demo/data/User.kt"),
+        f.path("app/src/main/java/com/demo/ui/UserCard.kt"),
+    );
+    h.state_mut().settings.format_on_save = true;
+    open(&mut h, &user);
+    set_text(&mut h, "val  slow = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    open(&mut h, &card);
+    set_text(&mut h, "val  b = 1\n");
+    h.state_mut().save();
+    h.state_mut().wait_saves();
+    // the first waits for `go`; the second has not started
+    wait(&mut h, "the first run", |_| log.exists());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    // the first file's changed-on-disk bar is up: its answer is dropped, the second file's is used
+    let i = h.state().tabs.iter().position(|t| t.path == user).unwrap();
+    h.state_mut().tabs[i].disk_changed = true;
+    std::fs::write(f.config.join("go"), "").unwrap();
+    wait(&mut h, "the second", |a| a.tabs[a.active].text == "val b = 1\n");
+    assert_eq!(h.state().tabs[i].text, "val  slow = 1\n");
 }
 
 #[test]

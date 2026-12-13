@@ -24,6 +24,9 @@ pub fn run(
     text: &str,
     status: &dyn Fn(String),
 ) -> Result<Option<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
     let Some(setup) = setup(&build_files(root))? else {
         return Ok(None);
     };
@@ -51,14 +54,17 @@ pub fn run(
     if setup.spotless {
         // ktlint's default file: used only for what the project's own files do not set
         let style = dir.join("ktlint-spotless.editorconfig");
-        std::fs::create_dir_all(&dir)
-            .and_then(|_| {
-                std::fs::write(&style, "[*.{kt,kts}]\nktlint_code_style = intellij_idea\n")
-            })
-            .map_err(|e| format!("{}: {e}", style.display()))?;
+        let want = "[*.{kt,kts}]\nktlint_code_style = intellij_idea\n";
+        // written once: another window's ktlint may be reading it
+        if !std::fs::read(&style).is_ok_and(|b| b == want.as_bytes()) {
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(&style, want))
+                .map_err(|e| format!("{}: {e}", style.display()))?;
+        }
         cmd.arg(format!("--editorconfig={}", style.display()));
     }
-    let out = crate::capture::output_of(&mut cmd, text, LIMIT)?;
+    let out = crate::capture::output_of(&mut cmd, text, LIMIT)
+        .map_err(|e| format!("ktlint did not run: {e}"))?;
     answer(text, out).map(Some)
 }
 
@@ -158,6 +164,7 @@ fn is_version(s: &str) -> bool {
 
 /// Where the cursor goes: after as many non-blank characters as before, so it stays on its word.
 pub fn cursor(old: &str, at: usize, new: &str) -> usize {
+    let at = old.floor_char_boundary(at);
     let n = old[..at].chars().filter(|c| !c.is_whitespace()).count();
     if n == 0 {
         return 0;
@@ -287,5 +294,6 @@ mod tests {
         assert_eq!(&new[..cursor(old, at + 2, new)], "fun f(é: Int) = é");
         assert_eq!(cursor(old, 0, new), 0);
         assert_eq!(cursor("ab", 2, "a"), 1, "never past the end");
+        assert_eq!(cursor("a", 9, "a"), 1, "a cursor from a longer text");
     }
 }

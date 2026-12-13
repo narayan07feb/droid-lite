@@ -731,6 +731,9 @@ pub struct App {
     saves_pending: usize,
     /// ⌘S saves (file, text) to format once they are on disk, and the formatter's answers.
     format_next: Vec<(PathBuf, String)>,
+    /// (project, file, text) waiting for the one format that runs.
+    format_queue: std::collections::VecDeque<(PathBuf, PathBuf, String)>,
+    formatting: bool,
     format_tx: Sender<format_save::Note>,
     format_rx: Receiver<format_save::Note>,
     /// A project switch that waits for the unsaved-edits choice ([`App::guard_switch`]).
@@ -884,6 +887,8 @@ impl App {
             save_rx,
             saves_pending: 0,
             format_next: Vec::new(),
+            format_queue: Default::default(),
+            formatting: false,
             format_tx,
             format_rx,
             switch_to: None,
