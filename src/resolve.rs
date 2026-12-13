@@ -16,7 +16,7 @@ use crate::accessors::{
 };
 use crate::index::Index;
 use crate::kotlin::{Decl, FileSyms, Kind, scan_file};
-use crate::lexer::{Tok, Token, lex};
+use crate::lexer::{Tok, Token, lex, lex_names};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -141,7 +141,8 @@ const NONE: u32 = u32::MAX;
 impl FileInfo {
     pub fn new(path: &Path, text: Arc<str>) -> FileInfo {
         let syms = scan_file(path, &text);
-        let toks: Vec<Token> = lex(&text)
+        let java = path.extension().is_some_and(|e| e == "java");
+        let toks: Vec<Token> = if java { lex(&text) } else { lex_names(&text) }
             .into_iter()
             .filter(|t| t.kind != Tok::Comment)
             .collect();
@@ -159,7 +160,6 @@ impl FileInfo {
                 _ => {}
             }
         }
-        let java = path.extension().is_some_and(|e| e == "java");
         let jvm_names = text.contains("JvmName");
         let mut f = FileInfo {
             path: path.to_path_buf(),
@@ -6324,6 +6324,28 @@ mod tests {
         assert_eq!(num_type("0b101", false), "Int");
         assert_eq!(num_type("0xFF000000", true), "Int", "a Java color is an int");
         assert_eq!(num_type("0xFF000000L", true), "Long");
+    }
+
+    #[test]
+    fn a_name_in_a_string_template_is_a_use() {
+        let (i, t) = project(&[
+            ("/p/Seat.kt", "package a\nclass Seat(val name: String)\n"),
+            (
+                "/p/U.kt",
+                "package a\nfun show(text: String) = 1\nfun show(n: Int) = 2\nfun f(seat: Seat, n: Int) {\n    println(\"Hi ${seat.name}, $n \\$n\")\n    show(\"$n\")\n    \"${seat.name}\".also { show(it) }\n}\n",
+            ),
+            (
+                "/p/J.java",
+                "package a;\nclass J {\n    String m(Seat seat) { return \"${seat.name}\"; }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "seat", 2), "local");
+        assert_eq!(at(&r, "/p/U.kt", "name", 1), "/p/Seat.kt:2");
+        assert_eq!(at(&r, "/p/U.kt", "n", 3), "local", "not the escaped one");
+        assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a template is a String");
+        let uses = usages_of(&r, "/p/Seat.kt", "name", 2, &["/p/U.kt", "/p/J.java"]);
+        assert_eq!(uses, ["/p/U.kt:5", "/p/U.kt:7"], "Java has no templates");
     }
 
     #[test]

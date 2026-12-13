@@ -1,7 +1,7 @@
 //! Refactorings that work on text: find a name's code occurrences, apply edits,
 //! optimize imports, extract a variable.
 
-use crate::lexer::{Tok, is_keyword, lex};
+use crate::lexer::{Tok, Token, is_keyword, lex, lex_names};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -10,8 +10,16 @@ pub fn occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
     if !text.contains(name) {
         return Vec::new();
     }
-    lex(text)
-        .into_iter()
+    named(lex_names(text), text, name)
+}
+
+/// [`occurrences`] in Java, whose strings have no templates.
+pub fn java_occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
+    named(lex(text), text, name)
+}
+
+fn named(toks: Vec<Token>, text: &str, name: &str) -> Vec<Range<usize>> {
+    toks.into_iter()
         .filter(|t| t.kind == Tok::Ident && text[t.range.clone()].trim_matches('`') == name)
         .map(|t| t.range)
         .collect()
@@ -110,7 +118,7 @@ pub fn optimize_imports(text: &str) -> Option<String> {
     }
     let header_end = import_lines.last().map_or(0, |(r, _, _)| r.end);
     let mut used: HashSet<&str> = HashSet::new();
-    for t in lex(text).iter().filter(|t| t.range.start >= header_end) {
+    for t in lex_names(text).iter().filter(|t| t.range.start >= header_end) {
         let w = &text[t.range.clone()];
         match t.kind {
             Tok::Ident => {
@@ -206,6 +214,16 @@ mod tests {
         assert_eq!(r.len(), 3, "{r:?}");
         assert_eq!(&t[r[1].clone()], "`user`");
         assert_eq!(occurrences(t, "User").len(), 1);
+        let t = "val s = \"user $user ${user.name} \\$user\"";
+        let r = occurrences(t, "user");
+        assert_eq!(r.iter().map(|r| r.start).collect::<Vec<_>>(), [15, 22]);
+        assert!(java_occurrences(t, "user").is_empty());
+    }
+
+    #[test]
+    fn optimize_imports_keeps_a_name_used_only_in_a_template() {
+        let src = "import x.Keys\nimport x.Gone\n\nval s = \"${Keys.ID}\"\n";
+        assert_eq!(optimize_imports(src).unwrap(), "import x.Keys\n\nval s = \"${Keys.ID}\"\n");
     }
 
     #[test]
