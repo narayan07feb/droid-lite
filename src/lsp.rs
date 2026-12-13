@@ -38,32 +38,54 @@ pub enum Event {
 /// Limits kotlin-lsp's Gradle sync to one build variant (what it does is written in the file).
 const ONE_VARIANT: &str = include_str!("one_variant.gradle");
 
-/// The script file of one server, None when its sync is not limited.
-type Script = Arc<Mutex<Option<PathBuf>>>;
-
-/// Writes the script when it is not there: kotlin-lsp deletes the scripts it is given after each sync
-/// (Kotlin/kotlin-lsp#252) and syncs again when a build file changes. Without the file that sync would
-/// build every variant.
-fn put_script(script: &Script) {
-    if let Some(path) = &*script.lock().unwrap()
-        && !path.exists()
-    {
-        let _ = std::fs::write(path, ONE_VARIANT);
-    }
+/// The two files one server gets that script in. At the start of a sync kotlin-lsp takes those that
+/// exist, and it deletes them as the sync ends (Kotlin/kotlin-lsp#252). It syncs again when a build
+/// file changes, at once when one waits for the running sync. So the next file is written while the
+/// first is in use: a sync that finds none builds every variant.
+struct Scripts {
+    files: [PathBuf; 2],
+    /// A sync has started, and Gradle has not printed anything yet.
+    starting: bool,
 }
 
-/// Where one server gets its own copy of the script. None when that path cannot be handed over:
-/// `JAVA_TOOL_OPTIONS` splits at spaces and kotlin-lsp at commas.
-fn script_path() -> Option<PathBuf> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = crate::words::cache_dir()?.with_file_name("kotlin-lsp");
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("one-variant-{}-{n}.gradle", std::process::id()));
-    if path.to_str()?.contains(|c: char| c == ',' || c.is_whitespace()) {
-        return None;
+impl Scripts {
+    /// None when the path cannot be handed over: kotlin-lsp splits the list at commas.
+    fn new(root: &Path) -> Option<Scripts> {
+        let dir = crate::words::cache_dir()?.with_file_name("kotlin-lsp");
+        if dir.to_str()?.contains([',', '"']) {
+            return None;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let key = crate::words::project_key(root);
+        let files = ["a", "b"].map(|n| dir.join(format!("one-variant-{key}-{n}.gradle")));
+        let mut s = Scripts { files, starting: false };
+        s.remove();
+        s.saw(&Value::Null);
+        Some(s)
     }
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(path)
+
+    /// Reads each message of the server to keep a script ready for its next sync.
+    fn saw(&mut self, msg: &Value) {
+        let log = msg["method"] == "intellij/importLog";
+        if log && msg["params"]["started"] == true {
+            self.starting = true;
+            return;
+        }
+        // Gradle prints, so the server has taken its files: the one it did not find is the next
+        let next = log && std::mem::take(&mut self.starting);
+        let missing = self.files.iter().filter(|f| !f.exists()).count();
+        if (missing == 2 || next)
+            && let Some(f) = self.files.iter().find(|f| !f.exists())
+        {
+            let _ = std::fs::write(f, ONE_VARIANT);
+        }
+    }
+
+    fn remove(&self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -98,8 +120,8 @@ pub struct Lsp {
     held_disk: HashMap<PathBuf, u8>,
     /// A hash of the text last sent per file: the same text is not sent twice.
     sent: HashMap<PathBuf, u64>,
-    /// The script that limits the sync to one variant, when this server got one.
-    one_variant: Script,
+    /// The scripts that limit the sync to one variant; None when it is not limited.
+    one_variant: Arc<Mutex<Option<Scripts>>>,
     /// A sync of this server worked.
     synced: bool,
 }
@@ -152,11 +174,13 @@ impl Lsp {
         let mut cmd = Command::new(&bin);
         // every JVM reads JAVA_TOOL_OPTIONS, so this caps kotlin-lsp whatever its launcher does
         let mut jvm = format!("-Xmx{heap}");
-        let script = variant.and_then(|v| {
-            let script = script_path()?;
-            jvm += &format!(" -Dcom.jetbrains.ls.imports.gradle.init.scripts={}", script.display());
+        let scripts = variant.and_then(|v| {
+            let s = Scripts::new(root)?;
+            let [a, b] = s.files.each_ref().map(|f| f.display());
+            // quoted: the JVM splits this variable at spaces
+            jvm += &format!(" \"-Dcom.jetbrains.ls.imports.gradle.init.scripts={a},{b}\"");
             cmd.env("LSP_ANDROID_VARIANT", v);
-            Some(script)
+            Some(s)
         });
         let mut child = cmd
             .args(&args)
@@ -167,9 +191,8 @@ impl Lsp {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let one_variant: Script = Arc::new(Mutex::new(script));
-        put_script(&one_variant);
-        let after_sync = one_variant.clone();
+        let one_variant = Arc::new(Mutex::new(scripts));
+        let scripts = one_variant.clone();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let (out, to_write) = channel::<Vec<u8>>();
@@ -214,7 +237,9 @@ impl Lsp {
                     return;
                 }
                 if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                    put_script(&after_sync); // the server talks as a sync ends
+                    if let Some(s) = scripts.lock().unwrap().as_mut() {
+                        s.saw(&v);
+                    }
                     if tx.send(v).is_err() {
                         return;
                     }
@@ -369,7 +394,6 @@ impl Lsp {
 
     pub fn did_save(&mut self, path: &Path) {
         self.sync(path);
-        put_script(&self.one_variant);
         self.notify(
             "textDocument/didSave",
             json!({ "textDocument": { "uri": uri(path) } }),
@@ -405,7 +429,6 @@ impl Lsp {
             .iter()
             .map(|(p, kind)| json!({ "uri": uri(p), "type": kind }))
             .collect();
-        put_script(&self.one_variant);
         self.notify(
             "workspace/didChangeWatchedFiles",
             json!({ "changes": changes }),
@@ -558,8 +581,8 @@ impl Drop for Lsp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait(); // reap it, so no zombie process stays behind
-        if let Some(script) = self.one_variant.lock().unwrap().take() {
-            let _ = std::fs::remove_file(script);
+        if let Some(s) = self.one_variant.lock().unwrap().take() {
+            s.remove();
         }
     }
 }

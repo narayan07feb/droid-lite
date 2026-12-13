@@ -1003,7 +1003,7 @@ fn e2e_kotlin_lsp_starts_only_when_settings_turn_it_on() {
 fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
     let f = Fixture::new("lsp-one-variant");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
-    let (log, cache) = (f.config.join("syncs.txt"), f.config.join("cache"));
+    let (log, cache) = (f.config.join("syncs.txt"), f.config.join("my cache"));
     std::fs::create_dir_all(&f.config).unwrap();
     // SAFETY: tests run one at a time (SERIAL)
     unsafe {
@@ -1022,19 +1022,21 @@ fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
     wait(&mut h, "first start", |a| !a.tabs[a.active].diagnostics.is_empty());
     assert_eq!(syncs().len(), 1);
-    assert!(syncs()[0].starts_with("freeDebug True "), "the picked variant and the script: {:?}", syncs());
-    assert_eq!(scripts(), 1, "back after the server deleted it");
+    assert!(syncs()[0].starts_with("freeDebug True"), "the picked variant and the script: {:?}", syncs());
+    assert_eq!(scripts(), 1, "the next one is there, the server deleted the first");
 
     // a changed build file syncs again: limited too, and a half-typed one is no reason to lift the limit
     let build = f.path("app/build.gradle.kts");
     let good = std::fs::read_to_string(&build).unwrap();
-    for (text, status) in [(format!("{good}\nbroken("), "could not sync the project"), (good, "")] {
+    let twice = format!("{good}\n// sync twice\n");
+    for (text, status, n) in [(format!("{good}\nbroken("), "could not sync the project", 1), (twice, "", 2), (good, "", 1)] {
         h.state_mut().status.clear();
         std::fs::write(&build, text).unwrap();
         let before = syncs().len();
+        // told here at once; the file watcher may tell it again
         h.state_mut().lsp.as_mut().unwrap().files_changed(&[(build.clone(), 2)]);
-        wait(&mut h, "sync again", |a| syncs().len() > before && a.status.contains(status));
-        assert!(syncs().iter().all(|s| s.starts_with("freeDebug True ")), "{:?}", syncs());
+        wait(&mut h, "sync again", |a| syncs().len() >= before + n && a.status.contains(status));
+        assert!(syncs().iter().all(|s| s.starts_with("freeDebug True")), "{:?}", syncs());
     }
     assert!(!h.state().lsp_every_variant);
     let restart = |h: &mut Harness<'static, App>| {
@@ -1051,7 +1053,7 @@ fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
     h.state_mut().settings.lsp_one_variant = false;
     restart(&mut h);
     wait(&mut h, "start without the limit", |a| !a.tabs[a.active].diagnostics.is_empty());
-    assert_eq!(syncs().last().unwrap(), "None False None");
+    assert_eq!(syncs().last().unwrap(), "None False");
     assert_eq!(scripts(), 0);
 
     // the limited sync fails: one restart that syncs every variant
@@ -1062,17 +1064,18 @@ fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
     wait(&mut h, "fallback", |a| a.lsp_every_variant && !a.tabs[a.active].diagnostics.is_empty());
     steps(&mut h, 10);
     assert_eq!(syncs().len(), before + 2, "{:?}", syncs());
-    assert!(syncs()[before].starts_with("freeDebug True "));
-    assert_eq!(syncs()[before + 1], "None False None");
-    assert!(h.state().status.contains("syncing all of them"), "{}", h.state().status);
+    assert!(syncs()[before].starts_with("freeDebug True"));
+    assert_eq!(syncs()[before + 1], "None False");
+    assert!(h.state().status.contains("trying all of them"), "{}", h.state().status);
     assert!(h.state().lsp.is_some());
 
-    // that sync fails too: said, and not started again
+    // both fail: said, and not started again
     unsafe { std::env::set_var("FAKE_LSP_SYNC_FAILS", "all") };
     restart(&mut h);
     wait(&mut h, "failure in the status", |a| a.status.contains("could not sync the project"));
     steps(&mut h, 10);
-    assert_eq!(syncs().len(), before + 3, "{:?}", syncs());
+    assert_eq!(syncs().len(), before + 4, "off and on tries the limit again, once: {:?}", syncs());
+    assert!(syncs()[before + 2].starts_with("freeDebug True"));
     unsafe {
         for v in ["DROID_LITE_LSP", "FAKE_LSP_LOG", "FAKE_LSP_SYNC_FAILS", "DROID_LITE_CACHE_DIR"] {
             std::env::remove_var(v);

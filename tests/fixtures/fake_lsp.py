@@ -43,20 +43,29 @@ def word_at(text, line, col):
 
 
 def sync(text=""):
-    """Like kotlin-lsp's Gradle sync: it deletes the init script it was given and says how it ended.
-    FAKE_LSP_LOG gets a line per sync: the picked variant, whether the script was there, its path.
-    FAKE_LSP_SYNC_FAILS: "one" fails a sync that has the script, "all" every sync."""
+    """Like kotlin-lsp's Gradle sync: it takes the init scripts that exist, deletes them as it ends and
+    says how it went. FAKE_LSP_LOG gets a line per sync: the picked variant and whether it had a script.
+    FAKE_LSP_SYNC_FAILS: "one" fails a sync that has a script, "all" every sync."""
     if "FAKE_LSP_LOG" not in os.environ:
         return
-    script = re.search(r"init\.scripts=(\S+)", os.environ.get("JAVA_TOOL_OPTIONS", ""))
-    script = script and script.group(1)
-    there = bool(script) and os.path.exists(script)
+    log = lambda **p: send({"jsonrpc": "2.0", "method": "intellij/importLog", "params": {"type": 3, "message": "", "started": False, **p}})
+    log(started=True)
+    files = re.search(r'"-D\S+init\.scripts=([^"]+)"', os.environ.get("JAVA_TOOL_OPTIONS", ""))
+    files = files.group(1).split(",") if files else []
+    taken = [f for f in files if os.path.exists(f)]
     with open(os.environ["FAKE_LSP_LOG"], "a") as f:
-        f.write("%s %s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), there, script))
-    if there:
-        os.remove(script)
+        f.write("%s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), bool(taken)))
+    log(message="> Configure project :app")
+    for _ in range(200):  # a sync takes a while: the editor has time for the next script
+        if len(taken) == len(files) or all(map(os.path.exists, files)):
+            break
+        time.sleep(0.01)
+    for f in taken:
+        os.remove(f)
     fails = os.environ.get("FAKE_LSP_SYNC_FAILS")
-    ok = not (fails == "all" or fails == "one" and there or "broken(" in text)
+    ok = not (fails == "all" or fails == "one" and taken or "broken(" in text)
+    if "sync twice" in text:  # a change that waited for this sync: the next starts with no word in between
+        sync()
     send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {
         "phase": "FINISHED", "folders": [{"tool": "gradle", "status": "SUCCESS" if ok else "FAILED"}]}})
 

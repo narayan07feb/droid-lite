@@ -151,8 +151,10 @@ kotlin-lsp's own sync builds the generated code of every build variant, which on
 full build. Droid Lite limits it to the variant picked in the toolbar ("Sync only the picked build variant"
 in Settings, on by default; it applies the next time kotlin-lsp starts). It gives that one sync a small
 Gradle script (`src/one_variant.gradle`) that switches off the tasks of the other variants: your build files
-and normal builds do not change. When the limited sync fails, Droid Lite starts kotlin-lsp once more without
-the limit and says so in the status line.
+and normal builds do not change. A module without that variant keeps its variants of the same build type, or
+all of them when it has none. When the first limited sync fails, Droid Lite starts kotlin-lsp once more
+without the limit and says so in the status line; a later failed sync (a half-typed build file) only shows
+there.
 
 Install with `brew install JetBrains/utils/kotlin-lsp`. If Homebrew refuses (it needs the newest
 Xcode command line tools), install the standalone build instead:

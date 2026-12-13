@@ -595,7 +595,8 @@ pub struct App {
     open_progress: Arc<Mutex<OpenProgress>>,
     /// kotlin-lsp was started (or found missing) for this project.
     lsp_tried: bool,
-    /// The one-variant sync of this project failed: sync every variant until it is opened again.
+    /// The one-variant sync of this project failed: sync every variant until it is opened
+    /// again or kotlin-lsp is turned off and on.
     lsp_every_variant: bool,
     stability: HashMap<String, Stability>,
     stability_rx: Option<Receiver<HashMap<String, Stability>>>,
@@ -1096,6 +1097,7 @@ impl App {
         if !self.settings.lsp {
             self.lsp = None;
             self.lsp_tried = false;
+            self.lsp_every_variant = false;
             self.lsp_found = None;
             self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
         } else if self.tabs.iter().any(|t| is_code(&t.path)) {
@@ -2370,7 +2372,7 @@ impl App {
                         self.lsp = None; // gone before the next one starts: they share a lock
                         self.lsp_tried = false;
                         self.start_lsp();
-                        self.status = "kotlin-lsp could not sync one build variant: syncing all of them".into();
+                        self.status = "kotlin-lsp's sync of one build variant failed: trying all of them".into();
                         break; // the rest is from the stopped server
                     } else {
                         self.status = "kotlin-lsp could not sync the project: completion and go-to use the built-in index".into();
