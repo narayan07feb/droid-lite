@@ -454,7 +454,9 @@ mod tests {
             tx.send(b"y\r\n".repeat(PIECE / 3)).unwrap(); // 20 MB: seconds of work
         }
         t.output = rx;
+        let start = Instant::now();
         assert!(t.poll(&egui::Context::default()));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         let left = t.output.try_iter().count();
         assert!((1..5000).contains(&left), "{left}");
     }
@@ -485,10 +487,11 @@ mod tests {
     #[test]
     fn backspace_takes_out_a_whole_character() {
         let mut t = sh();
-        t.send(b"echo go-$((1+1)); cat | sed s/b/B/\r".to_vec());
+        t.send(b"echo go-$((1+1)); wc -c\r".to_vec());
         shows(&mut t, "go-2"); // the shell no longer edits the line
-        t.send("aé\x7fb\r\x04".into()); // sed shows its last line at the end of the input
-        shows(&mut t, "\naB\n");
+        t.send("aé\x7fb\r\x04".into());
+        // a, b and the line end: half an é does not show on the screen, but it counts
+        until(&mut t, "3 bytes", |t| t.screen().contents().lines().any(|l| l.trim() == "3"));
     }
 
     #[test]
@@ -541,6 +544,18 @@ mod tests {
         assert_eq!(p.callbacks().0, b"");
     }
 
+    /// As in an app that `nohup` or a script's `&` started.
+    #[test]
+    fn commands_do_not_inherit_ignored_signals() {
+        // SAFETY: no code here uses this signal
+        unsafe { libc::signal(libc::SIGUSR1, libc::SIG_IGN) };
+        let mut t = sh();
+        t.send(b"sh -c 'kill -USR1 $$; echo still-$((1+1))'; echo over-$((1+1))\r".to_vec());
+        shows(&mut t, "over-2");
+        unsafe { libc::signal(libc::SIGUSR1, libc::SIG_DFL) };
+        assert!(!t.screen().contents().contains("still-2"));
+    }
+
     /// The closed terminal no longer takes output: the job that floods it ends, and nothing waits.
     #[test]
     fn closing_during_a_flood_takes_no_time_and_a_detached_job_goes_on() {
@@ -548,7 +563,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let mut t = sh();
         // more output than the waiting pieces and the terminal's own buffer hold, then the mark
-        let job = "i=0; while [ $i -lt 9000 ]; do i=$((i+1)); echo some-words-to-fill-it-$i; done; echo x >";
+        let job = "i=0; while [ $i -lt 9000 ]; do i=$((i+1)); echo some-words-to-fill-it-$i || exit; done; echo x >";
         let line = format!("(trap '' HUP; {job} {}) & sleep 1000\r", file.display());
         t.send(line.into_bytes());
         until(&mut t, "the flood", |t| {
