@@ -46,21 +46,25 @@ struct Scripts {
     files: [PathBuf; 2],
     /// A sync has started, and Gradle has not printed anything yet.
     starting: bool,
+    /// Held while the files are in use: a second window on this project must not touch them.
+    lock: std::fs::File,
 }
 
 impl Scripts {
-    /// None when the path cannot be handed over: kotlin-lsp splits the list at commas.
-    fn new(root: &Path) -> Option<Scripts> {
-        let dir = crate::words::cache_dir()?.with_file_name("kotlin-lsp");
+    /// None when the path cannot be handed over (kotlin-lsp splits the list at commas) or another
+    /// window has the project: its server is the only one that can run.
+    fn new(dir: &Path, root: &Path) -> Option<Scripts> {
         if dir.to_str()?.contains([',', '"']) {
             return None;
         }
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(dir).ok()?;
         let key = crate::words::project_key(root);
+        let lock = std::fs::File::create(dir.join(format!("one-variant-{key}.lock"))).ok()?;
+        lock.try_lock().ok()?;
         let files = ["a", "b"].map(|n| dir.join(format!("one-variant-{key}-{n}.gradle")));
-        let mut s = Scripts { files, starting: false };
-        s.remove();
-        s.saw(&Value::Null);
+        let s = Scripts { files, starting: false, lock };
+        s.remove(); // left by a crash
+        s.write_missing();
         Some(s)
     }
 
@@ -74,10 +78,16 @@ impl Scripts {
         // Gradle prints, so the server has taken its files: the one it did not find is the next
         let next = log && std::mem::take(&mut self.starting);
         let missing = self.files.iter().filter(|f| !f.exists()).count();
-        if (missing == 2 || next)
-            && let Some(f) = self.files.iter().find(|f| !f.exists())
-        {
-            let _ = std::fs::write(f, ONE_VARIANT);
+        if missing == 2 || next {
+            self.write_missing();
+        }
+    }
+
+    /// Writes one file that is not there, in one step: a sync may be about to read it.
+    fn write_missing(&self) {
+        if let Some(f) = self.files.iter().find(|f| !f.exists()) {
+            let tmp = f.with_extension("tmp");
+            let _ = std::fs::write(&tmp, ONE_VARIANT).and_then(|()| std::fs::rename(&tmp, f));
         }
     }
 
@@ -85,6 +95,14 @@ impl Scripts {
         for f in &self.files {
             let _ = std::fs::remove_file(f);
         }
+    }
+}
+
+impl Drop for Scripts {
+    fn drop(&mut self) {
+        self.remove();
+        // closing is not enough: a process being started right now has a copy of the open file
+        let _ = self.lock.unlock();
     }
 }
 
@@ -175,7 +193,7 @@ impl Lsp {
         // every JVM reads JAVA_TOOL_OPTIONS, so this caps kotlin-lsp whatever its launcher does
         let mut jvm = format!("-Xmx{heap}");
         let scripts = variant.and_then(|v| {
-            let s = Scripts::new(root)?;
+            let s = Scripts::new(&crate::words::cache_dir()?.with_file_name("kotlin-lsp"), root)?;
             let [a, b] = s.files.each_ref().map(|f| f.display());
             // quoted: the JVM splits this variable at spaces
             jvm += &format!(" \"-Dcom.jetbrains.ls.imports.gradle.init.scripts={a},{b}\"");
@@ -581,9 +599,7 @@ impl Drop for Lsp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait(); // reap it, so no zombie process stays behind
-        if let Some(s) = self.one_variant.lock().unwrap().take() {
-            s.remove();
-        }
+        self.one_variant.lock().unwrap().take(); // the reader thread has it too
     }
 }
 
@@ -695,6 +711,23 @@ mod tests {
         let d = json!({ "documentChanges": [{ "textDocument": { "uri": "file:///x%20y.kt", "version": 3 }, "edits": [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "newText": "Z" }] }] });
         assert_eq!(workspace_edits(&d)[0].0, PathBuf::from("/x y.kt"));
         assert!(workspace_edits(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_second_window_leaves_the_scripts_of_the_first_alone() {
+        let dir = std::env::temp_dir().join(format!("droid-lite scripts-{}", std::process::id()));
+        let new = |root: &str| Scripts::new(&dir, Path::new(root));
+        let files = new("/p").unwrap().files.clone();
+        std::fs::write(&files[1], "left by a crash").unwrap();
+
+        let first = new("/p").unwrap();
+        assert!(new("/p").is_none() && new("/other").is_some());
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), ONE_VARIANT);
+        assert!(!files[1].exists());
+        drop(first);
+        assert!(!files[0].exists(), "the scripts go with their server");
+        assert!(new("/p").is_some(), "and the lock");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

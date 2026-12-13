@@ -2375,7 +2375,7 @@ impl App {
                         self.status = "kotlin-lsp's sync of one build variant failed: trying all of them".into();
                         break; // the rest is from the stopped server
                     } else {
-                        self.status = "kotlin-lsp could not sync the project: completion and go-to use the built-in index".into();
+                        self.status = "kotlin-lsp could not sync the project: its answers can be missing or old".into();
                     }
                 }
                 lsp::Event::References(locs) => {

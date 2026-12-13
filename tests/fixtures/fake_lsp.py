@@ -54,7 +54,16 @@ def sync(text=""):
     files = files.group(1).split(",") if files else []
     taken = [f for f in files if os.path.exists(f)]
     with open(os.environ["FAKE_LSP_LOG"], "a") as f:
-        f.write("%s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), bool(taken)))
+        f.write("%s %s\n" % (os.environ.get("LSP_ANDROID_VARIANT"), any("androidComponents" in open(s).read() for s in taken)))
+    if "cancel" in text:  # a newer change before Gradle prints: only this message says so
+        for s in taken:
+            os.remove(s)
+        send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {"phase": "CANCELLED", "folders": []}})
+        for _ in range(200):
+            if any(map(os.path.exists, files)):
+                break
+            time.sleep(0.01)
+        return sync()
     log(message="> Configure project :app")
     for _ in range(200):  # a sync takes a while: the editor has time for the next script
         if len(taken) == len(files) or all(map(os.path.exists, files)):

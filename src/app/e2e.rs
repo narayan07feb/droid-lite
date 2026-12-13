@@ -1015,7 +1015,9 @@ fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
         let t = std::fs::read_to_string(&log).unwrap_or_default();
         t.lines().map(String::from).collect()
     };
-    let scripts = || std::fs::read_dir(cache.join("kotlin-lsp")).map_or(0, |d| d.count());
+    let scripts = || std::fs::read_dir(cache.join("kotlin-lsp")).map_or(0, |d| {
+        d.filter(|e| e.as_ref().unwrap().path().extension().unwrap() == "gradle").count()
+    });
     let mut h = f.harness();
     assert!(comfort::Settings::default().lsp_one_variant, "on when the server is on");
     h.state_mut().variant = "freeDebug".into();
@@ -1028,8 +1030,8 @@ fn e2e_kotlin_lsp_syncs_one_variant_and_falls_back_to_all() {
     // a changed build file syncs again: limited too, and a half-typed one is no reason to lift the limit
     let build = f.path("app/build.gradle.kts");
     let good = std::fs::read_to_string(&build).unwrap();
-    let twice = format!("{good}\n// sync twice\n");
-    for (text, status, n) in [(format!("{good}\nbroken("), "could not sync the project", 1), (twice, "", 2), (good, "", 1)] {
+    let (twice, cancel) = (format!("{good}\n// sync twice\n"), format!("{good}\n// cancel\n"));
+    for (text, status, n) in [(format!("{good}\nbroken("), "could not sync the project", 1), (twice, "", 2), (cancel, "", 2), (good, "", 1)] {
         h.state_mut().status.clear();
         std::fs::write(&build, text).unwrap();
         let before = syncs().len();
