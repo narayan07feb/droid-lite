@@ -149,14 +149,17 @@ kotlin-lsp when a Kotlin or Java file opens, if it finds one (`kotlin-lsp` on th
 
 kotlin-lsp's own sync builds the generated code of every build variant, which on a large app costs like a
 full build. Droid Lite limits it to the variant picked in the toolbar ("Sync only the picked build variant"
-in Settings, on by default; it applies the next time kotlin-lsp starts). It gives that one sync a small
-Gradle script (`src/one_variant.gradle`) that switches off the tasks of the other variants: your build files
-and normal builds do not change. A module without that variant keeps its variants of the same build type and
-the one kotlin-lsp would show, or all of them when no build type fits. The script knows a variant's tasks by
-their names, and only in app and library modules; other Android modules (test, dynamic feature,
-multiplatform library) sync every variant. If generated code is missing, turn the option off. When the first limited sync fails, Droid Lite starts kotlin-lsp once more
-without the limit and says so in the status line; a later failed sync (a half-typed build file) only shows
-there.
+in Settings, on by default). It gives that one sync a small Gradle script (`src/one_variant.gradle`) that
+switches off the tasks of the other variants: your build files and normal builds do not change. The variant
+and the setting are read when kotlin-lsp starts: after another pick, turn kotlin-lsp off and on.
+
+A module without that variant keeps its variants of the same build type and the one kotlin-lsp would show,
+or all of them when no build type fits. The script knows a variant's tasks by their names, and only in app
+and library modules; other Android modules (test, dynamic feature, multiplatform library) sync every variant.
+
+When the first limited sync fails, Droid Lite starts kotlin-lsp once more without the limit and says so in
+the status line; a later failed sync (a half-typed build file) only shows there. If generated code is
+missing, turn the option off.
 
 Install with `brew install JetBrains/utils/kotlin-lsp`. If Homebrew refuses (it needs the newest
 Xcode command line tools), install the standalone build instead:
