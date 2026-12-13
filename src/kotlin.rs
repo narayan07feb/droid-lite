@@ -1054,8 +1054,8 @@ typealias Users = List<User>
                 ("maker", "(String) -> Boolean"),
                 ("last", "Int"),
                 ("after", ""),
+                ("x", "Int"), // (a constructor's properties come before their class)
                 ("C", ""),
-                ("x", "Int"),
                 ("inC", ""),
             ]
         );
