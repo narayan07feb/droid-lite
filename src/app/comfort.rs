@@ -13,6 +13,8 @@ pub(super) struct Settings {
     pub font_size: f32,
     pub light: bool,
     pub autosave: bool,
+    /// ⌘S also formats a Kotlin file with the project's ktlint. Off by default: it can change many lines.
+    pub format_on_save: bool,
     /// Start kotlin-lsp. Off by default: it runs a Gradle sync of the project as it starts.
     pub lsp: bool,
     /// Limit that sync to the picked build variant: every variant costs like a full build.
@@ -33,6 +35,7 @@ impl Default for Settings {
             font_size: 13.0,
             light: false,
             autosave: true,
+            format_on_save: false,
             lsp: false,
             lsp_one_variant: true,
             lsp_heap: "2g".into(),
@@ -58,6 +61,7 @@ impl Settings {
             font_size: v["font_size"].as_f64().map_or(d.font_size, |f| f as f32),
             light: v["light"].as_bool().unwrap_or(d.light),
             autosave: v["autosave"].as_bool().unwrap_or(d.autosave),
+            format_on_save: v["format_on_save"].as_bool().unwrap_or(d.format_on_save),
             lsp: v["lsp"].as_bool().unwrap_or(d.lsp),
             lsp_one_variant: v["lsp_one_variant"].as_bool().unwrap_or(d.lsp_one_variant),
             lsp_heap: v["lsp_heap"].as_str().map_or(d.lsp_heap, String::from),
@@ -79,7 +83,7 @@ impl Settings {
     pub fn save(&self) {
         if let Some(c) = config_dir() {
             let _ = std::fs::create_dir_all(&c);
-            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "lsp": self.lsp, "lsp_one_variant": self.lsp_one_variant, "lsp_heap": self.lsp_heap,
+            let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "format_on_save": self.format_on_save, "lsp": self.lsp, "lsp_one_variant": self.lsp_one_variant, "lsp_heap": self.lsp_heap,
                 "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases });
             let _ = std::fs::write(
                 c.join("settings.json"),
@@ -731,6 +735,9 @@ impl App {
                 ui.end_row();
                 ui.label("Auto-save");
                 ui.checkbox(&mut self.settings.autosave, "Save edited files when Droid Lite loses focus");
+                ui.end_row();
+                ui.label("Format on save");
+                ui.checkbox(&mut self.settings.format_on_save, "⌘S formats a Kotlin file with the project's ktlint");
                 ui.end_row();
                 ui.label("kotlin-lsp");
                 ui.checkbox(&mut self.settings.lsp, "Live errors and typed completion (runs a Gradle sync)");

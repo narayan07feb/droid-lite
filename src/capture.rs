@@ -42,7 +42,23 @@ fn read_all(r: Option<impl std::io::Read + Send + 'static>) -> Receiver<Vec<u8>>
 
 /// `cmd.output()`, but the process is killed when it runs longer than `limit`.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output, String> {
-    output_until(cmd, limit, &AtomicBool::new(false))
+    output_until(cmd.stdin(Stdio::null()), limit, &AtomicBool::new(false))
+}
+
+/// [`output_within`] for a command that reads `input`.
+pub fn output_of(
+    cmd: &mut Command,
+    input: &str,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let (read, mut write) = std::io::pipe().map_err(|e| e.to_string())?;
+    let input = input.to_string();
+    // its own thread: the command may write before it has read everything
+    std::thread::spawn(move || std::io::Write::write_all(&mut write, input.as_bytes()));
+    let out = output_until(cmd.stdin(read), limit, &AtomicBool::new(false));
+    // closes this side's read end, so the thread ends also when the command did not read it all
+    cmd.stdin(Stdio::null());
+    out
 }
 
 /// [`output_within`], also killed as soon as `stop` is set (the engine is ending).
@@ -52,7 +68,6 @@ fn output_until(
     stop: &AtomicBool,
 ) -> Result<std::process::Output, String> {
     let mut child = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -261,7 +276,9 @@ impl Recording {
         let part_s = part.to_string_lossy().into_owned();
         let size = self.remote_size();
         let pulled = output_until(
-            Command::new(&self.adb).args(["-s", &self.serial, "pull", &self.remote, &part_s]),
+            Command::new(&self.adb)
+                .args(["-s", &self.serial, "pull", &self.remote, &part_s])
+                .stdin(Stdio::null()),
             pull_limit(size),
             stop,
         )

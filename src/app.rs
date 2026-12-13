@@ -10,6 +10,7 @@ mod disk;
 #[cfg(test)]
 mod e2e;
 mod find;
+mod format_save;
 mod git_ui;
 mod gutter;
 mod libs_ui;
@@ -728,6 +729,10 @@ pub struct App {
     save_tx: Sender<saver::SaveDone>,
     save_rx: Receiver<saver::SaveDone>,
     saves_pending: usize,
+    /// ⌘S saves (file, text) to format once they are on disk, and the formatter's answers.
+    format_next: Vec<(PathBuf, String)>,
+    format_tx: Sender<format_save::Note>,
+    format_rx: Receiver<format_save::Note>,
     /// A project switch that waits for the unsaved-edits choice ([`App::guard_switch`]).
     switch_to: Option<PathBuf>,
     /// Why "Keep a copy" could not keep a copy (shown in the Unsaved edits window).
@@ -775,6 +780,7 @@ impl App {
         crate::theme::install_fonts(&cc.egui_ctx);
         let settings = comfort::Settings::load();
         let (save_tx, save_rx) = channel();
+        let (format_tx, format_rx) = channel();
         settings.apply(&cc.egui_ctx);
         crate::theme::style(&cc.egui_ctx);
         let index = crate::index::Shared::default();
@@ -877,6 +883,9 @@ impl App {
             save_tx,
             save_rx,
             saves_pending: 0,
+            format_next: Vec::new(),
+            format_tx,
+            format_rx,
             switch_to: None,
             copy_error: None,
             backup: Default::default(),
@@ -1200,7 +1209,9 @@ impl App {
     }
 
     fn save(&mut self) {
-        self.save_tab(false);
+        if self.save_tab_at(self.active, false) {
+            self.format_after_save();
+        }
     }
 
     /// Whether the editor must not write `path`: see [`crate::manifest::protected`]. Checked at
@@ -1329,6 +1340,7 @@ impl App {
                 }
                 saver::Outcome::Failed(s) => self.status = s,
             }
+            self.format_saved(&path, &d.text, written);
             // the merged view's Save reports its batch once the last of it landed
             self.manifest_save_done(&path, written);
         }
@@ -5387,6 +5399,7 @@ impl eframe::App for App {
         let mut watch = Watchdog::start();
         watch.stage("background results", || self.poll(&ctx));
         self.poll_saves();
+        self.poll_format();
         watch.stage("disk changes", || self.poll_disk(&ctx));
         watch.stage("analysis", || self.settle(false));
         watch.stage("git blame", || self.poll_git(&ctx));
