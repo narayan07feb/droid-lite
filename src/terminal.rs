@@ -556,7 +556,7 @@ mod tests {
         });
         let start = Instant::now();
         drop(t);
-        assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         let end = Instant::now() + Duration::from_secs(10);
         while !file.exists() {
             assert!(Instant::now() < end, "the detached job stands still");

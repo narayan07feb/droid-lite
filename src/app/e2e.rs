@@ -10374,6 +10374,10 @@ fn e2e_terminal_ends_with_its_project_and_says_why_it_did_not_start() {
     wait(&mut h, "the end", |a| a.terminal.over());
     steps(&mut h, 2);
     assert!(h.query_by_label_contains("The shell ended").is_some());
+    let focus = |h: &Harness<'static, App>| h.ctx.memory(|m| m.focused());
+    assert_eq!(focus(&h), Some(egui::Id::unique("terminal")));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(focus(&h), None, "Esc is no longer the shell's");
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     h.get_by_label("Start again").click();
     steps(&mut h, 5);

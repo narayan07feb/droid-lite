@@ -190,13 +190,15 @@ impl App {
             r.request_focus();
             view.selection = None;
         }
-        if r.has_focus() && ended.is_none() {
-            // Tab, the arrows and Esc are the shell's: they do not move the focus
+        if r.has_focus() {
+            // Tab, the arrows and Esc are the shell's while it runs: they do not move the focus.
+            // Set either way, as egui keeps the last filter
+            let runs = ended.is_none();
             let filter = EventFilter {
-                tab: true,
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                escape: true,
+                tab: runs,
+                horizontal_arrows: runs,
+                vertical_arrows: runs,
+                escape: runs,
             };
             ui.memory_mut(|m| m.set_focus_lock_filter(widget_id(), filter));
         }
