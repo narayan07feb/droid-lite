@@ -85,14 +85,12 @@ impl App {
             self.formatting = false;
             self.format_one();
             let name = super::short_name(&path);
+            if self.status.contains("ownloading ktlint") {
+                self.status = format!("Saved {name}");
+            }
             let new = match result {
                 Ok(Some(new)) if new != text => new,
-                Ok(_) => {
-                    if self.status.contains("ownloading ktlint") {
-                        self.status = format!("Saved {name}");
-                    }
-                    continue;
-                }
+                Ok(_) => continue,
                 Err(e) => {
                     self.status = format!("Saved {name}, not formatted: {e}");
                     continue;

@@ -193,7 +193,7 @@ pub fn cursor(old: &str, at: usize, new: &str) -> usize {
         let end = cursor(old, text, new);
         let line = new[end..].find('\n').map_or(new.len(), |i| end + i + 1);
         let next = new[line..].lines().next();
-        return if next.is_some_and(|l| l.trim().is_empty()) {
+        return if next.is_none_or(|l| l.trim().is_empty()) {
             line
         } else {
             end
@@ -345,6 +345,8 @@ mod tests {
         assert_eq!(cursor(&typed, at, &kept), kept.find("{\n").unwrap() + 2);
         assert_eq!(cursor(&typed, at, new), new.find("{\n").unwrap() + 1);
         assert_eq!(cursor("\n\na\n", 1, "a\n"), 0);
+        assert_eq!(cursor("a\n", 2, "a\n"), 2, "the empty last line");
+        assert_eq!(cursor("a\n\n", 3, "a"), 1);
     }
 
     #[test]
