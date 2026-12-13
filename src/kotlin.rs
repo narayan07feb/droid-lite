@@ -208,7 +208,7 @@ impl<'a> Scanner<'a> {
             let w = self.text(j);
             if w == open {
                 depth += 1;
-            } else if w == close {
+            } else if w == close && !(open == "<" && self.is(j - 1, "-")) {
                 depth -= 1;
                 if depth == 0 {
                     return j + 1;
@@ -498,6 +498,7 @@ pub fn scan(src: &str) -> FileSyms {
                     }
                     match x {
                         "(" | "<" => depth += 1,
+                        ">" if s.is(s.i - 1, "-") => {}
                         ")" | ">" => depth -= 1,
                         ":" | "extends" | "implements" if depth == 0 => in_supers = true,
                         "where" if depth == 0 => in_supers = false,
@@ -563,6 +564,7 @@ pub fn scan(src: &str) -> FileSyms {
                         }
                         match x {
                             "(" | "<" => depth += 1,
+                            ">" if s.is(s.i - 1, "-") => {} // the arrow of a function type
                             ")" | ">" => depth -= 1,
                             _ => {}
                         }
@@ -638,6 +640,7 @@ pub fn scan(src: &str) -> FileSyms {
                         }
                         match x {
                             "(" | "<" => depth += 1,
+                            ">" if s.is(s.i - 1, "-") => {} // the arrow of a function type
                             ")" | ">" => depth -= 1,
                             _ => {}
                         }
@@ -1034,6 +1037,27 @@ typealias Users = List<User>
                 f.decls.iter().map(|d| &d.name).collect::<Vec<_>>()
             )
         })
+    }
+
+    #[test]
+    fn a_function_type_does_not_hide_the_declarations_after_it() {
+        let f = scan(
+            "class A(v: Int) : Base<(Int) -> Unit>(), Named {\n    var onDone: ((Int) -> Unit)? = null\n    val rng: () -> Double\n    fun maker(): (String) -> Boolean = { true }\n    fun <T : (Int) -> Unit> last(): Int = 1\n}\n\nfun after() {}\n",
+        );
+        let found: Vec<_> = f.decls.iter().map(|d| (d.name.as_str(), d.ty.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                ("A", ""),
+                ("onDone", "((Int) -> Unit)?"),
+                ("rng", "() -> Double"),
+                ("maker", "(String) -> Boolean"),
+                ("last", "Int"),
+                ("after", ""),
+            ]
+        );
+        assert_eq!(f.decls[0].supers, ["Base", "Named"]);
+        assert_eq!(f.decls[4].container.as_deref(), Some("A"));
     }
 
     #[test]

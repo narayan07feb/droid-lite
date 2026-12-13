@@ -5,14 +5,29 @@ for full Android Studio parity.
 
 - Who it is for first: daily Android work on a large office project, then the ForgeByte games.
 - Scope: the tools opened in a normal week. Tools nobody opens weekly are left out.
-- First tool: the debugger.
 - Reuse engines that already exist (kotlin-lsp, JDWP, adb, Perfetto, apkanalyzer, bundletool, ktfmt). Do not
   rewrite them.
 
 Every phase ends with a fresh-reviewer loop (stop at the first round with 0 Critical and 0 Major, then fix that
 round's Minors), the full test suite, clippy and the perf check (`scripts/perf_check.py`).
 
-## Order of work
+## Now: the right place, every time
+
+Decided 13 Dec 2026: Droid Lite does not need every Android Studio tool. Finding usages, going to the right file
+and line, and searching must give the same results as Android Studio. Only this is worked on:
+
+- Find usages.
+- Go to declaration (the right file and the right line).
+- Search: everywhere, open type, open file, find in files.
+
+How: measure first, with JetBrains' kotlin-lsp as the reference on real projects (the lists stay outside this
+repository). Fix the biggest group of misses first, one small pull request each, with the numbers before and after.
+Target: 99 % the same answers for each feature, and the perf check does not get worse.
+
+## Parked until the owner asks
+
+The terminal tab (its pull request stays a draft) and everything below that is not done yet: the debugger, the
+Gradle sync view, the Testing agent and phases 2 to 4. The order for when that work starts again:
 
 0. Finish the open branches first: `usages-index` and `merged-manifest-fixes`. Merge them, then start phase 1.
    Phase 1 design notes can be written before that; phase 1 code starts after the merge.
