@@ -51,11 +51,6 @@ fn widget_id() -> egui::Id {
 }
 
 impl App {
-    /// The shell ends with its project (and the window).
-    pub(super) fn close_terminal(&mut self) {
-        self.terminal = Default::default();
-    }
-
     /// Output is read while the tab or the window is hidden too: a build started there goes on.
     pub(super) fn poll_terminal(&mut self, ctx: &egui::Context) {
         let view = &mut self.terminal;

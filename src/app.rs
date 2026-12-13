@@ -992,7 +992,7 @@ impl App {
         self.index.set(Index::default());
         self.manifest_view = Default::default();
         self.gradle = None; // Drop stops a running build of the old project
-        self.close_terminal();
+        self.terminal = Default::default(); // and its shell
         self.compose_view = None;
         self.textures.clear();
         self.found.clear();
@@ -5412,7 +5412,7 @@ impl eframe::App for App {
         // every plugin list, view, run and watch (and tools they left running) is killed now
         // (their Drop), not left to threads that end with the app
         self.tests = Default::default();
-        self.close_terminal();
+        self.terminal = Default::default();
     }
 
     /// Also runs while the window is hidden or minimized, when `ui` does not: a build in the terminal

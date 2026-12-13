@@ -94,6 +94,7 @@ impl Terminal {
                     }
                 }
             }
+            ctx.request_repaint();
         });
         std::thread::spawn(move || {
             while let Ok(bytes) = typed.recv() {
