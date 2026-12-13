@@ -87,7 +87,12 @@ impl App {
             let name = super::short_name(&path);
             let new = match result {
                 Ok(Some(new)) if new != text => new,
-                Ok(_) => continue,
+                Ok(_) => {
+                    if self.status.contains("ownloading ktlint") {
+                        self.status = format!("Saved {name}");
+                    }
+                    continue;
+                }
                 Err(e) => {
                     self.status = format!("Saved {name}, not formatted: {e}");
                     continue;

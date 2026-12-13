@@ -485,4 +485,13 @@ mod tests {
             "Recording adb-R5C-x.-tcp s.mp4"
         );
     }
+
+    #[test]
+    fn a_command_gets_its_whole_input_and_one_that_reads_none_still_ends() {
+        let big = "x".repeat(1 << 20); // more than a pipe holds
+        let limit = Duration::from_secs(20);
+        let out = output_of(&mut Command::new("cat"), &big, limit).unwrap();
+        assert!(out.stdout == big.as_bytes());
+        assert!(output_of(&mut Command::new("true"), &big, limit).is_ok());
+    }
 }

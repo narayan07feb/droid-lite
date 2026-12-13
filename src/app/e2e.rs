@@ -132,6 +132,7 @@ impl Fixture {
             );
             std::env::set_var("FAKE_PREVIEW_PNG", manifest.join("assets/icon-256.png"));
             std::env::set_var("DROID_LITE_MAC_GUARD", "/nonexistent/mac-guard");
+            std::env::remove_var("DROID_LITE_KTLINT");
         }
         // and never index the real Gradle cache of this Mac
         unsafe {
@@ -10071,7 +10072,7 @@ fn ktlint_fixture(name: &str) -> (Fixture, PathBuf) {
     std::fs::write(
         &tool,
         format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nin=$(cat)\ncase \"$in\" in\n*broken*) echo '<stdin>:1:7: Not a valid Kotlin file' >&2; exit 0;;\n*slow*) while [ ! -e '{}' ]; do sleep 0.05; done;;\nesac\nprintf '%s\\n' \"$in\" | tr -s ' '\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\nin=$(cat)\ncase \"$in\" in\n*broken*) echo '<stdin>:1:7: Not a valid Kotlin file' >&2; exit 0;;\n*slow*) n=0; while [ ! -e '{}' ] && [ $n -lt 400 ]; do n=$((n+1)); sleep 0.05; done;;\nesac\nprintf '%s\\n' \"$in\" | tr -s ' '\n",
             log.display(),
             f.config.join("go").display()
         ),

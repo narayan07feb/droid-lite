@@ -151,7 +151,7 @@ fn setup(files: &[String]) -> Result<Option<Setup>, String> {
         })),
         [] if named.is_empty() => Err("the build files name no ktlint version".into()),
         [] => Err(format!(
-            "Droid Lite knows ktlint 1.0.0 to 1.8.0, the build files name {}",
+            "the build files name no ktlint version from 1.0.0 to 1.8.0 (found {})",
             named.into_iter().collect::<Vec<_>>().join(", ")
         )),
         _ => Err("the build files name more than one ktlint version".into()),
@@ -162,17 +162,39 @@ fn is_version(s: &str) -> bool {
     s.split('.').count() == 3 && s.split('.').all(|p| p.parse::<u32>().is_ok())
 }
 
-/// Where the cursor goes: after as many non-blank characters as before, so it stays on its word.
+/// Where the cursor goes: the same place in the same line (blanks and a last comma aside, so removed imports
+/// above do not move it), else after as many non-blank characters as before.
 pub fn cursor(old: &str, at: usize, new: &str) -> usize {
     let at = old.floor_char_boundary(at);
-    let n = old[..at].chars().filter(|c| !c.is_whitespace()).count();
-    if n == 0 {
-        return 0;
+    let blank = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    // the end of the `n`th non-blank character of `s`
+    let after = |s: &str, n: usize| match n {
+        0 => 0,
+        _ => s
+            .char_indices()
+            .filter(|(_, c)| !c.is_whitespace())
+            .nth(n - 1)
+            .map_or(s.len(), |(i, c)| i + c.len_utf8()),
+    };
+    let key = |l: &str| {
+        l.split_whitespace()
+            .collect::<String>()
+            .trim_end_matches(',')
+            .to_string()
+    };
+    let start = old[..at].rfind('\n').map_or(0, |i| i + 1);
+    let mine = key(old[start..].lines().next().unwrap_or(""));
+    let nth = old[..start].lines().filter(|l| key(l) == mine).count();
+    let mut from = 0;
+    let mut same = new.split_inclusive('\n').filter_map(|l| {
+        let line = (from, l);
+        from += l.len();
+        (key(l) == mine).then_some(line)
+    });
+    match same.nth(nth) {
+        Some((from, l)) if !mine.is_empty() => from + after(l.trim_end(), blank(&old[start..at])),
+        _ => after(new, blank(&old[..at])),
     }
-    new.char_indices()
-        .filter(|(_, c)| !c.is_whitespace())
-        .nth(n - 1)
-        .map_or(new.len(), |(i, c)| i + c.len_utf8())
 }
 
 #[cfg(test)]
@@ -285,6 +307,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(new.unwrap(), "package a\n\nval s = \"é ₹ 🎉\"\n");
+    }
+
+    #[test]
+    fn the_cursor_stays_in_its_line_when_lines_above_go() {
+        let old = "import a.Unused\nimport b.B\n\nfun f() {\n  g(\n    1,\n    x\n  )\n  g(\n    x\n  )\n}\n";
+        let new = "import b.B\n\nfun f() {\n    g(\n        1,\n        x,\n    )\n    g(\n        x,\n    )\n}\n";
+        let at = old.rfind('x').unwrap();
+        assert_eq!(cursor(old, at + 1, new), new.rfind('x').unwrap() + 1);
     }
 
     #[test]
