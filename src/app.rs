@@ -22,6 +22,7 @@ mod prs_ui;
 mod refactor_ui;
 mod run_ui;
 mod saver;
+mod terminal_ui;
 mod tests_ui;
 mod toasts;
 mod translations;
@@ -461,6 +462,7 @@ enum Bottom {
     Logcat,
     Tests,
     Performance,
+    Terminal,
 }
 
 /// The right panel's tab.
@@ -634,6 +636,7 @@ pub struct App {
     /// Android Studio style usages dropdown at the caret (⌘-click on a declaration).
     usages_popup: Option<UsagesPopup>,
     logcat: logcat_ui::LogcatView,
+    terminal: terminal_ui::TerminalView,
     run: run_ui::RunState,
     capture: capture_ui::CaptureState,
     /// The caret's screen position last frame, where popups open.
@@ -827,6 +830,7 @@ impl App {
             lsp_found: None,
             usages_popup: None,
             logcat: Default::default(),
+            terminal: Default::default(),
             run: Default::default(),
             capture: Default::default(),
             caret_pos: None,
@@ -988,6 +992,7 @@ impl App {
         self.index.set(Index::default());
         self.manifest_view = Default::default();
         self.gradle = None; // Drop stops a running build of the old project
+        self.close_terminal();
         self.compose_view = None;
         self.textures.clear();
         self.found.clear();
@@ -2465,7 +2470,12 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        let terminal = self.terminal_keys(ctx);
         for (action, chord) in keymap::bindings(self.keymap) {
+            // ⌘⌫ in the terminal never deletes a line of the file behind it
+            if terminal.is_some() && action.edits_file() {
+                continue;
+            }
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
                 self.run(action, ctx);
             }
@@ -2496,7 +2506,7 @@ impl App {
                     .any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))),
             )
         });
-        if other_key {
+        if other_key || terminal == Some(true) {
             self.last_shift = None;
         }
         if shift && !self.shift_down {
@@ -5129,11 +5139,15 @@ impl App {
                     },
                 ),
                 (Bottom::Performance, format!("{}  Performance", ic::GAUGE)),
+                (Bottom::Terminal, format!("{}  Terminal", ic::TERMINAL)),
             ];
             let mut tabs = theme::Tabs::new(ui, "bottom");
             for (b, label) in labels {
                 if tabs.tab(ui, self.bottom == b, label).clicked() {
                     self.bottom = b;
+                    if b == Bottom::Terminal {
+                        self.terminal.take_focus = true;
+                    }
                 }
             }
             tabs.finish(ui);
@@ -5286,6 +5300,7 @@ impl App {
             Bottom::Logcat => self.logcat_panel(ui),
             Bottom::Tests => self.tests_panel(ui),
             Bottom::Performance => self.perf_panel(ui),
+            Bottom::Terminal => self.terminal_panel(ui),
             Bottom::Find => {
                 let root = self
                     .project
@@ -5397,6 +5412,7 @@ impl eframe::App for App {
         // every plugin list, view, run and watch (and tools they left running) is killed now
         // (their Drop), not left to threads that end with the app
         self.tests = Default::default();
+        self.close_terminal();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -5422,6 +5438,7 @@ impl eframe::App for App {
         }
         self.poll_usages();
         self.poll_logcat(&ctx);
+        self.poll_terminal(&ctx);
         self.poll_launch();
         self.poll_capture(&ctx);
         self.rescan_resources(&ctx);

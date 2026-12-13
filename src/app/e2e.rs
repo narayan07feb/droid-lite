@@ -133,6 +133,8 @@ impl Fixture {
             std::env::set_var("FAKE_PREVIEW_PNG", manifest.join("assets/icon-256.png"));
             std::env::set_var("DROID_LITE_MAC_GUARD", "/nonexistent/mac-guard");
             std::env::remove_var("DROID_LITE_KTLINT");
+            // never the login shell of this machine; a terminal test sets /bin/sh
+            std::env::set_var("DROID_LITE_SHELL", "/nonexistent/droid-lite-no-shell");
         }
         // and never index the real Gradle cache of this Mac
         unsafe {
@@ -10220,4 +10222,156 @@ fn e2e_format_on_save_never_loses_text() {
     h.state_mut().wait_saves();
     steps(&mut h, 5);
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), runs);
+}
+
+/// Opens the Terminal tab by a click, with `/bin/sh` as the shell, and waits for its prompt.
+#[cfg(unix)]
+fn open_terminal(h: &mut Harness<'static, App>) {
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_SHELL", "/bin/sh") };
+    h.get_by_label(&format!("{}  Terminal", ic::TERMINAL)).click();
+    steps(h, 4);
+    wait(h, "the shell", |a| a.terminal.pid().is_some());
+    type_text(h, "PS1='ready> '");
+    key(h, Modifiers::NONE, Key::Enter);
+    wait(h, "a prompt", |a| a.terminal.text().trim_end().ends_with("ready>"));
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_terminal_runs_commands_in_the_project_and_keeps_its_keys() {
+    let f = Fixture::new("terminal");
+    let mut h = f.harness();
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    open(&mut h, &user);
+    focus_editor(&mut h);
+    let file = tab(&h).text.clone();
+    assert!(h.state().terminal.pid().is_none(), "no shell before the tab is opened");
+
+    open_terminal(&mut h);
+    type_text(&mut h, "pwd; echo sum-$((6*7))");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let root = f.root.display().to_string();
+    wait(&mut h, "pwd", |a| a.terminal.text().contains(&format!("\n{root}\nsum-42\n")));
+    assert_eq!(tab(&h).text, file, "nothing typed into the file");
+
+    // keys the app uses elsewhere are the shell's here: run on a device, Find in files, quick fix,
+    // next change; Tab and Esc keep the focus
+    let before = h.state().status.clone();
+    type_text(&mut h, "cat -v");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    for (m, k) in [
+        (Modifiers::CTRL, Key::R),
+        (Modifiers::CTRL, Key::H),
+        (Modifiers::NONE, Key::F7),
+        (Modifiers::NONE, Key::Tab),
+        (Modifiers::NONE, Key::Escape),
+        (Modifiers::NONE, Key::ArrowUp),
+    ] {
+        key(&mut h, m, k);
+    }
+    type_text(&mut h, "x");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "the keys", |a| a.terminal.text().contains("^[^[[Ax"));
+    assert!(h.state().search.is_none() && h.state().run.launching.is_none());
+    assert_eq!(h.state().status, before);
+    // ⌘ keys stay the app's, but none changes the file behind the terminal
+    for k in [Key::D, Key::Slash, Key::Backspace] {
+        key(&mut h, Modifiers::COMMAND, k);
+    }
+    assert_eq!(tab(&h).text, file);
+    key(&mut h, Modifiers::COMMAND, Key::Num4);
+    assert!(!h.state().show_bottom);
+    steps(&mut h, 40);
+
+    // the panel closed: the keyboard is the app's again, the command still runs
+    key(&mut h, Modifiers::COMMAND, Key::Num4);
+    steps(&mut h, 40);
+    assert!(h.state().terminal.text().contains("cat -v"));
+    focus_editor(&mut h);
+    key(&mut h, Modifiers::COMMAND, Key::D);
+    assert_ne!(tab(&h).text, file, "the editor's own key works again");
+
+    // a drag selects, ⌘C copies, typing lets the selection go
+    open_terminal_again(&mut h);
+    key(&mut h, Modifiers::CTRL, Key::C);
+    type_text(&mut h, "clear; echo copy-$((1+1))");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "cleared", |a| a.terminal.text().starts_with("copy-2"));
+    let r = h.ctx.read_response(egui::Id::unique("terminal")).unwrap().rect;
+    drag(&mut h, r.min + egui::vec2(1.0, 5.0), egui::pos2(r.max.x - 2.0, r.min.y + 5.0));
+    assert_eq!(h.state().terminal.selected().trim_end(), "copy-2");
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().any(
+        |c| matches!(c, egui::OutputCommand::CopyText(s) if s.trim_end() == "copy-2"),
+    );
+    assert!(copied);
+    h.event(Event::Paste("echo pasted-$((2+2))\n".into()));
+    steps(&mut h, 2);
+    wait(&mut h, "pasted", |a| a.terminal.text().contains("\npasted-4"));
+    assert_eq!(h.state().terminal.selected(), "");
+
+    // the wheel shows older lines, a key goes back to the newest
+    type_text(&mut h, "i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo line-$i; done");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "200 lines", |a| a.terminal.text().contains("line-200\n"));
+    h.event(Event::PointerMoved(r.center()));
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 400.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    steps(&mut h, 60);
+    assert!(!h.state().terminal.text().contains("line-200"));
+    type_text(&mut h, "#");
+    assert!(h.state().terminal.text().contains("line-200\n"));
+}
+
+/// Clicks the tab while its shell runs.
+#[cfg(unix)]
+fn open_terminal_again(h: &mut Harness<'static, App>) {
+    h.get_by_label(&format!("{}  Terminal", ic::TERMINAL)).click();
+    steps(h, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_terminal_ends_with_its_project_and_says_why_it_did_not_start() {
+    let f = Fixture::new("terminalend");
+    let mut h = f.harness();
+    // the fixture's shell does not exist
+    h.get_by_label(&format!("{}  Terminal", ic::TERMINAL)).click();
+    steps(&mut h, 5);
+    let text = "/nonexistent/droid-lite-no-shell did not start";
+    assert!(h.query_by_label_contains(text).is_some());
+    unsafe { std::env::set_var("DROID_LITE_SHELL", "/bin/sh") };
+    h.get_by_label("Start again").click();
+    steps(&mut h, 5);
+    let pid = h.state().terminal.pid().expect("a shell") as i32;
+
+    type_text(&mut h, "exit 3");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "the end", |a| a.terminal.over());
+    steps(&mut h, 2);
+    assert!(h.query_by_label_contains("The shell ended").is_some());
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    h.get_by_label("Start again").click();
+    steps(&mut h, 5);
+    let pid = h.state().terminal.pid().expect("a shell") as i32;
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+    let (root, ctx) = (f.root.clone(), h.ctx.clone());
+    h.state_mut().open_project(&root, &ctx);
+    assert!(h.state().terminal.pid().is_none());
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the old project's shell ended");
+
+    wait(&mut h, "the project", |a| a.project.is_some());
+    steps(&mut h, 40);
+    open_terminal(&mut h);
+    let pid = h.state().terminal.pid().unwrap() as i32;
+    eframe::App::on_exit(h.state_mut());
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "quit ends the shell");
 }

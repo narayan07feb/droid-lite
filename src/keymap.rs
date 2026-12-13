@@ -133,6 +133,24 @@ pub const ALL: &[Action] = {
 };
 
 impl Action {
+    /// Changes the text of the open file at its caret.
+    pub fn edits_file(self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            Rename
+                | ExtractVariable
+                | OptimizeImports
+                | ToggleComment
+                | DeleteLine
+                | DuplicateLine
+                | MoveLineUp
+                | MoveLineDown
+                | Complete
+                | QuickFix
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Action::GotoClass => "Open type / class",

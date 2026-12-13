@@ -35,6 +35,7 @@ mod resolve;
 mod reports;
 mod resources;
 mod serve;
+mod terminal;
 mod theme;
 mod usage;
 #[cfg(test)]
