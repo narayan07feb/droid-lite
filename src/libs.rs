@@ -178,51 +178,49 @@ struct Artifact {
     files: Vec<PathBuf>,
 }
 
-/// The files of one version of `group:name`: the wanted version when cached, else the lowest cached one
-/// above it (a later, higher ask that is cached then still counts), else the newest. `1.+`, a range or
-/// a commit has no place in that order: the newest.
+/// The cached versions of `group:name`, the best for `asked` first: that version, then those above it
+/// from the lowest (a later, higher ask that is cached then still counts), then the older ones from the
+/// newest. No version, `1.+`, a range or a commit has no place in that order: the newest first.
+fn cached_versions(cache: &Path, group: &str, name: &str, asked: Option<&str>) -> Vec<String> {
+    let mut versions: Vec<String> = std::fs::read_dir(cache.join(group).join(name))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    versions.sort_by_key(|v| version_key(v));
+    let plain = |v: &&str| v.split('-').next().is_some_and(|m| m.split('.').all(|n| n.parse::<u64>().is_ok()));
+    let older = asked.filter(plain).map(version_key).map_or(versions.len(), |a| versions.partition_point(|v| version_key(v) < a));
+    versions[..older].reverse();
+    versions.rotate_left(older);
+    versions.sort_by_key(|v| Some(v.as_str()) != asked);
+    versions
+}
+
+fn files_of(cache: &Path, group: &str, name: &str, version: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(cache.join(group).join(name).join(version))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .flat_map(|h| std::fs::read_dir(h.path()).into_iter().flatten().filter_map(Result::ok).map(|f| f.path()))
+        .collect()
+}
+
+/// The files of the best cached version of `group:name` for `version`.
 fn version_files(
     cache: &Path,
     group: &str,
     name: &str,
     version: Option<&str>,
 ) -> Option<(String, Vec<PathBuf>)> {
-    let dir = cache.join(group).join(name);
-    let mut versions: Vec<String> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    versions.sort_by_key(|v| version_key(v));
-    let files_of = |v: &str| -> Vec<PathBuf> {
-        std::fs::read_dir(dir.join(v))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .flat_map(|h| {
-                std::fs::read_dir(h.path())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .map(|f| f.path())
-            })
-            .collect()
-    };
-    let plain = |v: &str| v.split('-').next().is_some_and(|m| m.split('.').all(|n| n.parse::<u64>().is_ok()));
-    let chosen = version
-        .and_then(|v| versions.iter().find(|x| *x == v).or_else(|| versions.iter().find(|x| plain(v) && version_key(x) >= version_key(v))))
-        .or(versions.last())?
-        .clone();
-    Some((format!("{group}:{name}:{chosen}"), files_of(&chosen)))
+    let chosen = cached_versions(cache, group, name, version).into_iter().next()?;
+    Some((format!("{group}:{name}:{chosen}"), files_of(cache, group, name, &chosen)))
 }
 
-/// The newest cached version of `group:name` that has code (a jar or an aar).
-fn newest_with_code(cache: &Path, group: &str, name: &str) -> Option<(String, Vec<PathBuf>)> {
-    let dir = cache.join(group).join(name);
-    let mut versions: Vec<String> = std::fs::read_dir(&dir).ok()?.filter_map(Result::ok).filter_map(|e| e.file_name().into_string().ok()).collect();
-    versions.sort_by_key(|v| version_key(v));
-    versions.iter().rev().find_map(|v| {
-        let files = version_files(cache, group, name, Some(v))?.1;
+/// The best cached version of `group:name` for `version` that has code (a jar or an aar).
+fn version_with_code(cache: &Path, group: &str, name: &str, version: Option<&str>) -> Option<(String, Vec<PathBuf>)> {
+    cached_versions(cache, group, name, version).into_iter().find_map(|v| {
+        let files = files_of(cache, group, name, &v);
         has_code(&files).then(|| (format!("{group}:{name}:{v}"), files))
     })
 }
@@ -257,8 +255,8 @@ fn find_artifact(cache: &Path, group: &str, name: &str, version: Option<&str>) -
         }
         (None, Some((id, files))) => Some(Artifact { id, files }),
         // no code in the wanted version nor a -android/-jvm variant (Gradle resolved this version but
-        // used another one): the newest cached version with code, so the library is not lost
-        (Some((id, files)), None) => match newest_with_code(cache, group, name) {
+        // used another one): the best cached version with code, so the library is not lost
+        (Some((id, files)), None) => match version_with_code(cache, group, name, version) {
             Some((id, code)) => Some(Artifact { id, files: code }),
             None => Some(Artifact { id, files }),
         },
@@ -896,12 +894,12 @@ pub(crate) mod tests {
     }
 
     /// The class files for `direct` (`name:version` of group `demo.v`), from a Gradle cache with a
-    /// pom and a jar for each of `cached` and the dependencies in its pom.
+    /// pom and a jar (`name:version*`: no jar) for each of `cached`, the dependencies in its pom.
     fn archives_of(test: &str, direct: &[&str], cached: &[(&str, &[&str])]) -> Vec<String> {
         let home = std::env::temp_dir().join(format!("droid-lite-gradle-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         for (lib, deps) in cached {
-            let (name, version) = lib.split_once(':').unwrap();
+            let (name, version) = lib.trim_end_matches('*').split_once(':').unwrap();
             let d = home.join("caches/modules-2/files-2.1/demo.v").join(name).join(version).join("h");
             std::fs::create_dir_all(&d).unwrap();
             let deps: String = deps
@@ -910,7 +908,9 @@ pub(crate) mod tests {
                 .map(|(n, v)| format!("<dependency><groupId>demo.v</groupId><artifactId>{n}</artifactId><version>{v}</version></dependency>"))
                 .collect();
             std::fs::write(d.join(format!("{name}-{version}.pom")), format!("<project>{deps}</project>")).unwrap();
-            std::fs::write(d.join(format!("{name}-{version}.jar")), "jar").unwrap();
+            if !lib.ends_with('*') {
+                std::fs::write(d.join(format!("{name}-{version}.jar")), "jar").unwrap();
+            }
         }
         let root = home.join("project");
         std::fs::create_dir_all(&root).unwrap();
@@ -936,13 +936,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// `b:1.5` is not cached: not the newest `b:3.0` (another project's), but the next one, `b:2.0`.
+    /// `b:1.5` is not cached, or only its pom: not the newest `b:3.0` (another project's), but the next
+    /// one, `b:2.0`.
     #[test]
     fn a_version_that_is_not_cached_gives_the_next_higher_one() {
-        let cached: [(&str, &[&str]); 5] =
-            [("b:1.0", &[]), ("b:2.0", &[]), ("b:3.0", &[]), ("c:1.0", &["b:1.5"]), ("d:1.0", &["b:2.0"])];
-        assert_eq!(archives_of("next", &["b:1.0", "c:1.0", "d:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar", "d-1.0.jar"]);
-        assert_eq!(archives_of("next-only", &["b:1.0", "c:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar"]);
+        let cached: [(&str, &[&str]); 6] =
+            [("b:1.5*", &[]), ("b:1.0", &[]), ("b:2.0", &[]), ("b:3.0", &[]), ("c:1.0", &["b:1.5"]), ("d:1.0", &["b:2.0"])];
+        for cached in [&cached[..], &cached[1..]] {
+            assert_eq!(archives_of("next", &["b:1.0", "c:1.0", "d:1.0"], cached), ["b-2.0.jar", "c-1.0.jar", "d-1.0.jar"]);
+            assert_eq!(archives_of("next-only", &["b:1.0", "c:1.0"], cached), ["b-2.0.jar", "c-1.0.jar"]);
+        }
         for open in ["b:1.+", "b:+", "b:latest.release", "b:[1.0,2.5)", "b:4f2a9c1"] {
             assert_eq!(archives_of("open", &[open], &cached), ["b-3.0.jar"], "{open}: the newest, as it says no version");
         }
