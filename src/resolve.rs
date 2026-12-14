@@ -4439,7 +4439,10 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        self.forget(256);
+        // a try that missed a file is done again: it needs the files read so far
+        if !self.texts.missed() {
+            self.forget(256);
+        }
         out
     }
 
