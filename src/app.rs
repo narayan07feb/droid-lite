@@ -4425,7 +4425,7 @@ impl App {
             // library classes and top-level functions (Text, Column, ViewModel…), with their import
             let have: std::collections::HashSet<String> =
                 items.iter().map(|i| i.label.clone()).collect();
-            for (_, name) in index::rank_by(prefix, self.libs.names(), |n| n, 20) {
+            for (_, name) in index::rank_names(prefix, self.libs.names(), 20) {
                 let Some(sym) = self.libs.named(name).next() else {
                     continue;
                 };

@@ -192,7 +192,7 @@ fn bench(dir: &std::path::Path) {
     // (labels stay within 34 characters: scripts/perf_check.py reads that column)
     println!("  library names: {}", libs.names().count());
     median("complete library names \"Te\"", &|| {
-        index::rank_by("Te", libs.names(), |n| n, 20).len()
+        index::rank_names("Te", libs.names(), 20).len()
     });
     // the editor's per-parameter stability hints, rebuilt after each edit: the Kotlin file with
     // the most composable parameters, median of 25
