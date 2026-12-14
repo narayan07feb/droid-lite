@@ -153,6 +153,13 @@ pub fn is_code(path: &Path) -> bool {
     )
 }
 
+/// A text for people: a class named in it is a word, not a use. (R8 rules may be a `.txt` file.)
+pub fn is_prose(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.ends_with(".md")
+        || name.ends_with(".txt") && !name.contains("rules") && !name.contains("proguard")
+}
+
 impl Project {
     pub fn open(root: &Path) -> Project {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -288,6 +295,14 @@ fn settings_name(settings: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_is_markdown_and_text_files_without_rules() {
+        let prose = |f: &str| is_prose(Path::new("/p").join(f).as_path());
+        assert!(prose("README.md") && prose("store/notes.txt"));
+        assert!(!prose("proguard-rules.txt") && !prose("consumer-rules.txt"));
+        assert!(!prose("rules.pro") && !prose("A.kt") && !prose("res/layout/a.xml"));
+    }
 
     #[test]
     fn reads_kts_and_groovy_includes() {

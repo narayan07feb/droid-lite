@@ -1346,6 +1346,7 @@ fn e2e_find_references_lists_code_and_xml_not_strings() {
         "<com.demo.ui.UserCardView tools:context=\"User\" />\n",
     )
     .unwrap();
+    std::fs::write(f.path("README.md"), "The User of the app\n").unwrap();
     std::fs::write(
         f.path("app/src/main/java/com/demo/ui/Strings.kt"),
         "package com.demo.ui\nimport com.demo.data.User\nval s = \"User\" // User\nval u: User? = null\n",
@@ -1373,6 +1374,7 @@ fn e2e_find_references_lists_code_and_xml_not_strings() {
         "the import and the type, not the string or the comment"
     );
     assert_eq!(in_file("user_card.xml"), 1, "XML is searched as text");
+    assert_eq!(in_file("README.md"), 0, "a word in prose is not a use");
     h.get_by_label_contains("References to `User`");
     // every row sits exactly one list step below the last, so scrolling never jumps
     {
@@ -1397,6 +1399,44 @@ fn e2e_find_references_lists_code_and_xml_not_strings() {
     h.get_by_label_contains("val u: User? = null").click();
     steps(&mut h, 3);
     assert!(tab(&h).path.ends_with("Strings.kt"));
+}
+
+#[test]
+fn e2e_find_references_on_a_local_name_stays_in_its_function() {
+    let f = Fixture::new("localrefs");
+    let file = f.path("app/src/main/java/com/demo/data/Steps.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.data\n\nfun first(limit: Int): Int {\n    val total = limit + 1\n    println(total)\n    return listOf(1).sumOf { total + it }\n}\n\nfun second(): Int {\n    val total = 2\n    return total\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path("app/src/main/java/com/demo/data/Other.kt"),
+        "package com.demo.data\n\nfun other(limit: Int, total: Int) = total + limit\n\nval three = first(limit = 3)\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    open(&mut h, &file);
+    let mut lines = |needle: &str, extra: usize| {
+        place_cursor(&mut h, needle, extra);
+        h.state_mut().found.clear();
+        key(&mut h, Modifiers::ALT, Key::F7);
+        wait(&mut h, "usages", |a| {
+            a.goto_pending.is_none() && a.find_rx.is_none() && !a.found.is_empty()
+        });
+        let place = |l: &FoundLine| {
+            let name = l.path.file_stem().unwrap().to_string_lossy();
+            format!("{name}:{}", l.line)
+        };
+        h.state().found.iter().map(place).collect::<Vec<_>>().join(" ")
+    };
+    // from the declaration and from a use in a lambda
+    assert_eq!(lines("total = limit", 1), "Steps:4 Steps:5 Steps:6");
+    assert_eq!(lines("total + it", 1), "Steps:4 Steps:5 Steps:6");
+    // a parameter is also used where a call names it
+    assert_eq!(lines("limit: Int", 1), "Other:5 Steps:3 Steps:4");
+    // the other function has its own
+    assert_eq!(lines("return total", 8), "Steps:10 Steps:11");
 }
 
 #[test]

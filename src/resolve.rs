@@ -236,6 +236,14 @@ impl FileInfo {
                 ) || i > 0 && self.t(i - 1) == "." && soft_keyword(self.t(i)))
     }
 
+    /// Token `i` names an argument: `name` in `foo(name = …)`.
+    fn is_named_arg(&self, i: usize) -> bool {
+        i > 0
+            && matches!(self.t(i - 1), "(" | ",")
+            && self.t(i + 1) == "="
+            && self.t(i + 2) != "="
+    }
+
     /// The byte ranges of the name tokens spelled as one of `names`, as the resolver reads them
     /// (a soft keyword like `value` is a name; strings and comments are none), by spelling:
     /// one walk of the tokens for all of them.
@@ -2392,7 +2400,7 @@ impl<'a> Resolver<'a> {
         let called = f.t(i + 1) == "(";
         if decl.kind == Kind::Property {
             // `Box(size = 1)` passes a value to the constructor: no read or write of the property
-            if i > 0 && matches!(f.t(i - 1), "(" | ",") && f.t(i + 1) == "=" && f.t(i + 2) != "=" {
+            if f.is_named_arg(i) {
                 return None;
             }
             // a Kotlin property through its Java accessor call: the role of the accessor it
@@ -3655,10 +3663,7 @@ impl<'a> Resolver<'a> {
         }
         let args = self.call_args(f, i);
         // a named argument: `Foo(name = …)`, `x.copy(name = …)`
-        if f.t(i + 1) == "="
-            && f.t(i + 2) != "="
-            && i > 0
-            && matches!(f.t(i - 1), "(" | ",")
+        if f.is_named_arg(i)
             && let Some(r) = self.named_arg(f, i, &name)
         {
             return r;
@@ -3731,8 +3736,8 @@ impl<'a> Resolver<'a> {
         Some(a)
     }
 
-    fn named_arg(&self, f: &FileInfo, i: usize, name: &str) -> Option<Res> {
-        // the `(` of the call this argument is in
+    /// The name before the `(` of the call that token `i` is an argument of.
+    fn callee_of_arg(&self, f: &FileInfo, i: usize) -> Option<usize> {
         let mut k = i;
         let mut depth = 0;
         let open = loop {
@@ -3757,10 +3762,42 @@ impl<'a> Resolver<'a> {
                 _ => {}
             }
         };
-        if open == 0 || !f.ident(open - 1) {
-            return None;
-        }
-        let callee = open - 1;
+        (open > 0 && f.ident(open - 1)).then(|| open - 1)
+    }
+
+    /// The local name declared at `t` (a parameter, a local variable), not a project declaration.
+    fn local_at(&self, t: &DeclRef) -> Option<String> {
+        let f = self.file(&t.0)?;
+        let l = f.locals.iter().find(|l| l.at == t.1)?;
+        let decl = f.syms.decls.iter().any(|d| d.offset == t.1);
+        (!decl).then(|| l.name.clone())
+    }
+
+    /// The function or class whose parameter is declared at `t`.
+    fn param_owner(&self, t: &DeclRef) -> Option<DeclRef> {
+        let f = self.file(&t.0).filter(|f| !f.java)?; // (a Java call cannot name one)
+        let has = |d: &&Decl| d.params.iter().any(|p| p.offset as usize == t.1);
+        let d = f.syms.decls.iter().find(has)?;
+        Some((t.0.clone(), d.offset))
+    }
+
+    /// Nothing outside its file can name `t`: a local variable, a lambda's parameter. (A
+    /// function's parameter can be named at a call.)
+    pub fn stays_in_file(&self, t: &DeclRef) -> bool {
+        self.local_at(t).is_some() && self.param_owner(t).is_none()
+    }
+
+    /// Token `i` names a parameter of `owner` at a call: `limit` in `first(limit = 3)`.
+    fn names_param_of(&self, f: &FileInfo, i: usize, owner: &DeclRef) -> bool {
+        !f.java
+            && f.is_named_arg(i)
+            && self.callee_of_arg(f, i).is_some_and(
+                |c| matches!(self.resolve_tok(f, c), Res::Decls(v) if v.contains(owner)),
+            )
+    }
+
+    fn named_arg(&self, f: &FileInfo, i: usize, name: &str) -> Option<Res> {
+        let callee = self.callee_of_arg(f, i)?;
         if f.kind(callee) == Some(Tok::Annotation) {
             return Some(Res::None);
         }
@@ -4291,7 +4328,7 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|t| {
                 let Some((f, i)) = self.decl(t) else {
-                    return Vec::new();
+                    return self.local_at(t).into_iter().collect();
                 };
                 let mut v = vec![f.syms.decls[i].name.clone()];
                 if let Some((p, role)) = self.java_property(&f, i) {
@@ -4359,7 +4396,20 @@ impl<'a> Resolver<'a> {
             if !seen.insert(name) {
                 continue;
             }
-            for r in ranges.remove(name.as_str()).unwrap_or_default() {
+            let places = ranges.remove(name.as_str()).unwrap_or_default();
+            if places.is_empty() {
+                continue;
+            }
+            // the targets with this name; for a parameter, also what it belongs to
+            let mut read = false;
+            let mut named = Vec::new();
+            for (ti, t) in targets.iter().enumerate().filter(|(ti, _)| names[*ti].contains(name)) {
+                let local = self.local_at(t).is_some();
+                named.push((ti, t, local.then(|| self.param_owner(t)).flatten()));
+                // (in another file a local can only be named at a call: other names are not read)
+                read |= !local || t.0 == p;
+            }
+            for r in places {
                 // a declaration (an override too) is not a use
                 if f.syms.decls.iter().any(|d| d.offset == r.start)
                     || f.tok_at(r.start).is_some_and(|i| {
@@ -4373,12 +4423,18 @@ impl<'a> Resolver<'a> {
                 {
                     continue;
                 }
-                if let Res::Decls(v) = self.resolve(&f, r.start) {
-                    for (ti, t) in targets.iter().enumerate() {
-                        if names[ti].contains(name) && v.iter().any(|d| self.means(d, t)) {
-                            let access = f.tok_at(r.start).and_then(|i| self.access_of(&f, i, t));
-                            out.push((ti, r.start, access));
-                        }
+                let res = if read { self.resolve(&f, r.start) } else { Res::None };
+                let tok = f.tok_at(r.start);
+                for (ti, t, owner) in &named {
+                    let means = match (&res, owner) {
+                        (Res::Local(at), _) => *at == t.1 && t.0 == p && r.start != t.1,
+                        (_, Some(o)) => tok.is_some_and(|i| self.names_param_of(&f, i, o)),
+                        (Res::Decls(v), None) => v.iter().any(|d| self.means(d, t)),
+                        _ => false,
+                    };
+                    if means {
+                        let access = tok.and_then(|i| self.access_of(&f, i, t));
+                        out.push((*ti, r.start, access));
                     }
                 }
             }
@@ -6165,6 +6221,48 @@ mod tests {
                 format!("{}:{}", p.display(), t[..o].matches('\n').count() + 1)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_local_name_is_used_in_its_scope_and_a_parameter_also_by_name_at_calls() {
+        let (i, t) = project(&[
+            (
+                "/p/A.kt",
+                "package a\nfun first(limit: Int): Int {\n    val total = limit\n    return total\n}\nfun second(total: Int) = total\nclass Box(size: Int) {\n    val twice = size * 2\n}\n",
+            ),
+            (
+                "/p/B.kt",
+                "package a\nfun other(limit: Int, size: Int) = limit\nfun use() {\n    first(limit = 3)\n    other(limit = 4, size = 5)\n    Box(size = 6)\n    val limit = first(\n        limit = 7,\n    )\n}\n",
+            ),
+            // in Java `size = 8` is an assignment
+            (
+                "/p/C.java",
+                "package a;\nclass C {\n    int size;\n    Box go() { return new Box(size = 8); }\n    int twice(int n) { return n * 2; }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        let files = ["/p/A.kt", "/p/B.kt", "/p/C.java"].map(PathBuf::from);
+        let place = |f: usize, decl: &str| {
+            let text = t.read(&files[f]).unwrap();
+            (files[f].clone(), text.find(decl).unwrap())
+        };
+        let uses_in = |f: usize, decl: &str| {
+            let target = place(f, decl);
+            let found = r.usages(&target, &files, &|| false);
+            let line = |(p, o): (PathBuf, usize)| {
+                let n = t.read(&p).unwrap()[..o].matches('\n').count() + 1;
+                format!("{}:{n}", p.file_name().unwrap().display())
+            };
+            let lines: Vec<String> = found.into_iter().map(line).collect();
+            (lines.join(" "), r.stays_in_file(&target))
+        };
+        let uses = |decl: &str| uses_in(0, decl);
+        assert_eq!(uses("total = limit"), ("A.kt:4".into(), true));
+        assert_eq!(uses("limit: Int"), ("A.kt:3 B.kt:4 B.kt:8".into(), false));
+        assert_eq!(uses("total: Int"), ("A.kt:6".into(), false));
+        assert_eq!(uses("size: Int"), ("A.kt:8 B.kt:6".into(), false));
+        assert_eq!(uses_in(2, "n) {"), ("C.java:5".into(), true));
+        assert!(!r.stays_in_file(&place(0, "first")), "a function");
     }
 
     #[test]

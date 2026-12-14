@@ -39,7 +39,7 @@ use crate::index::{self, Hit, Index};
 use crate::keymap::{self, Action, Keymap};
 use crate::kotlin::{Decl, FileSyms, scan};
 use crate::lsp::{self, Lsp};
-use crate::project::{Project, is_code};
+use crate::project::{Project, is_code, is_prose};
 use crate::theme;
 use egui::text::{CCursor, CCursorRange};
 use egui::{Align, Align2, Color32, FontId, Key, Modifiers, RichText, TextEdit, Ui};
@@ -1706,11 +1706,11 @@ impl App {
         }
     }
 
-    /// A member name (`x.name`) in a project source the resolver has not read in this version
-    /// yet: the name alone could be any class's member (a project function of the same name), so
-    /// the resolver answers for this one name first (it does not wait for the file's whole pass).
-    /// True when the jump (or Find usages) waits for that answer. A read file, a read-only one
-    /// or a name without a `.` before it goes on at once.
+    /// A member name (`x.name`), or for Find usages any name that may be a local one, in a project
+    /// source the resolver has not read in this version yet: the name alone could be any class's
+    /// member (a project function of the same name), so the resolver answers for this one name
+    /// first (it does not wait for the file's whole pass). True when the jump (or Find usages)
+    /// waits for that answer.
     fn wait_for_resolver(&mut self, word: &str, at: usize, refs: bool) -> bool {
         let Some(t) = self.tabs.get(self.active) else {
             return false;
@@ -1722,7 +1722,16 @@ impl App {
                 .extension()
                 .is_some_and(|e| e == "kt" || e == "java" || e == "kts")
             && self.project.as_ref().is_some_and(|p| p.files.contains(&t.path));
-        if read || !resolved_here || at == 0 || !t.text[..at].trim_end().ends_with('.') {
+        if read || !resolved_here {
+            return false;
+        }
+        // (a declaration the index knows is not a local name)
+        let maybe_local = || {
+            let index = self.index.read();
+            let file = index.files.get(&t.path);
+            !file.is_some_and(|f| f.decls.iter().any(|d| d.offset == at))
+        };
+        if !t.text[..at].trim_end().ends_with('.') && !(refs && maybe_local()) {
             return false;
         }
         let (path, rev) = (t.path.clone(), t.rev);
@@ -1837,6 +1846,10 @@ impl App {
                 self.search_lib_usages(call.clone(), ctx);
                 self.fetch_lib_source(call);
             }
+            Some(crate::resolve::Res::Local(o)) => {
+                let path = self.tabs[self.active].path.clone();
+                self.search_usages(word, vec![(path, o)], ctx);
+            }
             _ => match self.ref_targets(at) {
                 t if !t.is_empty() => self.search_usages(word, t, ctx),
                 _ => {
@@ -1933,7 +1946,7 @@ impl App {
             .and_then(|f| f.decls.iter().find(|d| d.offset == targets[0].1))
             .is_some_and(|d| d.kind.is_type());
         let other: Vec<PathBuf> = if is_type {
-            p.files.iter().filter(|f| !is_code(f)).cloned().collect()
+            p.files.iter().filter(|f| !is_code(f) && !is_prose(f)).cloned().collect()
         } else {
             Vec::new()
         };
@@ -2059,7 +2072,8 @@ impl App {
         ctx: &egui::Context,
     ) {
         let Some(p) = &self.project else { return };
-        let files: Vec<PathBuf> = p.files.clone();
+        let files: Vec<PathBuf> =
+            p.files.iter().filter(|f| !code_refs || !is_prose(f)).cloned().collect();
         let open: HashMap<PathBuf, String> = self
             .tabs
             .iter()
