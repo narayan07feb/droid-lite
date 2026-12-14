@@ -154,9 +154,11 @@ pub fn direct_deps(root: &Path, scripts: &[PathBuf]) -> Vec<(String, String, Opt
     out
 }
 
+type VersionKey = (Vec<u64>, bool);
+
 /// Version strings compared by their numbers (1.10 > 1.9); a release beats its pre-releases
 /// (1.10.0 > 1.10.0-alpha01).
-fn version_key(v: &str) -> (Vec<u64>, bool) {
+fn version_key(v: &str) -> VersionKey {
     let (main, pre) = v.split_once('-').map_or((v, false), |(m, _)| (m, true));
     (
         main.split('.')
@@ -432,7 +434,7 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
     // found. Gradle keeps the highest, and so do we, with what that version depends on (the first one
     // met could be older than what another library needs, e.g. androidx.activity for activity-compose). A
     // version only goes up, so a circle of dependencies ends too.
-    let mut best: HashMap<String, (Option<usize>, (Vec<u64>, bool))> = HashMap::new();
+    let mut best: HashMap<String, (Option<usize>, VersionKey)> = HashMap::new();
     while let Some((g, a, v)) = queue.pop_front() {
         let ga = format!("{g}:{a}");
         let asked = v.as_deref().map(version_key);
