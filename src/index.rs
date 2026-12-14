@@ -724,7 +724,7 @@ impl Index {
     /// Completion candidates for an identifier prefix: one per name, exact-case prefix first.
     pub fn complete(&self, prefix: &str, limit: usize) -> Vec<Hit> {
         let names = self.by_name.keys().map(String::as_str);
-        let mut top = rank_by(prefix, names, |n| n, limit * 4);
+        let mut top = rank_names(prefix, names, limit * 4);
         top.sort_by_key(|(score, n)| (!n.starts_with(prefix), std::cmp::Reverse(*score)));
         top.into_iter()
             .take(limit)
@@ -1093,13 +1093,32 @@ pub fn describe(f: &FileSyms, d: &Decl) -> String {
 }
 
 /// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item.
-/// Exact matches and prefix matches score higher; shorter names win ties, then the name's order,
-/// then the input order. An empty query keeps the input order.
+/// Exact matches and prefix matches score higher; shorter names win ties, then names written as
+/// the query is, then the input order. An empty query keeps the input order.
 pub fn rank_by<T>(
     query: &str,
     items: impl Iterator<Item = T>,
     key: impl Fn(&T) -> &str,
     limit: usize,
+) -> Vec<(u32, T)> {
+    rank(query, items, key, limit, |_, _| std::cmp::Ordering::Equal)
+}
+
+/// [`rank_by`] of names that come in no fixed order (the keys of a hash map): equal ones by name.
+pub fn rank_names<'a>(
+    query: &str,
+    names: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<(u32, &'a str)> {
+    rank(query, names, |n| n, limit, |a, b| a.cmp(b))
+}
+
+fn rank<T>(
+    query: &str,
+    items: impl Iterator<Item = T>,
+    key: impl Fn(&T) -> &str,
+    limit: usize,
+    tie: impl Fn(&T, &T) -> std::cmp::Ordering,
 ) -> Vec<(u32, T)> {
     if query.is_empty() {
         return items.take(limit).map(|t| (0, t)).collect();
@@ -1107,7 +1126,7 @@ pub fn rank_by<T>(
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
-    let mut scored: Vec<(u32, usize, T)> = items
+    let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
@@ -1122,24 +1141,25 @@ pub fn rank_by<T>(
             } else {
                 0
             };
-            Some(((s + bonus).saturating_sub(k.len() as u32), i, t))
+            let score = (s + bonus).saturating_sub(k.len() as u32);
+            let other_case = !k.starts_with(query);
+            Some((score, other_case, i, t))
         })
         .collect();
     // a full order, so the same query always gives the same list; of equal scores first the names
-    // written as the query is (`move` before `Move`)
-    let order = |a: &(u32, usize, T), b: &(u32, usize, T)| {
-        let other_case = |t: &(u32, usize, T)| !key(&t.2).starts_with(query);
+    // written as the query is (`move` before `Move`), then as the caller gives them
+    let order = |a: &(u32, bool, usize, T), b: &(u32, bool, usize, T)| {
         (b.0.cmp(&a.0))
-            .then_with(|| other_case(a).cmp(&other_case(b)))
-            .then_with(|| key(&a.2).cmp(key(&b.2)))
             .then(a.1.cmp(&b.1))
+            .then_with(|| tie(&a.3, &b.3))
+            .then(a.2.cmp(&b.2))
     };
     if scored.len() > limit {
         scored.select_nth_unstable_by(limit, order);
         scored.truncate(limit);
     }
     scored.sort_unstable_by(order);
-    scored.into_iter().map(|(s, _, t)| (s, t)).collect()
+    scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
 #[cfg(test)]
@@ -1177,6 +1197,15 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn equal_hits_stay_in_the_order_given_and_names_of_a_map_are_sorted() {
+        let names = ["Zed.kt", "Abc.kt", "Mid.kt"];
+        let found = rank_by("kt", names.iter(), |n| n, 2);
+        assert_eq!(found.iter().map(|f| *f.1).collect::<Vec<_>>(), names[..2], "newest first");
+        let found = rank_names("kt", names.into_iter(), 2);
+        assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), ["Abc.kt", "Mid.kt"]);
     }
 
     #[test]
