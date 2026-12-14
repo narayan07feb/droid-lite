@@ -629,12 +629,6 @@ impl Index {
             .collect()
     }
 
-    pub fn decls(&self) -> impl Iterator<Item = (&PathBuf, &FileSyms, &Decl)> {
-        self.files
-            .iter()
-            .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
-    }
-
     /// Declarations named exactly `name`, without scanning the whole project.
     pub fn named<'a>(
         &'a self,
