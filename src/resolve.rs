@@ -421,9 +421,9 @@ impl FileInfo {
         j
     }
 
-    /// Whether token `i` ends the `++` or `--` after a value (`val id = next++`).
+    /// Whether token `i` ends the `++`, `--` or `!!` after a value (`val id = next++`).
     fn postfix(&self, i: usize) -> bool {
-        matches!(self.t(i), "+" | "-")
+        matches!(self.t(i), "+" | "-" | "!")
             && i > 1
             && self.t(i - 1) == self.t(i)
             && self.end(i - 1) == self.start(i)
@@ -433,11 +433,23 @@ impl FileInfo {
     /// Whether a value can end at token `i` (not at an operator, `else` or `if (…)`).
     fn ends_value(&self, i: usize) -> bool {
         let of_if = || self.pair(i).is_some_and(|o| o > 0 && self.t(o - 1) == "if");
-        // (the `to` of `a to`, the `in` of `x in`: the value goes on)
-        let infix = || i > 0 && !self.newline_before(i) && self.ends_value(i - 1);
+        // (the `to` of `a to`, the `in` of `x in`: the value goes on; not the `x` of `return x`)
+        let infix = || {
+            i > 0
+                && !self.newline_before(i)
+                && self.t(i - 1) != "return"
+                && self.kind(i - 1) != Some(Tok::Annotation)
+                && self.ends_value(i - 1)
+        };
+        // the `>` of `List<T>`, not of `a > b` or `->`
+        let generic = || i > 0 && self.end(i - 1) == self.start(i) && !self.arrow(i - 1);
         self.ident(i) && !infix()
-            || matches!(self.kind(i), Some(Tok::Str | Tok::Num))
-            || matches!(self.t(i), "]" | "}" | "!" | "this" | "null" | "true" | "false")
+            // (an annotation is the `@Page` of `this@Page` here)
+            || matches!(self.kind(i), Some(Tok::Str | Tok::Num | Tok::Annotation))
+            || matches!(self.t(i), "]" | "}" | "this" | "super" | "null" | "true" | "false")
+            // `as T?`, `T::class`, `a ?: continue`
+            || matches!(self.t(i), "?" | "class" | "return" | "break" | "continue")
+            || self.t(i) == ">" && generic()
             || self.t(i) == ")" && !of_if()
             || self.postfix(i)
     }
@@ -6666,6 +6678,21 @@ class Page(val n: Int)
         assert_eq!(value(&f, "sum"), "1 +\n        (n)");
         assert_eq!(value(&f, "pick"), "if (n > 0)\n        (n) else (n + 1)");
         assert_eq!(value(&f, "pair"), "1 to\n        (tap)", "an infix function goes on");
+        // the next line starts with a bracket: a statement of its own, or still the value
+        let ends = [
+            "a", "a.b()", "a[0]", "a { }", "a!!", "a++", "!a", "1", "\"s $a\"", "this", "this@P", "null",
+            "a as T?", "a as List<T>", "a as List<*>", "T::class", "a > b", "a ?: continue", "a ?: return",
+            "a ?: return b", "a ?: return@f b", "if (a) b else c", "a to b", "a as T", "super.a",
+        ];
+        let goes_on = [
+            "a to", "a!! to", "a in", "a >", "a ||", "a ?:", "a +", "a -", "a *", "if (a)", "if (a) b else",
+        ];
+        for (v, whole) in ends.map(|v| (v, false)).into_iter().chain(goes_on.map(|v| (v, true))) {
+            let text = format!("fun f() {{\n    val x = {v}\n    (x).go()\n}}\n");
+            let f = FileInfo::new(Path::new("/p/V.kt"), Arc::from(text));
+            let want = if whole { format!("{v}\n    (x).go()") } else { v.to_string() };
+            assert_eq!(value(&f, "x"), want);
+        }
         let java = "class J {\n  int m(int a) {\n    int s = (int)\n      (a + 1);\n    return s;\n  }\n}\n";
         let java = FileInfo::new(Path::new("/p/J.java"), Arc::from(java));
         assert_eq!(value(&java, "s"), "(int)\n      (a + 1)", "a Java cast goes on");
