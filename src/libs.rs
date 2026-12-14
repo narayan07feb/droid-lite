@@ -154,16 +154,22 @@ pub fn direct_deps(root: &Path, scripts: &[PathBuf]) -> Vec<(String, String, Opt
     out
 }
 
+type VersionKey = (Vec<u64>, bool, (String, Vec<u64>));
+
 /// Version strings compared by their numbers (1.10 > 1.9); a release beats its pre-releases
-/// (1.10.0 > 1.10.0-alpha01).
-fn version_key(v: &str) -> (Vec<u64>, bool) {
-    let (main, pre) = v.split_once('-').map_or((v, false), |(m, _)| (m, true));
+/// (1.10.0 > 1.10.0-alpha01), and those compare by stage and numbers (alpha.9 < alpha.14 < beta01 < RC).
+/// `-android` and `-jre` (Guava) are two builds of one version: equal.
+fn version_key(v: &str) -> VersionKey {
+    let (main, pre) = v.split_once('-').unwrap_or((v, ""));
+    let stage: String = pre.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_lowercase();
+    let numbers = pre.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
     (
         main.split('.')
             .take(4)
             .map(|s| s.parse().unwrap_or(0))
             .collect(),
-        !pre,
+        pre.is_empty(),
+        if matches!(stage.as_str(), "android" | "jre") { Default::default() } else { (stage, numbers) },
     )
 }
 
@@ -172,48 +178,49 @@ struct Artifact {
     files: Vec<PathBuf>,
 }
 
-/// The files of one version of `group:name`: the wanted version when cached, else the newest.
+/// The cached versions of `group:name`, the best for `asked` first: that version, then those above it
+/// from the lowest (a later, higher ask that is cached then still counts), then the older ones from the
+/// newest. No version, `1.+`, a range or a commit has no place in that order: the newest first.
+fn cached_versions(cache: &Path, group: &str, name: &str, asked: Option<&str>) -> Vec<String> {
+    let mut versions: Vec<String> = std::fs::read_dir(cache.join(group).join(name))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    versions.sort_by_key(|v| version_key(v));
+    let plain = |v: &&str| v.split('-').next().is_some_and(|m| m.split('.').all(|n| n.parse::<u64>().is_ok()));
+    let older = asked.filter(plain).map(version_key).map_or(versions.len(), |a| versions.partition_point(|v| version_key(v) < a));
+    versions[..older].reverse();
+    versions.rotate_left(older);
+    versions.sort_by_key(|v| Some(v.as_str()) != asked);
+    versions
+}
+
+fn files_of(cache: &Path, group: &str, name: &str, version: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(cache.join(group).join(name).join(version))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .flat_map(|h| std::fs::read_dir(h.path()).into_iter().flatten().filter_map(Result::ok).map(|f| f.path()))
+        .collect()
+}
+
+/// The files of the best cached version of `group:name` for `version`.
 fn version_files(
     cache: &Path,
     group: &str,
     name: &str,
     version: Option<&str>,
 ) -> Option<(String, Vec<PathBuf>)> {
-    let dir = cache.join(group).join(name);
-    let mut versions: Vec<String> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    versions.sort_by_key(|v| version_key(v));
-    let files_of = |v: &str| -> Vec<PathBuf> {
-        std::fs::read_dir(dir.join(v))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .flat_map(|h| {
-                std::fs::read_dir(h.path())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .map(|f| f.path())
-            })
-            .collect()
-    };
-    let chosen = version
-        .filter(|v| versions.iter().any(|x| x == v))
-        .map(String::from)
-        .or_else(|| versions.last().cloned())?;
-    Some((format!("{group}:{name}:{chosen}"), files_of(&chosen)))
+    let chosen = cached_versions(cache, group, name, version).into_iter().next()?;
+    Some((format!("{group}:{name}:{chosen}"), files_of(cache, group, name, &chosen)))
 }
 
-/// The newest cached version of `group:name` that has code (a jar or an aar).
-fn newest_with_code(cache: &Path, group: &str, name: &str) -> Option<(String, Vec<PathBuf>)> {
-    let dir = cache.join(group).join(name);
-    let mut versions: Vec<String> = std::fs::read_dir(&dir).ok()?.filter_map(Result::ok).filter_map(|e| e.file_name().into_string().ok()).collect();
-    versions.sort_by_key(|v| version_key(v));
-    versions.iter().rev().find_map(|v| {
-        let files = version_files(cache, group, name, Some(v))?.1;
+/// The best cached version of `group:name` for `version` that has code (a jar or an aar).
+fn version_with_code(cache: &Path, group: &str, name: &str, version: Option<&str>) -> Option<(String, Vec<PathBuf>)> {
+    cached_versions(cache, group, name, version).into_iter().find_map(|v| {
+        let files = files_of(cache, group, name, &v);
         has_code(&files).then(|| (format!("{group}:{name}:{v}"), files))
     })
 }
@@ -248,8 +255,8 @@ fn find_artifact(cache: &Path, group: &str, name: &str, version: Option<&str>) -
         }
         (None, Some((id, files))) => Some(Artifact { id, files }),
         // no code in the wanted version nor a -android/-jvm variant (Gradle resolved this version but
-        // used another one): the newest cached version with code, so the library is not lost
-        (Some((id, files)), None) => match newest_with_code(cache, group, name) {
+        // used another one): the best cached version with code, so the library is not lost
+        (Some((id, files)), None) => match version_with_code(cache, group, name, version) {
             Some((id, code)) => Some(Artifact { id, files: code }),
             None => Some(Artifact { id, files }),
         },
@@ -307,7 +314,10 @@ fn pom_deps(pom: &str) -> Vec<(String, String, Option<String>)> {
             {
                 return None;
             }
-            let v = tag(b, "version").filter(|v| !v.contains("${") && !v.starts_with('['));
+            // `[1.2]` is exactly 1.2 (AndroidX pins the libraries of one group so); a range says no version
+            let v = tag(b, "version")
+                .map(|v| v.strip_prefix('[').and_then(|r| r.strip_suffix(']')).map_or(v.clone(), String::from))
+                .filter(|v| !v.contains(['$', '[', '(', ',']));
             Some((tag(b, "groupId")?, tag(b, "artifactId")?, v))
         })
         .collect()
@@ -424,22 +434,22 @@ pub fn closure_archives(coords: Vec<(String, String, Option<String>)>) -> Vec<Pa
 fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> Vec<Artifact> {
     let cache = gradle_home().join("caches/modules-2/files-2.1");
     let mut queue: VecDeque<(String, String, Option<String>)> = start.into();
-    let mut seen = HashSet::new();
-    let mut arts: Vec<(String, String, Artifact)> = Vec::new();
-    // every version asked for, per group:name: Gradle keeps the highest, and so do we (the first one
-    // met could be older than what another library needs, e.g. androidx.collection for Compose)
-    let mut wanted: HashMap<String, String> = HashMap::new();
+    let mut arts: Vec<Artifact> = Vec::new();
+    // per group:name its place in `arts` (none: not in the cache) and the highest version asked for or
+    // found. Gradle keeps the highest, and so do we, with what that version depends on (the first one
+    // met could be older than what another library needs, e.g. androidx.activity for activity-compose). A
+    // version only goes up, so a circle of dependencies ends too.
+    let mut best: HashMap<String, (Option<usize>, VersionKey)> = HashMap::new();
     while let Some((g, a, v)) = queue.pop_front() {
         let ga = format!("{g}:{a}");
-        if let Some(v) = &v
-            && wanted.get(&ga).is_none_or(|w| version_key(v) > version_key(w))
-        {
-            wanted.insert(ga.clone(), v.clone());
-        }
-        if arts.len() >= limit || !seen.insert(ga) {
-            continue;
-        }
+        let asked = v.as_deref().map(version_key);
+        let place = match best.get(&ga) {
+            Some((Some(i), had)) if asked.as_ref() > Some(had) => Some(*i),
+            None if arts.len() < limit => None,
+            _ => continue,
+        };
         let Some(art) = find_artifact(&cache, &g, &a, v.as_deref()) else {
+            best.entry(ga).or_default();
             continue;
         };
         for f in &art.files {
@@ -455,20 +465,15 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
                 queue.extend(module_android_deps(&m));
             }
         }
-        arts.push((g, a, art));
+        let found = version_key(art.id.rsplit(':').next().unwrap_or(""));
+        let had = asked.unwrap_or_default().max(found);
+        best.insert(ga, (Some(place.unwrap_or(arts.len())), had));
+        match place {
+            Some(i) => arts[i] = art,
+            None => arts.push(art),
+        }
     }
-    arts.into_iter()
-        .map(|(g, a, art)| {
-            let best = wanted.get(&format!("{g}:{a}"));
-            let first = art.id.rsplit(':').next().unwrap_or("").to_string();
-            match best {
-                Some(b) if version_key(b) > version_key(&first) => {
-                    find_artifact(&cache, &g, &a, Some(b)).unwrap_or(art)
-                }
-                _ => art,
-            }
-        })
-        .collect()
+    arts
 }
 
 /// Reads every artifact on all cores, each from the disk cache when it has one.
@@ -888,6 +893,72 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
+    /// The class files for `direct` (`name:version` of group `demo.v`), from a Gradle cache with a
+    /// pom and a jar (`name:version*`: no jar) for each of `cached`, the dependencies in its pom.
+    fn archives_of(test: &str, direct: &[&str], cached: &[(&str, &[&str])]) -> Vec<String> {
+        let home = std::env::temp_dir().join(format!("droid-lite-gradle-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for (lib, deps) in cached {
+            let (name, version) = lib.trim_end_matches('*').split_once(':').unwrap();
+            let d = home.join("caches/modules-2/files-2.1/demo.v").join(name).join(version).join("h");
+            std::fs::create_dir_all(&d).unwrap();
+            let deps: String = deps
+                .iter()
+                .map(|d| d.split_once(':').unwrap())
+                .map(|(n, v)| format!("<dependency><groupId>demo.v</groupId><artifactId>{n}</artifactId><version>{v}</version></dependency>"))
+                .collect();
+            std::fs::write(d.join(format!("{name}-{version}.pom")), format!("<project>{deps}</project>")).unwrap();
+            if !lib.ends_with('*') {
+                std::fs::write(d.join(format!("{name}-{version}.jar")), "jar").unwrap();
+            }
+        }
+        let root = home.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("build.gradle.kts");
+        std::fs::write(&script, direct.iter().map(|d| format!("api(\"demo.v:{d}\")\n")).collect::<String>()).unwrap();
+        let _guard = crate::app::test_lock();
+        // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
+        unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+        let found = class_archives(&root, &[script]);
+        unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+        std::fs::remove_dir_all(&home).ok();
+        let mut names: Vec<String> = found.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_higher_version_brings_its_own_dependencies() {
+        for (test, pinned) in [("higher", "b:2.0"), ("pinned", "b:[2.0]")] {
+            let cached: [(&str, &[&str]); 6] =
+                [("a:1.0", &["b:1.0"]), ("a:2.0", &[pinned, "new:1.0"]), ("b:1.0", &[]), ("b:2.0", &[]), ("new:1.0", &[]), ("c:1.0", &["a:2.0"])];
+            assert_eq!(archives_of(test, &["a:1.0", "c:1.0"], &cached), ["a-2.0.jar", "b-2.0.jar", "c-1.0.jar", "new-1.0.jar"]);
+        }
+    }
+
+    /// `b:1.5` is not cached, or only its pom: not the newest `b:3.0` (another project's), but the next
+    /// one, `b:2.0`.
+    #[test]
+    fn a_version_that_is_not_cached_gives_the_next_higher_one() {
+        let cached: [(&str, &[&str]); 6] =
+            [("b:1.5*", &[]), ("b:1.0", &[]), ("b:2.0", &[]), ("b:3.0", &[]), ("c:1.0", &["b:1.5"]), ("d:1.0", &["b:2.0"])];
+        for cached in [&cached[..], &cached[1..]] {
+            assert_eq!(archives_of("next", &["b:1.0", "c:1.0", "d:1.0"], cached), ["b-2.0.jar", "c-1.0.jar", "d-1.0.jar"]);
+            assert_eq!(archives_of("next-only", &["b:1.0", "c:1.0"], cached), ["b-2.0.jar", "c-1.0.jar"]);
+        }
+        for open in ["b:1.+", "b:+", "b:latest.release", "b:[1.0,2.5)", "b:4f2a9c1"] {
+            assert_eq!(archives_of("open", &[open], &cached), ["b-3.0.jar"], "{open}: the newest, as it says no version");
+        }
+    }
+
+    /// `a` and `b` need each other, higher each time, and at the end in versions that are not cached.
+    #[test]
+    fn a_circle_of_dependencies_ends_at_the_highest_versions() {
+        let cached: [(&str, &[&str]); 4] =
+            [("a:1.0", &["b:1.0"]), ("b:1.0", &["a:2.0"]), ("a:2.0", &["b:2.0", "b:9.0"]), ("b:2.0", &["a:9.0", "gone:1.0"])];
+        assert_eq!(archives_of("circle", &["a:1.0"], &cached), ["a-2.0.jar", "b-2.0.jar"]);
+    }
+
     #[test]
     fn indexes_dependencies_from_the_gradle_cache() {
         let home = std::env::temp_dir().join(format!("droid-lite-gradle-{}", std::process::id()));
@@ -1054,12 +1125,18 @@ pub(crate) mod tests {
 
     #[test]
     fn versions_and_poms() {
-        let mut v = vec!["1.9.0", "1.10.0", "1.10.0-alpha01", "1.2"];
+        let mut v = vec!["1.9.0", "1.10.0", "1.10.0-RC2", "1.10.0-RC", "1.10.0-beta01", "1.10.0-alpha.14", "1.10.0-alpha.9", "1.2"];
         v.sort_by_key(|x| version_key(x));
-        assert_eq!(v, vec!["1.2", "1.9.0", "1.10.0-alpha01", "1.10.0"]);
+        assert_eq!(v, vec!["1.2", "1.9.0", "1.10.0-alpha.9", "1.10.0-alpha.14", "1.10.0-beta01", "1.10.0-RC", "1.10.0-RC2", "1.10.0"]);
+        assert!(version_key("1.9.0-1.0.9") < version_key("1.9.0-1.0.13"), "KSP");
+        assert_eq!(version_key("33.0.0-android"), version_key("33.0.0-jre"));
         let deps = pom_deps(
             "<dependency><groupId>a</groupId><artifactId>b</artifactId><version>${x}</version></dependency><dependency><groupId>c</groupId><artifactId>d</artifactId><optional>true</optional></dependency>",
         );
         assert_eq!(deps, vec![("a".to_string(), "b".to_string(), None)]);
+        for (version, read) in [("[1.12.0]", Some("1.12.0")), ("1.2", Some("1.2")), ("[1.0,2.0]", None), ("[1.0,2.0)", None), ("[1.0,)", None), ("(,1.0]", None)] {
+            let pom = format!("<dependency><groupId>a</groupId><artifactId>b</artifactId><version>{version}</version></dependency>");
+            assert_eq!(pom_deps(&pom)[0].2.as_deref(), read, "{version}");
+        }
     }
 }
