@@ -1346,6 +1346,12 @@ pub struct Cache {
     /// The name a `::` reference is being resolved for: a method of that name wins over a
     /// getter of that property name ([`Resolver::member_of`]).
     reference: RefCell<Option<String>>,
+    /// Find usages asks about a name again as if a lambda whose receiver is not known (a library's
+    /// `head { }`, `x.apply { }` on an unknown `x`) had none ([`Resolver::use_in_any_lambda`]).
+    any_lambda: std::cell::Cell<bool>,
+    /// The `types` and `lambdas` of those second answers, never mixed with the sure ones.
+    any_types: RefCell<HashMap<(PathBuf, usize), Option<Ty>>>,
+    any_lambdas: RefCell<HashMap<(PathBuf, usize), LambdaReceiver>>,
     /// How many names were resolved (tests count the work).
     #[cfg(test)]
     resolved: std::cell::Cell<usize>,
@@ -1361,6 +1367,8 @@ impl Cache {
     pub fn forget_types(&self) {
         self.types.borrow_mut().clear();
         self.lambdas.borrow_mut().clear();
+        self.any_types.borrow_mut().clear();
+        self.any_lambdas.borrow_mut().clear();
     }
 }
 
@@ -3855,7 +3863,7 @@ impl<'a> Resolver<'a> {
         // in a library DSL lambda a name may be its receiver's member, which kotlinc picks
         // before the class's, an outer receiver's and a top-level one: unresolved beats wrong.
         // A type in a type position (`x: T`, `as T`, `List<T>`) is never a member.
-        let class_calls = unknown.is_none() || type_position(f, i);
+        let class_calls = unknown.is_none() || type_position(f, i) || self.c.any_lambda.get();
         for (k, t) in receivers.iter().enumerate() {
             // a member of a library receiver (`append` in `buildString { }`); one on `Modifier`
             // (`weight` in `Row { }`) needs a `Modifier` before it: a bare call is not it
@@ -4358,6 +4366,26 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
+    /// [`Resolver::resolve`] for Find usages: a name with no answer because a lambda whose
+    /// receiver is not known is around it (`head { title("Hi") }`) is listed for the project
+    /// declaration it would mean without that lambda: shown, never edited (Rename does not ask
+    /// here). A jump has no answer there.
+    fn use_in_any_lambda(&self, f: &FileInfo, at: usize) -> Res {
+        let sure = self.resolve(f, at);
+        if !matches!(sure, Res::None) {
+            return sure;
+        }
+        let switch = |on| {
+            self.c.any_lambda.set(on);
+            self.c.types.swap(&self.c.any_types);
+            self.c.lambdas.swap(&self.c.any_lambdas);
+        };
+        switch(true);
+        let r = self.resolve(f, at);
+        switch(false);
+        r
+    }
+
     /// [`Resolver::usages_in`] with how each use touches a property or accessor target (read,
     /// write or both; `None` for other targets).
     pub fn usages_with_access(
@@ -4423,7 +4451,7 @@ impl<'a> Resolver<'a> {
                 {
                     continue;
                 }
-                let res = if read { self.resolve(&f, r.start) } else { Res::None };
+                let res = if read { self.use_in_any_lambda(&f, r.start) } else { Res::None };
                 let tok = f.tok_at(r.start);
                 for (ti, t, owner) in &named {
                     let means = match (&res, owner) {
@@ -4473,6 +4501,7 @@ impl<'a> Resolver<'a> {
     pub fn changed(&self, p: &Path) {
         self.c.files.borrow_mut().remove(p);
         self.c.types.borrow_mut().retain(|(q, _), _| q != p);
+        self.c.any_types.borrow_mut().retain(|(q, _), _| q != p);
     }
 
     /// The simple type name of parameter `i` of a declaration (`Lazy<Repo>` is `Repo`).
@@ -7425,6 +7454,37 @@ fun f(state: State, other: State) {
             "/p/G.kt:12",
             "outside the lambda"
         );
+    }
+
+    /// Find usages lists a call in a library lambda whose receiver is not known when the name
+    /// would mean the target without the lambda; a jump from it has no answer, asked before or
+    /// after. A known receiver's own member is never listed.
+    #[test]
+    fn find_usages_lists_a_call_in_an_unknown_library_lambda_and_a_jump_does_not_take_it() {
+        let src = "package a\nclass Page {\n    fun title(s: String) {}\n    fun append(s: String) {}\n    val id = \"\"\n    fun a() = head { title(\"Hi\") }\n    fun b() = head { top(id) }\n    fun c() = buildString { append(\"x\") }\n    fun d() = append(\"y\")\n    fun e() = head { val kept = make()\n        show(kept)\n        kept.go() }\n    fun show(s: String) {}\n    fun show(m: Made) {}\n}\nfun top(s: String) {}\nclass Made {\n    fun go() {}\n}\nfun make() = Made()\nclass Part {\n    fun note() {}\n}\nfun part(b: Part.() -> Unit) {}\nfun f() = head { part { note() } }\n";
+        let (i, t) = project(&[("/p/L.kt", src)]);
+        let all = ["/p/L.kt"];
+        let jumps = |r: &Resolver| {
+            [("title", 2), ("top", 1), ("id", 2), ("make", 1), ("go", 1), ("note", 2)]
+                .map(|(n, k)| at(r, "/p/L.kt", n, k))
+        };
+        let uses = |r: &Resolver| {
+            [("title", 3), ("append", 4), ("id", 5), ("top", 16), ("make", 20), ("note", 22)]
+                .map(|(n, line)| usages_of(r, "/p/L.kt", n, line, &all))
+        };
+        let listed = [6, 9, 7, 7, 10, 25].map(|line| vec![format!("/p/L.kt:{line}")]);
+        let first = Resolver::new(&i, &t);
+        let before = jumps(&first);
+        // `go` is the one member of that name, and the file names its class
+        let sure = ["-", "-", "-", "-", "/p/L.kt:18", "-"];
+        assert_eq!(before, sure, "a jump takes no library lambda's name");
+        assert_eq!(uses(&first), listed, "after the jumps");
+        let second = Resolver::new(&i, &t);
+        assert_eq!(uses(&second), listed, "before the jumps");
+        // which `show` it is comes from the type of `kept`, made in that lambda too
+        assert_eq!(usages_of(&second, "/p/L.kt", "show", 14, &all), ["/p/L.kt:11"]);
+        assert!(usages_of(&second, "/p/L.kt", "show", 13, &all).is_empty());
+        assert_eq!(jumps(&second), before, "the search changes no jump");
     }
 
     /// kotlinc 2.x on:
