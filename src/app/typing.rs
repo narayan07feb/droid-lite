@@ -151,7 +151,7 @@ impl App {
                         else {
                             continue;
                         };
-                        for r in crate::refactor::occurrences(&text, &w) {
+                        for r in crate::refactor::occurrences_in(f, &text, &w) {
                             found.push(found_line(f, &text, r.start));
                         }
                     }

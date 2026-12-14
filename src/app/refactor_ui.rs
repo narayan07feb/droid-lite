@@ -192,7 +192,7 @@ impl App {
                         .get(&path)
                         .cloned()
                         .or_else(|| std::fs::read_to_string(&path).ok())?;
-                    let hits = refactor::occurrences(&text, &o);
+                    let hits = refactor::occurrences_in(&path, &text, &o);
                     let syms =
                         (target.is_some() && !hits.is_empty()).then(|| crate::kotlin::scan(&text));
                     let edits: Vec<EditLine> = hits

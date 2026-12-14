@@ -176,27 +176,94 @@ fn skip_quoted(b: &[u8], start: usize) -> usize {
             b'\n' => return i,
             c if c == quote => return i + 1,
             b'$' if quote == b'"' && b.get(i + 1) == Some(&b'{') => {
-                let mut depth = 0;
-                while i < b.len() {
-                    match b[i] {
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        b'"' => i = skip_quoted(b, i) - 1,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                i += 1;
+                i = template_end(b, i + 1) + 1;
             }
             _ => i += 1,
         }
     }
     b.len()
+}
+
+/// The `}` that closes the template whose `{` is at `i` (the end of the text when none does).
+fn template_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'"' => i = skip_quoted(b, i) - 1,
+            // a brace or a quote in a char literal, up to `'\u007D'` (not the `'` of a word)
+            b'\'' => {
+                let end = skip_quoted(b, i);
+                if (3..=8).contains(&(end - i)) && b[end - 1] == b'\'' {
+                    i = end - 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// [`lex`] for Kotlin code that looks for names: a string with templates is its fixed pieces, each
+/// a `Str` token, with the tokens of the code in `$name` and `${…}` between them (the pieces hold
+/// the `$`, `{` and `}`).
+pub fn lex_names(src: &str) -> Vec<Token> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    for t in lex(src) {
+        if t.kind != Tok::Str || b[t.range.start] != b'"' {
+            out.push(t);
+            continue;
+        }
+        let raw = b[t.range.start..].starts_with(b"\"\"\"");
+        let mut from = t.range.start;
+        let mut i = from + if raw { 3 } else { 1 };
+        while i + 1 < t.range.end {
+            let (code, next) = match (b[i], b[i + 1]) {
+                (b'\\', _) if !raw => {
+                    i += 2;
+                    continue;
+                }
+                (b'$', b'{') => {
+                    let end = template_end(b, i + 1).min(t.range.end);
+                    (i + 2..end.max(i + 2), end)
+                }
+                (b'$', _) if src[i + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+                    let name = &src[i + 1..t.range.end];
+                    let end = i + 1 + name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len());
+                    (i + 1..end, end)
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            out.push(Token {
+                kind: Tok::Str,
+                range: from..code.start,
+            });
+            out.extend(lex_names(&src[code.clone()]).into_iter().map(|t| Token {
+                kind: t.kind,
+                range: t.range.start + code.start..t.range.end + code.start,
+            }));
+            from = next;
+            i = next;
+        }
+        if from < t.range.end {
+            out.push(Token {
+                kind: Tok::Str,
+                range: from..t.range.end,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -208,6 +275,30 @@ mod tests {
             .into_iter()
             .map(|t| (t.kind, &src[t.range]))
             .collect()
+    }
+
+    #[test]
+    fn names_in_string_templates_are_tokens() {
+        let names = |src: &str| -> Vec<String> {
+            let mut end = 0;
+            let toks = lex_names(src);
+            for t in &toks {
+                assert!(t.range.start >= end && t.range.end <= src.len(), "{src}: {toks:?}");
+                end = t.range.end;
+            }
+            let idents = toks.iter().filter(|t| t.kind == Tok::Ident);
+            idents.map(|t| src[t.range.clone()].to_string()).collect()
+        };
+        assert_eq!(names(r#""a $user b ${x.name} c""#), ["user", "x", "name"]);
+        assert_eq!(names(r#""${list.map { "${it.id}" }}!""#), ["list", "map", "it", "id"]);
+        assert_eq!(names("\"\"\"$a\n${b(\"}\")} \\$c\"\"\""), ["a", "b", "c"]);
+        assert_eq!(names(r#""\$no $5 ${} $" + yes"#), ["yes"]);
+        assert_eq!(names("'$' + \"${near"), ["near"]);
+        assert_eq!(names("\"$count… $größe€ $_x\""), ["count", "größe", "_x"]);
+        assert_eq!(names(r#""${a { it == '}' }} ${b('"', '\'', '\u007D')} $c""#), ["a", "it", "b", "c"]);
+        // the text around the code stays a string from its first piece to its last
+        let ends = lex_names(r#""${a}""#);
+        assert_eq!((ends[0].kind, ends[2].kind, ends.len()), (Tok::Str, Tok::Str, 3));
     }
 
     #[test]

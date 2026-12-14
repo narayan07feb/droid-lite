@@ -16,7 +16,7 @@ use crate::accessors::{
 };
 use crate::index::Index;
 use crate::kotlin::{Decl, FileSyms, Kind, scan_file};
-use crate::lexer::{Tok, Token, lex};
+use crate::lexer::{Tok, Token, lex, lex_names};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -141,14 +141,35 @@ const NONE: u32 = u32::MAX;
 impl FileInfo {
     pub fn new(path: &Path, text: Arc<str>) -> FileInfo {
         let syms = scan_file(path, &text);
-        let toks: Vec<Token> = lex(&text)
+        let java = path.extension().is_some_and(|e| e == "java");
+        let toks: Vec<Token> = if java { lex(&text) } else { lex_names(&text) }
             .into_iter()
             .filter(|t| t.kind != Tok::Comment)
             .collect();
         let mut pairs = vec![NONE; toks.len()];
         let mut stack = Vec::new();
+        // a string with templates: its first piece pairs with its last, so a walk over an
+        // expression steps over the code in it
+        let mut strings = Vec::new();
+        let piece = |i: usize, end: &str| toks[i].kind == Tok::Str && text[toks[i].range.clone()].ends_with(end);
         for (i, t) in toks.iter().enumerate() {
-            match &text[t.range.clone()] {
+            let s = &text[t.range.clone()];
+            if t.kind == Tok::Str && !java {
+                let on = s.starts_with('}') || i > 1 && piece(i - 2, "$") && toks[i - 1].range.end == t.range.start;
+                let more = piece(i, "$") || piece(i, "${");
+                if !on && more {
+                    strings.push((i, stack.len()));
+                } else if on
+                    && !more
+                    && let Some((o, open)) = strings.pop()
+                {
+                    pairs[o] = i as u32;
+                    pairs[i] = o as u32;
+                    stack.truncate(open); // a bracket left open in the string ends with it
+                }
+                continue;
+            }
+            match s {
                 "(" | "[" | "{" => stack.push(i),
                 ")" | "]" | "}" => {
                     if let Some(o) = stack.pop() {
@@ -159,7 +180,6 @@ impl FileInfo {
                 _ => {}
             }
         }
-        let java = path.extension().is_some_and(|e| e == "java");
         let jvm_names = text.contains("JvmName");
         let mut f = FileInfo {
             path: path.to_path_buf(),
@@ -211,6 +231,10 @@ impl FileInfo {
             .get(i)
             .filter(|&&p| p != NONE)
             .map(|&p| p as usize)
+    }
+    /// The other end of the string with templates that token `i` is the first or last piece of.
+    fn string_pair(&self, i: usize) -> Option<usize> {
+        self.pair(i).filter(|_| self.kind(i) == Some(Tok::Str))
     }
     /// The token that starts at byte `at`.
     pub fn tok_at(&self, at: usize) -> Option<usize> {
@@ -386,7 +410,7 @@ impl FileInfo {
             {
                 return j;
             }
-            j += 1;
+            j = self.string_pair(j).filter(|&p| p > j).unwrap_or(j) + 1;
         }
         j
     }
@@ -3097,7 +3121,10 @@ impl<'a> Resolver<'a> {
         }
         // `x as T`
         let mut depth = 0;
-        for k in (a..b).rev() {
+        let mut k = b;
+        while k > a {
+            k -= 1;
+            k = f.string_pair(k).filter(|o| (a..k).contains(o)).unwrap_or(k);
             match f.t(k) {
                 ")" | "]" | "}" => depth += 1,
                 "(" | "[" | "{" => depth -= 1,
@@ -3769,6 +3796,12 @@ impl<'a> Resolver<'a> {
                 return None;
             }
             k -= 1;
+            if let Some(o) = f.string_pair(k) {
+                if o > k {
+                    return None; // `i` is in a template of this string
+                }
+                k = o;
+            }
             match f.t(k) {
                 ")" | "]" | "}" => depth += 1,
                 "[" | "{" => {
@@ -4802,6 +4835,7 @@ impl FileInfo {
                     || matches!(self.t(p), "this" | "super")
                     || matches!(self.kind(p), Some(Tok::Str | Tok::Num)) =>
                 {
+                    let p = self.string_pair(p).filter(|&o| o < p).unwrap_or(p);
                     k = p;
                     if p == 0 || !matches!(self.t(p - 1), "." | "?") {
                         if p > 0 && self.t(p - 1) == "." {
@@ -5550,7 +5584,7 @@ fn is_comparison(f: &FileInfo, s: usize, e: usize) -> bool {
             "=" | "!" if f.t(k + 1) == "=" => return true,
             _ => {}
         }
-        k += 1;
+        k = f.string_pair(k).filter(|&p| p > k).unwrap_or(k) + 1;
     }
     false
 }
@@ -5640,7 +5674,7 @@ fn split_args_tokens(f: &FileInfo, open: usize) -> Vec<(usize, usize)> {
             }
             _ => {}
         }
-        k += 1;
+        k = f.string_pair(k).filter(|&p| p > k).unwrap_or(k) + 1;
     }
     if s < close {
         out.push((s, close));
@@ -6324,6 +6358,61 @@ mod tests {
         assert_eq!(num_type("0b101", false), "Int");
         assert_eq!(num_type("0xFF000000", true), "Int", "a Java color is an int");
         assert_eq!(num_type("0xFF000000L", true), "Long");
+    }
+
+    #[test]
+    fn a_name_in_a_string_template_is_a_use() {
+        let (i, t) = project(&[
+            ("/p/Seat.kt", "package a\nclass Seat(val name: String)\n"),
+            (
+                "/p/U.kt",
+                "package a\nfun show(text: String) = 1\nfun show(n: Int) = 2\nfun f(seat: Seat, n: Int) {\n    println(\"Hi ${seat.name}, $n \\$n\")\n    show(\"$n\")\n    \"${seat.name}\".also { show(it) }\n}\n",
+            ),
+            (
+                "/p/J.java",
+                "package a;\nclass J {\n    String m(Seat seat) { return \"${seat.name}\"; }\n}\n",
+            ),
+        ]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(at(&r, "/p/U.kt", "seat", 2), "local");
+        assert_eq!(at(&r, "/p/U.kt", "name", 1), "/p/Seat.kt:2");
+        assert_eq!(at(&r, "/p/U.kt", "n", 3), "local");
+        assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a template is a String");
+        let uses = usages_of(&r, "/p/Seat.kt", "name", 2, &["/p/U.kt", "/p/J.java"]);
+        assert_eq!(uses, ["/p/U.kt:5", "/p/U.kt:7"], "Java has no templates");
+    }
+
+    #[test]
+    fn brackets_in_a_string_do_not_move_the_ones_after_it() {
+        for value in ["\"${s.count { it == '}' }}\"", "\"${s.count { it == '{' }}\"", "\"${s.get(}\""] {
+            let u = format!(
+                "package a\nclass A(val s: String) {{\n    fun f() {{\n        val x = {value}\n    }}\n    fun g() = this\n}}\nfun s() = 1\nfun h() = s()\n"
+            );
+            let (i, t) = project(&[("/p/U.kt", &u)]);
+            let r = Resolver::new(&i, &t);
+            let last = crate::refactor::occurrences(&u, "s").len();
+            assert_eq!(at(&r, "/p/U.kt", "s", last), "/p/U.kt:8", "not the property of A: {value}");
+            let f = r.file(Path::new("/p/U.kt")).unwrap();
+            let open = (0..f.toks.len()).find(|&k| f.t(k) == "{").unwrap();
+            assert_eq!(f.pair(open).map(|k| f.text[..f.start(k)].matches('\n').count() + 1), Some(7), "the class: {value}");
+        }
+    }
+
+    /// The code in a template says nothing about the type of the string or the end of its expression.
+    #[test]
+    fn a_string_with_code_in_it_is_a_string() {
+        for value in [
+            "\"${n ?: 0}\"", "\"${n as Int}\"", "\"${n == 0}\"", "\"is ${n != 0} $n\"", "\"a $n b ${n ?: \"${n as Int}\"} c $n\"", "\"$n${n ?: 0}$n\"",
+            "\"\"\"${\n    n\n} and ${\n    n ?: 0\n}\"\"\"", "\"${if (n == 0) n else 1}\"", "if (n == 0) \"${n}\" else \"${n ?: 0}\"",
+        ] {
+            let u = format!(
+                "package a\nfun show(s: String) = 1\nfun show(n: Int) = 2\nfun f(n: Int) {{\n    val s = {value}\n    show(s)\n    show({value})\n}}\n"
+            );
+            let (i, t) = project(&[("/p/U.kt", &u)]);
+            let r = Resolver::new(&i, &t);
+            assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a variable: {value}");
+            assert_eq!(at(&r, "/p/U.kt", "show", 4), "/p/U.kt:2", "an argument: {value}");
+        }
     }
 
     #[test]

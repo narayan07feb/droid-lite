@@ -2099,7 +2099,7 @@ impl App {
                     continue;
                 }
                 let hits: Vec<usize> = if code_refs && is_code(&f) {
-                    let hits = crate::refactor::occurrences(&text, &word).into_iter();
+                    let hits = crate::refactor::occurrences_in(&f, &text, &word).into_iter();
                     match &target {
                         Some(t) => {
                             let syms = scan(&text);
