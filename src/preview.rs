@@ -116,11 +116,12 @@ fn specs_for(text: &str, functions: &[String], classes: &std::collections::HashM
 }
 
 /// Follows the open file's imports through the project (main sources only), writes the R classes of
-/// the modules it uses, and hashes it all, so the worker compiles this code once per change.
-fn own_code(pk: &crate::preview_src::Packages, open: &Path) -> Result<Own, String> {
+/// the modules it uses, and hashes it all with the libraries `cp` it is compiled against, so the
+/// worker compiles this code once per change.
+fn own_code(pk: &crate::preview_src::Packages, open: &Path, cp: &[String]) -> Result<Own, String> {
     let text = std::fs::read_to_string(open).map_err(|e| e.to_string())?;
     let (files, rs) = pk.closure(open, &text, 1500)?;
-    let mut h = fnv("own");
+    let mut h = fnv(&format!("own{cp:?}"));
     for f in &files {
         let stamp = std::fs::metadata(f).ok().map(|m| crate::project::stamp(&m));
         h ^= fnv(&format!("{}|{stamp:?}", f.display()));
@@ -507,7 +508,7 @@ impl State {
                 } else {
                     cp.clear(); // not usable on its own: the base pack's Compose instead
                 }
-                match own_code(&self.reads.packages.as_ref().unwrap().1, &r.file) {
+                match own_code(&self.reads.packages.as_ref().unwrap().1, &r.file, &cp) {
                     Ok(o) => (cp, Some(o)),
                     Err(e) => return send(fail(e)),
                 }
@@ -2125,6 +2126,19 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
         assert!(crate::preview_cache::lookup(&cache, "k-a", now, true).is_none());
         store_if_current(&cache, "k-b", &f, "B", &cards);
         assert!(crate::preview_cache::lookup(&cache, "k-b", now, true).is_some(), "unchanged: kept");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The worker keeps the compiled project code under this key, also after an update of Droid Lite.
+    #[test]
+    fn the_project_code_is_compiled_again_for_other_libraries() {
+        let d = tmp("own-key");
+        let f = d.join("Card.kt");
+        std::fs::write(&f, "package demo\nclass Card\n").unwrap();
+        let pk = crate::preview_src::Packages::read(std::slice::from_ref(&f));
+        let key = |lib: &str| own_code(&pk, &f, &[lib.to_string()]).ok().unwrap().key;
+        assert_eq!(key("/activity-1.9.3.jar"), key("/activity-1.9.3.jar"));
+        assert_ne!(key("/activity-1.9.3.jar"), key("/activity-1.12.0.jar"));
         let _ = std::fs::remove_dir_all(d);
     }
 
