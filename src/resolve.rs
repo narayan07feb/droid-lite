@@ -1318,8 +1318,9 @@ impl Texts {
     }
 }
 
-/// A lambda's receiver, and whether it is a library DSL's not known here.
-type LambdaReceiver = (Option<Ty>, bool);
+/// A lambda's receiver, whether it is a library DSL's not known here, and whether an unknown
+/// lambda was met on the way ([`Cache::met_unknown`]).
+type LambdaReceiver = (Option<Ty>, bool, bool);
 
 /// What a resolver learned (files read, types found): kept across short index locks, so the
 /// worker can let the editor update the index between chunks of a long job.
@@ -1349,9 +1350,10 @@ pub struct Cache {
     /// Find usages asks about a name again as if a lambda whose receiver is not known (a library's
     /// `head { }`, `x.apply { }` on an unknown `x`) had none ([`Resolver::use_in_any_lambda`]).
     any_lambda: std::cell::Cell<bool>,
-    /// The `types` and `lambdas` of those second answers, never mixed with the sure ones.
-    any_types: RefCell<HashMap<(PathBuf, usize), Option<Ty>>>,
+    /// The `lambdas` of those second answers, never mixed with the sure ones.
     any_lambdas: RefCell<HashMap<(PathBuf, usize), LambdaReceiver>>,
+    /// The name asked for met such a lambda: only then can a second answer differ.
+    met_unknown: std::cell::Cell<bool>,
     /// How many names were resolved (tests count the work).
     #[cfg(test)]
     resolved: std::cell::Cell<usize>,
@@ -1367,7 +1369,6 @@ impl Cache {
     pub fn forget_types(&self) {
         self.types.borrow_mut().clear();
         self.lambdas.borrow_mut().clear();
-        self.any_types.borrow_mut().clear();
         self.any_lambdas.borrow_mut().clear();
     }
 }
@@ -2638,15 +2639,26 @@ impl<'a> Resolver<'a> {
         // `None` while it is worked out: a declaration whose type needs itself gets none
         self.c.types.borrow_mut().insert(r.clone(), None);
         let was_cut = self.c.cut.replace(false);
+        let before = self.c.met_unknown.replace(false);
         let t = self.type_of_decl_uncached(r);
+        let met = self.c.met_unknown.get();
+        self.met(before);
         let cut = self.c.cut.replace(was_cut || self.c.cut.get());
-        if t.is_none() && cut {
-            // cut short by the depth guard: worked out again next time
+        if met || t.is_none() && cut {
+            // another one for Find usages ([`Cache::any_lambda`]), or cut short by the depth
+            // guard: worked out again next time
             self.c.types.borrow_mut().remove(r);
         } else {
             self.c.types.borrow_mut().insert(r.clone(), t.clone());
         }
         t
+    }
+
+    /// Notes that an unknown lambda was met, if `met`.
+    fn met(&self, met: bool) {
+        if met {
+            self.c.met_unknown.set(true);
+        }
     }
 
     fn type_of_decl_uncached(&self, r: &DeclRef) -> Option<Ty> {
@@ -2992,16 +3004,20 @@ impl<'a> Resolver<'a> {
     /// Sets `unknown` when that receiver's members are not known here.
     fn dsl_receiver(&self, f: &FileInfo, open: usize, unknown: &mut bool) -> Option<Ty> {
         let key = (f.path.clone(), f.start(open));
-        if let Some((t, u)) = self.c.lambdas.borrow().get(&key) {
+        if let Some((t, u, met)) = self.c.lambdas.borrow().get(&key) {
+            self.met(*met);
             *unknown |= u;
             return t.clone();
         }
         let was_cut = self.c.cut.replace(false);
+        let before = self.c.met_unknown.replace(false);
         let mut u = false;
         let t = self.dsl_receiver_uncached(f, open, &mut u);
+        let met = self.c.met_unknown.get();
+        self.met(before);
         // cut short by the depth guard: worked out again next time
         if !self.c.cut.replace(was_cut || self.c.cut.get()) {
-            self.c.lambdas.borrow_mut().insert(key, (t.clone(), u));
+            self.c.lambdas.borrow_mut().insert(key, (t.clone(), u, met));
         }
         *unknown |= u;
         t
@@ -3863,7 +3879,9 @@ impl<'a> Resolver<'a> {
         // in a library DSL lambda a name may be its receiver's member, which kotlinc picks
         // before the class's, an outer receiver's and a top-level one: unresolved beats wrong.
         // A type in a type position (`x: T`, `as T`, `List<T>`) is never a member.
-        let class_calls = unknown.is_none() || type_position(f, i) || self.c.any_lambda.get();
+        let hidden = unknown.is_some() && !type_position(f, i);
+        self.met(hidden);
+        let class_calls = !hidden || self.c.any_lambda.get();
         for (k, t) in receivers.iter().enumerate() {
             // a member of a library receiver (`append` in `buildString { }`); one on `Modifier`
             // (`weight` in `Row { }`) needs a `Modifier` before it: a bare call is not it
@@ -4371,13 +4389,13 @@ impl<'a> Resolver<'a> {
     /// declaration it would mean without that lambda: shown, never edited (Rename does not ask
     /// here). A jump has no answer there.
     fn use_in_any_lambda(&self, f: &FileInfo, at: usize) -> Res {
+        self.c.met_unknown.set(false);
         let sure = self.resolve(f, at);
-        if !matches!(sure, Res::None) {
+        if !matches!(sure, Res::None) || !self.c.met_unknown.get() {
             return sure;
         }
         let switch = |on| {
             self.c.any_lambda.set(on);
-            self.c.types.swap(&self.c.any_types);
             self.c.lambdas.swap(&self.c.any_lambdas);
         };
         switch(true);
@@ -4501,7 +4519,6 @@ impl<'a> Resolver<'a> {
     pub fn changed(&self, p: &Path) {
         self.c.files.borrow_mut().remove(p);
         self.c.types.borrow_mut().retain(|(q, _), _| q != p);
-        self.c.any_types.borrow_mut().retain(|(q, _), _| q != p);
     }
 
     /// The simple type name of parameter `i` of a declaration (`Lazy<Repo>` is `Repo`).
@@ -7458,26 +7475,26 @@ fun f(state: State, other: State) {
 
     /// Find usages lists a call in a library lambda whose receiver is not known when the name
     /// would mean the target without the lambda; a jump from it has no answer, asked before or
-    /// after. A known receiver's own member is never listed.
+    /// after. A known receiver's own member is never listed. `this.note()` and `s.go()` (a
+    /// project's own `lazy`) meet the unknown lambda only in the type of their receiver.
     #[test]
     fn find_usages_lists_a_call_in_an_unknown_library_lambda_and_a_jump_does_not_take_it() {
-        let src = "package a\nclass Page {\n    fun title(s: String) {}\n    fun append(s: String) {}\n    val id = \"\"\n    fun a() = head { title(\"Hi\") }\n    fun b() = head { top(id) }\n    fun c() = buildString { append(\"x\") }\n    fun d() = append(\"y\")\n    fun e() = head { val kept = make()\n        show(kept)\n        kept.go() }\n    fun show(s: String) {}\n    fun show(m: Made) {}\n}\nfun top(s: String) {}\nclass Made {\n    fun go() {}\n}\nfun make() = Made()\nclass Part {\n    fun note() {}\n}\nfun part(b: Part.() -> Unit) {}\nfun f() = head { part { note() } }\n";
+        let src = "package a\nclass Page {\n    fun title(s: String) {}\n    fun append(s: String) {}\n    val id = \"\"\n    fun a() = head { title(\"Hi\") }\n    fun b() = head { top(id) }\n    fun c() = buildString { append(\"x\") }\n    fun d() = append(\"y\")\n    fun e() = head { val kept = make()\n        show(kept)\n        kept.go() }\n    fun show(s: String) {}\n    fun show(m: Made) {}\n}\nfun top(s: String) {}\nclass Made {\n    fun go() {}\n}\nfun make() = Made()\nclass Part {\n    fun note() {}\n}\nfun part(b: Part.() -> Unit) {}\nfun f() = head { part { note() } }\nclass Other {\n    fun go() {}\n    fun note() {}\n}\nfun g() = head { part { this.note() } }\nfun <T> lazy(b: Html.() -> T): Lazy<T> = TODO()\nclass Late {\n    val s by lazy { make() }\n    fun u() = s.go()\n}\n";
         let (i, t) = project(&[("/p/L.kt", src)]);
         let all = ["/p/L.kt"];
         let jumps = |r: &Resolver| {
-            [("title", 2), ("top", 1), ("id", 2), ("make", 1), ("go", 1), ("note", 2)]
+            [("title", 2), ("top", 1), ("id", 2), ("make", 1), ("go", 1), ("note", 2), ("note", 4), ("go", 4)]
                 .map(|(n, k)| at(r, "/p/L.kt", n, k))
         };
         let uses = |r: &Resolver| {
-            [("title", 3), ("append", 4), ("id", 5), ("top", 16), ("make", 20), ("note", 22)]
+            [("title", 3), ("append", 4), ("id", 5), ("top", 16), ("make", 20), ("note", 22), ("go", 18)]
                 .map(|(n, line)| usages_of(r, "/p/L.kt", n, line, &all))
         };
-        let listed = [6, 9, 7, 7, 10, 25].map(|line| vec![format!("/p/L.kt:{line}")]);
+        let listed: [&[usize]; 7] = [&[6], &[9], &[7], &[7], &[10, 33], &[25, 30], &[12, 34]];
+        let listed = listed.map(|v| v.iter().map(|l| format!("/p/L.kt:{l}")).collect::<Vec<_>>());
         let first = Resolver::new(&i, &t);
         let before = jumps(&first);
-        // `go` is the one member of that name, and the file names its class
-        let sure = ["-", "-", "-", "-", "/p/L.kt:18", "-"];
-        assert_eq!(before, sure, "a jump takes no library lambda's name");
+        assert_eq!(before, ["-"; 8], "a jump takes no library lambda's name");
         assert_eq!(uses(&first), listed, "after the jumps");
         let second = Resolver::new(&i, &t);
         assert_eq!(uses(&second), listed, "before the jumps");
@@ -7485,6 +7502,17 @@ fun f(state: State, other: State) {
         assert_eq!(usages_of(&second, "/p/L.kt", "show", 14, &all), ["/p/L.kt:11"]);
         assert!(usages_of(&second, "/p/L.kt", "show", 13, &all).is_empty());
         assert_eq!(jumps(&second), before, "the search changes no jump");
+    }
+
+    #[test]
+    fn find_usages_asks_once_about_a_name_that_meets_no_unknown_lambda() {
+        let src = "package a\nclass Page {\n    fun title(s: String) {}\n}\nclass Tab {\n    fun title(s: String) {}\n}\nfun a() = away().title(\"Hi\")\n";
+        let (i, t) = project(&[("/p/O.kt", src)]);
+        let jump = Resolver::new(&i, &t);
+        assert_eq!(at(&jump, "/p/O.kt", "title", 3), "-");
+        let search = Resolver::new(&i, &t);
+        assert!(usages_of(&search, "/p/O.kt", "title", 3, &["/p/O.kt"]).is_empty());
+        assert_eq!(search.c.resolved.get(), jump.c.resolved.get());
     }
 
     /// kotlinc 2.x on:
