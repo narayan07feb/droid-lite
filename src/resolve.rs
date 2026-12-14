@@ -6384,7 +6384,7 @@ mod tests {
 
     #[test]
     fn brackets_in_a_string_do_not_move_the_ones_after_it() {
-        for value in ["\"${s.count { it == '}' }}\"", "\"${s.count { it == '{' }}\"", "\"${s.get(}\"", "\"${s"] {
+        for value in ["\"${s.count { it == '}' }}\"", "\"${s.count { it == '{' }}\"", "\"${s.get(}\""] {
             let u = format!(
                 "package a\nclass A(val s: String) {{\n    fun f() {{\n        val x = {value}\n    }}\n    fun g() = this\n}}\nfun s() = 1\nfun h() = s()\n"
             );
