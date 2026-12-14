@@ -1791,6 +1791,38 @@ mod tests {
         );
     }
 
+    /// A file that needs more files than are kept is read to its end: each new try starts with
+    /// the files of the one before (each link of `f0().go()` is known only one try later).
+    #[test]
+    fn a_file_that_needs_more_files_than_are_kept_ends_after_a_few_tries() {
+        let mut files: Vec<(String, String)> = (0..260)
+            .map(|k| (format!("W{k}.kt"), format!("package a\nclass W{k} {{\n    fun go() {{}}\n}}\n")))
+            .collect();
+        for k in 0..8 {
+            files.push((format!("F{k}.kt"), format!("package a\nfun f{k}() = f{}()\n", k + 1)));
+        }
+        files.push(("F8.kt".into(), "package a\nfun f8() = W7()\n".into()));
+        let calls: String = (0..260).map(|k| format!("    W{k}().go()\n")).collect();
+        files.push(("Use.kt".into(), format!("package a\nfun use() {{\n{calls}    f0().go()\n}}\n")));
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (dir, shared, words) = disk_project("wide", &refs);
+        let s = State::new(shared, None, words);
+        let go = files[7].1.find("go").unwrap();
+        let mut lines = Vec::new();
+        let ended = uses_in_files(
+            &s,
+            &Texts::new(HashMap::new()),
+            &Cache::default(),
+            &|| s.holds.get() > 40,
+            &[dir.join("Use.kt")],
+            &[(dir.join("W7.kt"), go)],
+            |_, text, _, at, _| lines.push(text[..at].matches('\n').count() + 1),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ended.is_some(), "still not done after {} tries", s.holds.get());
+        assert_eq!(lines, [10, 263]);
+    }
+
     #[test]
     fn a_search_of_files_that_spell_nothing_checks_for_a_stop_between_its_batches() {
         // r6 #6: no file has a candidate, the search still asks `stale` once per batch of files
