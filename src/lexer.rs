@@ -235,9 +235,10 @@ pub fn lex_names(src: &str) -> Vec<Token> {
                     let end = template_end(b, i + 1).min(t.range.end);
                     (i + 2..end.max(i + 2), end)
                 }
-                (b'$', c) if ident_char(c) && !c.is_ascii_digit() => {
-                    let len = b[i + 1..t.range.end].iter().take_while(|c| ident_char(**c)).count();
-                    (i + 1..i + 1 + len, i + 1 + len)
+                (b'$', _) if src[i + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+                    let name = &src[i + 1..t.range.end];
+                    let end = i + 1 + name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len());
+                    (i + 1..end, end)
                 }
                 _ => {
                     i += 1;
@@ -293,6 +294,7 @@ mod tests {
         assert_eq!(names("\"\"\"$a\n${b(\"}\")} \\$c\"\"\""), ["a", "b", "c"]);
         assert_eq!(names(r#""\$no $5 ${} $" + yes"#), ["yes"]);
         assert_eq!(names("'$' + \"${near"), ["near"]);
+        assert_eq!(names("\"$count… $größe€ $_x\""), ["count", "größe", "_x"]);
         assert_eq!(names(r#""${a { it == '}' }} ${b('"', '\'', '\u007D')} $c""#), ["a", "it", "b", "c"]);
         // the text around the code stays a string from its first piece to its last
         let ends = lex_names(r#""${a}""#);

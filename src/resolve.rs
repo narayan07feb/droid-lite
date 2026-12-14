@@ -5584,7 +5584,7 @@ fn is_comparison(f: &FileInfo, s: usize, e: usize) -> bool {
             "=" | "!" if f.t(k + 1) == "=" => return true,
             _ => {}
         }
-        k += 1;
+        k = f.string_pair(k).filter(|&p| p > k).unwrap_or(k) + 1;
     }
     false
 }
@@ -6376,7 +6376,7 @@ mod tests {
         let r = Resolver::new(&i, &t);
         assert_eq!(at(&r, "/p/U.kt", "seat", 2), "local");
         assert_eq!(at(&r, "/p/U.kt", "name", 1), "/p/Seat.kt:2");
-        assert_eq!(at(&r, "/p/U.kt", "n", 3), "local", "not the escaped one");
+        assert_eq!(at(&r, "/p/U.kt", "n", 3), "local");
         assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a template is a String");
         let uses = usages_of(&r, "/p/Seat.kt", "name", 2, &["/p/U.kt", "/p/J.java"]);
         assert_eq!(uses, ["/p/U.kt:5", "/p/U.kt:7"], "Java has no templates");
@@ -6402,7 +6402,7 @@ mod tests {
     #[test]
     fn a_string_with_code_in_it_is_a_string() {
         for value in [
-            "\"${n ?: 0}\"", "\"${n as Int}\"", "\"a $n b ${n ?: \"${n as Int}\"} c $n\"", "\"$n${n ?: 0}$n\"",
+            "\"${n ?: 0}\"", "\"${n as Int}\"", "\"${n == 0}\"", "\"is ${n != 0} $n\"", "\"a $n b ${n ?: \"${n as Int}\"} c $n\"", "\"$n${n ?: 0}$n\"",
             "\"\"\"${\n    n\n} and ${\n    n ?: 0\n}\"\"\"", "\"${if (n == 0) n else 1}\"", "if (n == 0) \"${n}\" else \"${n ?: 0}\"",
         ] {
             let u = format!(
