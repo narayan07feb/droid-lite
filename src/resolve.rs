@@ -6607,7 +6607,7 @@ fun button(tap: (() -> Unit)? = null) {
 }
 enum class Kind {
     A {
-        override fun label() = "a"
+        override fun label() = toString()
     };
     abstract fun label(): String
 }
