@@ -390,6 +390,8 @@ impl FileInfo {
         let mut j = i;
         while j < limit.min(self.toks.len()) {
             match self.t(j) {
+                // `val v = find(id)`, next line `(v as T).x()`: a statement of its own
+                "(" | "[" if j > i && self.newline_before(j) && self.ends_value(j - 1) => return j,
                 "(" | "[" | "{" => match self.pair(j) {
                     Some(p) => {
                         j = p + 1;
@@ -403,10 +405,9 @@ impl FileInfo {
             }
             if j > i
                 && self.newline_before(j)
-                && !matches!(
-                    self.t(j),
-                    "." | "?" | ":" | "+" | "-" | "*" | "/" | "&" | "|" | "=" | "as"
-                )
+                && !matches!(self.t(j), "." | "?" | ":" | "*" | "/" | "&" | "|" | "=" | "as")
+                // (in Kotlin `++n` or `-n` on the next line is a statement of its own)
+                && !(matches!(self.t(j), "+" | "-") && (self.java || self.arrow(j)))
                 && !matches!(self.t(j - 1), "." | "=" | "(" | "," | "+" | "-" | "&" | "|")
                 && !(j > 1 && self.arrow(j - 2))
             {
@@ -415,6 +416,15 @@ impl FileInfo {
             j = self.string_pair(j).filter(|&p| p > j).unwrap_or(j) + 1;
         }
         j
+    }
+
+    /// Whether a value can end at token `i` (not at an operator, `else` or `if (…)`).
+    fn ends_value(&self, i: usize) -> bool {
+        let of_if = || self.pair(i).is_some_and(|o| o > 0 && self.t(o - 1) == "if");
+        self.ident(i)
+            || matches!(self.kind(i), Some(Tok::Str | Tok::Num))
+            || matches!(self.t(i), "]" | "}" | "!" | "this" | "null" | "true" | "false")
+            || self.t(i) == ")" && !of_if()
     }
 
     /// Innermost `{ … }` (token indexes) around token `i`.
@@ -872,22 +882,52 @@ impl FileInfo {
     }
 
     /// The local declaration of `name` visible at byte `at`, innermost first. A local function
-    /// is one only for a `call` (or `::name`), and then before a variable that cannot be called.
-    fn local(&self, name: &str, at: usize, call: bool) -> Option<&Local> {
+    /// is one only for a `call` (or `::name`) whose `args` it takes, and then before a variable
+    /// that cannot be called.
+    fn local(&self, name: &str, at: usize, call: bool, args: Option<&Args>) -> Option<&Local> {
+        // the value of a variable that a call can mean: a lambda or a reference, or not known
+        let callable = |l: &Local| {
+            l.fun || l.ty.is_some() || l.init.is_none_or(|i| matches!(self.t(i), "{" | ":" | "fun"))
+        };
         self.locals
             .iter()
             .filter(|l| l.name == name && l.scope.contains(&at) && l.at <= at)
-            .filter(|l| if l.fun { call } else { !self.in_own_value(l, at) })
-            .max_by_key(|l| (l.fun || call && l.ty.as_ref().is_some_and(|t| t.contains("->")), l.at))
+            .filter(|l| match l.fun {
+                true => l.at == at || call && args.is_none_or(|a| self.takes(l, a.count)),
+                false => !self.in_own_value(l, at),
+            })
+            .max_by_key(|l| (call && callable(l), l.at))
+    }
+
+    /// Whether the local function `l` can be called with `n` arguments.
+    fn takes(&self, l: &Local, n: usize) -> bool {
+        let Some((open, close)) = self.tok_at(l.at).and_then(|i| Some((i + 1, self.pair(i + 1)?))) else {
+            return true;
+        };
+        if (open..close).any(|k| self.t(k) == "vararg") {
+            return true;
+        }
+        let list = self.start(open)..self.start(close);
+        let params: Vec<usize> = self
+            .locals
+            .iter()
+            .filter(|p| list.contains(&p.at) && !p.fun && p.lambda.is_none() && p.init.is_none())
+            .filter_map(|p| self.tok_at(p.at))
+            .collect();
+        let needed = params.iter().enumerate().filter(|&(k, &p)| {
+            let end = params.get(k + 1).copied().unwrap_or(close);
+            !(p..end).any(|j| self.t(j) == "=")
+        });
+        (needed.count()..=params.len()).contains(&n)
     }
 
     /// Whether `at` is in the value of the Kotlin variable `l`, where its name is not known yet
     /// (`val room = room()`).
     fn in_own_value(&self, l: &Local, at: usize) -> bool {
         !self.java
-            && l.init.is_some_and(|i| {
+            && l.init.filter(|&i| self.start(i) <= at).is_some_and(|i| {
                 let e = self.expr_end(i, self.toks.len());
-                self.start(i) <= at && e > i && at < self.end(e - 1)
+                e > i && at < self.end(e - 1)
             })
     }
 
@@ -3977,7 +4017,7 @@ impl<'a> Resolver<'a> {
     fn unqualified(&self, f: &FileInfo, i: usize, name: &str, args: Option<&Args>) -> Res {
         let at = f.start(i);
         let call = args.is_some() || i > 1 && f.t(i - 1) == ":" && f.t(i - 2) == ":";
-        if let Some(l) = f.local(name, at, call) {
+        if let Some(l) = f.local(name, at, call, args) {
             return Res::Local(l.at);
         }
         if name == "it" || name == "this" {
@@ -4194,7 +4234,7 @@ impl<'a> Resolver<'a> {
                 .first()
                 .is_some_and(|s| s.starts_with(char::is_lowercase))
             && self.is_package(&segs.join("."))
-            && f.local(segs[0], f.start(start), false).is_none()
+            && f.local(segs[0], f.start(start), false, None).is_none()
         {
             let mut v = self.by_fqn(&format!("{}.{name}", segs.join(".")));
             v.retain(|r| {
@@ -6495,6 +6535,76 @@ fun other() = box(7)
         assert_eq!(line("box", 10), 20, "a parameter that is a function");
         assert_eq!(line("last", 2), 20, "a parameter after a function type");
         assert_eq!(line("box", 11), 3, "outside the function");
+    }
+
+    #[test]
+    fn the_innermost_name_that_takes_the_call_is_meant() {
+        let src = "package a
+fun log(s: String) = 1
+fun outer(v: Any, act: () -> Unit) {
+    fun log(a: Int, m: Map<Int, Int> = mapOf(), f: (Int) -> Unit = { x -> }) {
+        log(a + 1)
+    }
+    log(1, mapOf())
+    log()
+    log(1) { }
+    fun two(a: Int) = 1
+    fun two(a: Int, b: Int) = 2
+    two(1)
+    two(1, 2)
+    fun all(vararg n: Int) = 3
+    all(1, 2, 3)
+    if (v is String) {
+        val two = { n: Int -> n }
+        two(1)
+    }
+    val view = find(1)
+    (view as String).length
+    var n = 0
+    ++n
+    val sum = 1 +
+        (n)
+    val pick = if (n > 0)
+        (n) else (n + 1)
+    println(sum + pick)
+}
+fun far() = log(1, mapOf())
+";
+        let (i, t) = project(&[("/p/A.kt", src)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/A.kt")).unwrap();
+        let line = |name: &str, n: usize| {
+            let o = crate::refactor::occurrences(src, name)[n - 1].start;
+            let at = match r.resolve(&f, o) {
+                Res::Local(at) => at,
+                Res::Decls(v) => v[0].1,
+                _ => return 0,
+            };
+            src[..at].matches('\n').count() + 1
+        };
+        assert_eq!(line("log", 3), 4, "it calls itself");
+        assert_eq!(line("log", 4), 4);
+        assert_ne!(line("log", 5), 4, "the local one needs an argument");
+        assert_eq!(line("log", 6), 4, "with a lambda after it");
+        assert_eq!(line("two", 3), 10);
+        assert_eq!(line("two", 4), 11);
+        assert_eq!(line("all", 2), 14, "any number of arguments");
+        assert_eq!(line("two", 6), 17, "a lambda in an inner block");
+        assert_eq!(line("view", 2), 20, "a cast on the next line");
+        assert_eq!(line("n", 5), 22, "the next line starts with ++");
+        let value = |name: &str| {
+            let l = f.locals.iter().find(|l| l.name == name).unwrap();
+            let i = l.init.unwrap();
+            &src[f.start(i)..f.end(f.expr_end(i, f.toks.len()) - 1)]
+        };
+        assert_eq!(value("sum"), "1 +\n        (n)");
+        assert_eq!(value("pick"), "if (n > 0)\n        (n) else (n + 1)");
+        // Find usages of the local function: the calls in its scope, not `far`
+        let at = crate::refactor::occurrences(src, "log")[1].start;
+        let here: DeclRef = (PathBuf::from("/p/A.kt"), at);
+        assert!(r.stays_in_file(&here));
+        let uses = r.usages_in(&[here], Path::new("/p/A.kt"), &Arc::from(src));
+        assert_eq!(uses.len(), 3, "{uses:?}");
     }
 
     #[test]
