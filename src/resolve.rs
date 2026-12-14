@@ -391,7 +391,9 @@ impl FileInfo {
         while j < limit.min(self.toks.len()) {
             match self.t(j) {
                 // `val v = find(id)`, next line `(v as T).x()`: a statement of its own
-                "(" | "[" if j > i && self.newline_before(j) && self.ends_value(j - 1) => return j,
+                "(" | "[" if !self.java && j > i && self.newline_before(j) && self.ends_value(j - 1) => {
+                    return j;
+                }
                 "(" | "[" | "{" => match self.pair(j) {
                     Some(p) => {
                         j = p + 1;
@@ -421,7 +423,9 @@ impl FileInfo {
     /// Whether a value can end at token `i` (not at an operator, `else` or `if (…)`).
     fn ends_value(&self, i: usize) -> bool {
         let of_if = || self.pair(i).is_some_and(|o| o > 0 && self.t(o - 1) == "if");
-        self.ident(i)
+        // (the `to` of `a to`, the `in` of `x in`: the value goes on)
+        let infix = || i > 0 && !self.newline_before(i) && self.ends_value(i - 1);
+        self.ident(i) && !infix()
             || matches!(self.kind(i), Some(Tok::Str | Tok::Num))
             || matches!(self.t(i), "]" | "}" | "!" | "this" | "null" | "true" | "false")
             || self.t(i) == ")" && !of_if()
@@ -696,7 +700,10 @@ impl FileInfo {
                         };
                         // `fun Recv.name()` is called after a dot, a member of `object : X { }`
                         // from outside too: neither is a plain local name
+                        // (nor is the one in an enum entry: `A { override fun f() }`)
+                        let mut words = (0..i).rev().take_while(|&k| self.kind(k) == Some(Tok::Keyword));
                         if j > i + 1
+                            && !words.any(|k| self.t(k) == "override")
                             && self.ident(j - 1)
                             && self.t(j - 2) != "."
                             && self.block_around(i).is_some_and(|(o, _)| !self.is_class_body(o))
@@ -882,21 +889,28 @@ impl FileInfo {
     }
 
     /// The local declaration of `name` visible at byte `at`, innermost first. A local function
-    /// is one only for a `call` (or `::name`) whose `args` it takes, and then before a variable
-    /// that cannot be called.
+    /// is one only for a `call` (or `::name`) whose `args` it takes, and then also when a
+    /// variable that cannot be called is nearer.
     fn local(&self, name: &str, at: usize, call: bool, args: Option<&Args>) -> Option<&Local> {
         // the value of a variable that a call can mean: a lambda or a reference, or not known
-        let callable = |l: &Local| {
-            l.fun || l.ty.is_some() || l.init.is_none_or(|i| matches!(self.t(i), "{" | ":" | "fun"))
+        let callable = |l: &Local| match &l.ty {
+            _ if l.fun => true,
+            Some(ty) => ty.contains("->"),
+            None => l.init.is_none_or(|i| matches!(self.t(i), "{" | ":" | "fun")),
         };
-        self.locals
+        let found = self
+            .locals
             .iter()
             .filter(|l| l.name == name && l.scope.contains(&at) && l.at <= at)
             .filter(|l| match l.fun {
                 true => l.at == at || call && args.is_none_or(|a| self.takes(l, a.count)),
                 false => !self.in_own_value(l, at),
-            })
-            .max_by_key(|l| (call && callable(l), l.at))
+            });
+        let last = found.clone().max_by_key(|l| l.at)?;
+        if !call || callable(last) {
+            return Some(last);
+        }
+        found.filter(|l| l.fun).max_by_key(|l| l.at).or(Some(last))
     }
 
     /// Whether the local function `l` can be called with `n` arguments.
@@ -942,7 +956,7 @@ impl FileInfo {
                     None => return false,
                 },
                 "class" | "object" | "interface" => return true,
-                ":" | "," | "." | "<" | ">" | "?" | "by" => {}
+                ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
                 _ if self.ident(k) => {}
                 _ => return false,
             }
@@ -6578,6 +6592,26 @@ fun outer(v: Any, act: () -> Unit) {
     println(sum + pick)
 }
 fun far() = log(1, mapOf())
+fun button(tap: (() -> Unit)? = null) {
+    val tap = tap ?: {}
+    tap()
+    fun page(n: Int) = Page(n)
+    val page: Page = page(1)
+    page(2)
+    val pair = 1 to
+        (tap)
+    val end = pair
+    class Box<T>(val t: T) where T : Any {
+        fun grab(n: Int) = n
+    }
+}
+enum class Kind {
+    A {
+        override fun label() = "a"
+    };
+    abstract fun label(): String
+}
+class Page(val n: Int)
 ";
         let (i, t) = project(&[("/p/A.kt", src)]);
         let r = Resolver::new(&i, &t);
@@ -6601,13 +6635,22 @@ fun far() = log(1, mapOf())
         assert_eq!(line("two", 6), 17, "a lambda in an inner block");
         assert_eq!(line("view", 2), 20, "a cast on the next line");
         assert_eq!(line("n", 5), 22, "the next line starts with ++");
-        let value = |name: &str| {
+        assert_eq!(line("tap", 3), 31, "the parameter, in the value of the new one");
+        assert_eq!(line("tap", 4), 32, "the nearest variable, also when its type is not known");
+        assert_eq!(line("page", 4), 34, "a variable with a type that is no function");
+        assert_ne!(line("grab", 1), 41, "a member of a class with `where`");
+        assert_ne!(line("label", 1), 46, "a member of an enum entry");
+        let value = |f: &FileInfo, name: &str| {
             let l = f.locals.iter().find(|l| l.name == name).unwrap();
             let i = l.init.unwrap();
-            &src[f.start(i)..f.end(f.expr_end(i, f.toks.len()) - 1)]
+            f.text[f.start(i)..f.end(f.expr_end(i, f.toks.len()) - 1)].to_string()
         };
-        assert_eq!(value("sum"), "1 +\n        (n)");
-        assert_eq!(value("pick"), "if (n > 0)\n        (n) else (n + 1)");
+        assert_eq!(value(&f, "sum"), "1 +\n        (n)");
+        assert_eq!(value(&f, "pick"), "if (n > 0)\n        (n) else (n + 1)");
+        assert_eq!(value(&f, "pair"), "1 to\n        (tap)", "an infix function goes on");
+        let java = "class J {\n  int m(int a) {\n    int s = (int)\n      (a + 1);\n    return s;\n  }\n}\n";
+        let java = FileInfo::new(Path::new("/p/J.java"), Arc::from(java));
+        assert_eq!(value(&java, "s"), "(int)\n      (a + 1)", "a Java cast goes on");
         // Find usages of the local function: the calls in its scope, not `far`
         let at = crate::refactor::occurrences(src, "log")[1].start;
         let here: DeclRef = (PathBuf::from("/p/A.kt"), at);
