@@ -154,22 +154,22 @@ pub fn direct_deps(root: &Path, scripts: &[PathBuf]) -> Vec<(String, String, Opt
     out
 }
 
-type VersionKey = (Vec<u64>, bool, (String, u64));
+type VersionKey = (Vec<u64>, bool, (String, Vec<u64>));
 
 /// Version strings compared by their numbers (1.10 > 1.9); a release beats its pre-releases
-/// (1.10.0 > 1.10.0-alpha01), and those compare by stage and number (alpha.9 < alpha.14 < beta01 < RC).
+/// (1.10.0 > 1.10.0-alpha01), and those compare by stage and numbers (alpha.9 < alpha.14 < beta01 < RC).
 /// `-android` and `-jre` (Guava) are two builds of one version: equal.
 fn version_key(v: &str) -> VersionKey {
     let (main, pre) = v.split_once('-').unwrap_or((v, ""));
     let stage: String = pre.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_lowercase();
-    let number = pre.split(|c: char| !c.is_ascii_digit()).find_map(|n| n.parse().ok()).unwrap_or(0);
+    let numbers = pre.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
     (
         main.split('.')
             .take(4)
             .map(|s| s.parse().unwrap_or(0))
             .collect(),
         pre.is_empty(),
-        if matches!(stage.as_str(), "android" | "jre") { Default::default() } else { (stage, number) },
+        if matches!(stage.as_str(), "android" | "jre") { Default::default() } else { (stage, numbers) },
     )
 }
 
@@ -1110,6 +1110,7 @@ pub(crate) mod tests {
         let mut v = vec!["1.9.0", "1.10.0", "1.10.0-RC2", "1.10.0-RC", "1.10.0-beta01", "1.10.0-alpha.14", "1.10.0-alpha.9", "1.2"];
         v.sort_by_key(|x| version_key(x));
         assert_eq!(v, vec!["1.2", "1.9.0", "1.10.0-alpha.9", "1.10.0-alpha.14", "1.10.0-beta01", "1.10.0-RC", "1.10.0-RC2", "1.10.0"]);
+        assert!(version_key("1.9.0-1.0.9") < version_key("1.9.0-1.0.13"), "KSP");
         assert_eq!(version_key("33.0.0-android"), version_key("33.0.0-jre"));
         let deps = pom_deps(
             "<dependency><groupId>a</groupId><artifactId>b</artifactId><version>${x}</version></dependency><dependency><groupId>c</groupId><artifactId>d</artifactId><optional>true</optional></dependency>",
