@@ -6507,6 +6507,12 @@ fun outer(s: Seat) {
     fun box2(box: (Int) -> Int, last: Int) = box(last)
 }
 fun other() = box(7)
+fun again(last: Int) {
+    val last = last + 1
+}
+fun twice(act: (Int) -> Int) {
+    val act: (Int) -> Int = act
+}
 ";
         let (i, t) = project(&[("/p/A.kt", src)]);
         let r = Resolver::new(&i, &t);
@@ -6532,9 +6538,12 @@ fun other() = box(7)
         assert_eq!(line("box", 7), 11, "the variable");
         assert_eq!(line("box", 8), 6, "a call means the function");
         assert_eq!(line("run", 2), 0, "a member of the object, not a local function");
+        assert_eq!(line("step", 1), 0, "the same at its own name");
         assert_eq!(line("box", 10), 20, "a parameter that is a function");
         assert_eq!(line("last", 2), 20, "a parameter after a function type");
         assert_eq!(line("box", 11), 3, "outside the function");
+        assert_eq!(line("last", 5), 23, "the parameter, not the new variable");
+        assert_eq!(line("act", 3), 26, "also after a type with an arrow");
     }
 
     #[test]
