@@ -179,7 +179,8 @@ struct Artifact {
 }
 
 /// The files of one version of `group:name`: the wanted version when cached, else the lowest cached one
-/// above it (so the order of the asks does not matter), else the newest.
+/// above it (a later, higher ask that is cached then still counts), else the newest. `1.+`, a range or
+/// a commit has no place in that order: the newest.
 fn version_files(
     cache: &Path,
     group: &str,
@@ -207,8 +208,9 @@ fn version_files(
             })
             .collect()
     };
+    let plain = |v: &str| v.split('-').next().is_some_and(|m| m.split('.').all(|n| n.parse::<u64>().is_ok()));
     let chosen = version
-        .and_then(|v| versions.iter().find(|x| *x == v).or_else(|| versions.iter().find(|x| version_key(x) >= version_key(v))))
+        .and_then(|v| versions.iter().find(|x| *x == v).or_else(|| versions.iter().find(|x| plain(v) && version_key(x) >= version_key(v))))
         .or(versions.last())?
         .clone();
     Some((format!("{group}:{name}:{chosen}"), files_of(&chosen)))
@@ -941,6 +943,9 @@ pub(crate) mod tests {
             [("b:1.0", &[]), ("b:2.0", &[]), ("b:3.0", &[]), ("c:1.0", &["b:1.5"]), ("d:1.0", &["b:2.0"])];
         assert_eq!(archives_of("next", &["b:1.0", "c:1.0", "d:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar", "d-1.0.jar"]);
         assert_eq!(archives_of("next-only", &["b:1.0", "c:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar"]);
+        for open in ["b:1.+", "b:+", "b:latest.release", "b:[1.0,2.5)", "b:4f2a9c1"] {
+            assert_eq!(archives_of("open", &[open], &cached), ["b-3.0.jar"], "{open}: the newest, as it says no version");
+        }
     }
 
     /// `a` and `b` need each other, higher each time, and at the end in versions that are not cached.
