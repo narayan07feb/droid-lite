@@ -3,7 +3,7 @@
 use crate::project::Project;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 pub enum Line {
@@ -14,6 +14,9 @@ pub enum Line {
 /// The longest output line kept, in bytes: the rest of a longer one is dropped (memory stays
 /// bounded whatever a tool prints).
 pub const MAX_LINE: usize = 64 << 10;
+
+/// How long an ended run's output may stay open before the run counts as done.
+const LAST_LINES: Duration = Duration::from_secs(1);
 
 /// Calls `f` with each line of `r` (without its `\n` or `\r\n`; bytes that are not UTF-8 become
 /// U+FFFD) until the end or until `f` says false. A line longer than [`MAX_LINE`] is cut there and
@@ -76,6 +79,8 @@ pub struct Run {
     /// never signalled again; its group only while the group still has members (a group id is
     /// not given to a new process while its group lives).
     reaped: bool,
+    /// When it exited and its code, until `Done` is reported.
+    exit: Option<(Instant, Option<i32>)>,
     /// When SIGKILL follows the SIGTERM of [`Run::terminate`], and how long after.
     kill_at: Option<Instant>,
     kill_after: Duration,
@@ -141,6 +146,8 @@ impl Run {
                     ctx.request_repaint();
                     sent
                 });
+                drop(tx); // before the frame that sees the output end
+                ctx.request_repaint();
             });
         }
         Ok(Run {
@@ -148,23 +155,42 @@ impl Run {
             rx,
             group,
             reaped: false,
+            exit: None,
             kill_at: None,
             kill_after: Duration::from_secs(5),
             ctx,
         })
     }
 
-    /// New output lines, then `Done` (once) when the process has exited. A run that
+    /// New output lines, then `Done` (once) when the process has exited and its output has ended
+    /// (or [`LAST_LINES`] later: a daemon it started can hold the output open). A run that
     /// [`Run::terminate`] asked to stop and is still there (it, or in a group of its own any tool
     /// it started) gets SIGKILL once its time is up; until then the next frame is asked for then.
     pub fn poll(&mut self) -> Vec<Line> {
-        let mut out: Vec<Line> = self.rx.try_iter().collect();
+        let mut out = Vec::new();
+        let output_ended = loop {
+            match self.rx.try_recv() {
+                Ok(l) => out.push(l),
+                Err(e) => break e == TryRecvError::Disconnected,
+            }
+        };
         if !self.reaped
             && let Ok(Some(status)) = self.child.try_wait()
         {
             self.reaped = true;
-            out.extend(self.rx.try_iter());
-            out.push(Line::Done(status.code()));
+            self.exit = Some((Instant::now(), status.code()));
+        }
+        if let Some((at, code)) = self.exit {
+            let left = LAST_LINES.saturating_sub(at.elapsed());
+            if output_ended || left.is_zero() {
+                self.exit = None;
+                out.push(Line::Done(code));
+            } else {
+                self.ctx.request_repaint_after(left);
+            }
+        } else if output_ended && !self.reaped {
+            // it ends in a moment: no line is left to ask for the frame that sees it
+            self.ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(t) = self.kill_at {
             let now = Instant::now();
@@ -434,6 +460,27 @@ mod tests {
             false
         });
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn done_comes_after_the_last_line_and_never_waits_for_a_daemon() {
+        let d = temp("last");
+        let all = |script: &str| {
+            let mut run = Run::spawn_group(sh(script, &d), egui::Context::default()).unwrap();
+            let (t0, mut got) = (Instant::now(), Vec::new());
+            while !matches!(got.last(), Some(Line::Done(_))) {
+                assert!(t0.elapsed() < Duration::from_secs(5), "{script}");
+                got.extend(run.poll());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got.iter()
+                .filter(|l| matches!(l, Line::Out(s) if s == "last"))
+                .count()
+        };
+        // the process is gone before its last line is there
+        assert_eq!(all("(sleep 0.3; echo last) &"), 1);
+        assert_eq!(all("echo last; sleep 30 &"), 1, "a daemon holds the output open");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
