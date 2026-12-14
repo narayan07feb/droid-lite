@@ -154,18 +154,19 @@ pub fn direct_deps(root: &Path, scripts: &[PathBuf]) -> Vec<(String, String, Opt
     out
 }
 
-type VersionKey = (Vec<u64>, bool);
+type VersionKey = (Vec<u64>, bool, String);
 
 /// Version strings compared by their numbers (1.10 > 1.9); a release beats its pre-releases
-/// (1.10.0 > 1.10.0-alpha01).
+/// (1.10.0 > 1.10.0-alpha01), and those compare by name (alpha01 < alpha02 < beta01 < rc01).
 fn version_key(v: &str) -> VersionKey {
-    let (main, pre) = v.split_once('-').map_or((v, false), |(m, _)| (m, true));
+    let (main, pre) = v.split_once('-').unwrap_or((v, ""));
     (
         main.split('.')
             .take(4)
             .map(|s| s.parse().unwrap_or(0))
             .collect(),
-        !pre,
+        pre.is_empty(),
+        pre.to_string(),
     )
 }
 
@@ -1103,14 +1104,14 @@ pub(crate) mod tests {
 
     #[test]
     fn versions_and_poms() {
-        let mut v = vec!["1.9.0", "1.10.0", "1.10.0-alpha01", "1.2"];
+        let mut v = vec!["1.9.0", "1.10.0", "1.10.0-rc01", "1.10.0-alpha02", "1.10.0-alpha01", "1.2"];
         v.sort_by_key(|x| version_key(x));
-        assert_eq!(v, vec!["1.2", "1.9.0", "1.10.0-alpha01", "1.10.0"]);
+        assert_eq!(v, vec!["1.2", "1.9.0", "1.10.0-alpha01", "1.10.0-alpha02", "1.10.0-rc01", "1.10.0"]);
         let deps = pom_deps(
             "<dependency><groupId>a</groupId><artifactId>b</artifactId><version>${x}</version></dependency><dependency><groupId>c</groupId><artifactId>d</artifactId><optional>true</optional></dependency>",
         );
         assert_eq!(deps, vec![("a".to_string(), "b".to_string(), None)]);
-        for (version, read) in [("[1.12.0]", Some("1.12.0")), ("1.2", Some("1.2")), ("[1.0,2.0]", None), ("[1.0,)", None), ("(,1.0]", None)] {
+        for (version, read) in [("[1.12.0]", Some("1.12.0")), ("1.2", Some("1.2")), ("[1.0,2.0]", None), ("[1.0,2.0)", None), ("[1.0,)", None), ("(,1.0]", None)] {
             let pom = format!("<dependency><groupId>a</groupId><artifactId>b</artifactId><version>{version}</version></dependency>");
             assert_eq!(pom_deps(&pom)[0].2.as_deref(), read, "{version}");
         }
