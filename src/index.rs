@@ -665,12 +665,18 @@ impl Index {
 
     /// Fuzzy "Go to class" (types only) or "Go to symbol" (everything).
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
-        // (files in path order: the map's own order changes with each start)
-        let items = (self.shared.keys())
-            .filter_map(|p| self.files.get_key_value(p))
+        // the map's own order changes with each start: equal hits go by path (an empty query takes
+        // the first files by path; walking them all that way for each key typed is slower)
+        let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if query.is_empty() {
+            let paths = self.shared.keys();
+            Box::new(paths.filter_map(|p| self.files.get_key_value(p)))
+        } else {
+            Box::new(self.files.iter())
+        };
+        let items = files
             .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
             .filter(|(_, _, d)| !types_only || d.kind.is_type());
-        rank_by(query, items, |(_, _, d)| &d.name, limit)
+        rank(query, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
             .into_iter()
             .map(|(score, (p, f, d))| Hit {
                 name: d.name.clone(),
@@ -1176,10 +1182,11 @@ mod tests {
             };
             let names = i.complete("same", 5).into_iter().map(|h| h.name);
             let names: Vec<_> = names.collect();
-            (hits("same"), hits("Same"), names)
+            (hits("same"), hits("Same"), names, hits(""))
         });
         assert_eq!(lists[0], lists[1]);
         assert_eq!(lists[0].1[0].1, Path::new("/p/F00.kt"), "equal names in path order");
+        assert_eq!(lists[0].3[0].1, Path::new("/p/F00.kt"), "an empty query too");
     }
 
     #[test]
@@ -1197,7 +1204,7 @@ mod tests {
     fn equal_hits_stay_in_the_order_given_and_names_of_a_map_are_sorted() {
         let names = ["Zed.kt", "Abc.kt", "Mid.kt"];
         let found = rank_by("kt", names.iter(), |n| n, 2);
-        assert_eq!(found.iter().map(|f| *f.1).collect::<Vec<_>>(), names[..2], "newest first");
+        assert_eq!(found.iter().map(|f| *f.1).collect::<Vec<_>>(), names[..2], "as given");
         let found = rank_names("kt", names.into_iter(), 2);
         assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), ["Abc.kt", "Mid.kt"]);
     }
