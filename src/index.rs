@@ -1125,9 +1125,12 @@ pub fn rank_by<T>(
             Some(((s + bonus).saturating_sub(k.len() as u32), i, t))
         })
         .collect();
-    // a full order, so the same query always gives the same list
+    // a full order, so the same query always gives the same list; of equal scores first the names
+    // written as the query is (`move` before `Move`)
     let order = |a: &(u32, usize, T), b: &(u32, usize, T)| {
+        let other_case = |t: &(u32, usize, T)| !key(&t.2).starts_with(query);
         (b.0.cmp(&a.0))
+            .then_with(|| other_case(a).cmp(&other_case(b)))
             .then_with(|| key(&a.2).cmp(key(&b.2)))
             .then(a.1.cmp(&b.1))
     };
@@ -1163,6 +1166,17 @@ mod tests {
         });
         assert_eq!(lists[0], lists[1]);
         assert_eq!(lists[0].1[0].1, Path::new("/p/F00.kt"), "equal names in path order");
+    }
+
+    #[test]
+    fn of_equal_hits_the_one_written_as_the_query_comes_first() {
+        let names = ["MOVE", "Move", "move", "moves", "Moves"];
+        for limit in [1, names.len()] {
+            for (query, first) in [("move", "move"), ("mov", "move"), ("Move", "Move")] {
+                let found = rank_by(query, names.iter(), |n| n, limit);
+                assert_eq!(*found[0].1, first, "{query}, {limit} at most");
+            }
+        }
     }
 
     #[test]
