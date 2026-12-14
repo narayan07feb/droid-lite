@@ -178,7 +178,8 @@ struct Artifact {
     files: Vec<PathBuf>,
 }
 
-/// The files of one version of `group:name`: the wanted version when cached, else the newest.
+/// The files of one version of `group:name`: the wanted version when cached, else the lowest cached one
+/// above it (so the order of the asks does not matter), else the newest.
 fn version_files(
     cache: &Path,
     group: &str,
@@ -207,9 +208,9 @@ fn version_files(
             .collect()
     };
     let chosen = version
-        .filter(|v| versions.iter().any(|x| x == v))
-        .map(String::from)
-        .or_else(|| versions.last().cloned())?;
+        .and_then(|v| versions.iter().find(|x| *x == v).or_else(|| versions.iter().find(|x| version_key(x) >= version_key(v))))
+        .or(versions.last())?
+        .clone();
     Some((format!("{group}:{name}:{chosen}"), files_of(&chosen)))
 }
 
@@ -931,6 +932,15 @@ pub(crate) mod tests {
                 [("a:1.0", &["b:1.0"]), ("a:2.0", &[pinned, "new:1.0"]), ("b:1.0", &[]), ("b:2.0", &[]), ("new:1.0", &[]), ("c:1.0", &["a:2.0"])];
             assert_eq!(archives_of(test, &["a:1.0", "c:1.0"], &cached), ["a-2.0.jar", "b-2.0.jar", "c-1.0.jar", "new-1.0.jar"]);
         }
+    }
+
+    /// `b:1.5` is not cached: not the newest `b:3.0` (another project's), but the next one, `b:2.0`.
+    #[test]
+    fn a_version_that_is_not_cached_gives_the_next_higher_one() {
+        let cached: [(&str, &[&str]); 5] =
+            [("b:1.0", &[]), ("b:2.0", &[]), ("b:3.0", &[]), ("c:1.0", &["b:1.5"]), ("d:1.0", &["b:2.0"])];
+        assert_eq!(archives_of("next", &["b:1.0", "c:1.0", "d:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar", "d-1.0.jar"]);
+        assert_eq!(archives_of("next-only", &["b:1.0", "c:1.0"], &cached), ["b-2.0.jar", "c-1.0.jar"]);
     }
 
     /// `a` and `b` need each other, higher each time, and at the end in versions that are not cached.
