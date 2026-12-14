@@ -720,7 +720,7 @@ impl Xref {
                     let Some(fi) = r.file(f) else {
                         return Vec::new();
                     };
-                    crate::refactor::occurrences(&text, &call.member)
+                    crate::refactor::occurrences_in(f, &text, &call.member)
                         .iter()
                         .filter_map(|o| match r.resolve(&fi, o.start) {
                             Res::Lib(c) if same(&c) => Some((o.start, c)),

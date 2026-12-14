@@ -148,8 +148,26 @@ impl FileInfo {
             .collect();
         let mut pairs = vec![NONE; toks.len()];
         let mut stack = Vec::new();
+        // a string with templates: its first piece pairs with its last, so a walk over an
+        // expression steps over the code in it
+        let mut strings = Vec::new();
+        let piece = |i: usize, end: &str| toks[i].kind == Tok::Str && text[toks[i].range.clone()].ends_with(end);
         for (i, t) in toks.iter().enumerate() {
-            match &text[t.range.clone()] {
+            let s = &text[t.range.clone()];
+            if t.kind == Tok::Str && !java {
+                let on = s.starts_with('}') || i > 1 && piece(i - 2, "$") && toks[i - 1].range.end == t.range.start;
+                let more = piece(i, "$") || piece(i, "${");
+                if !on && more {
+                    strings.push(i);
+                } else if on
+                    && !more
+                    && let Some(o) = strings.pop()
+                {
+                    pairs[o] = i as u32;
+                    pairs[i] = o as u32;
+                }
+            }
+            match s {
                 "(" | "[" | "{" => stack.push(i),
                 ")" | "]" | "}" => {
                     if let Some(o) = stack.pop() {
@@ -211,6 +229,10 @@ impl FileInfo {
             .get(i)
             .filter(|&&p| p != NONE)
             .map(|&p| p as usize)
+    }
+    /// The other end of the string with templates that token `i` is the first or last piece of.
+    fn string_pair(&self, i: usize) -> Option<usize> {
+        self.pair(i).filter(|_| self.kind(i) == Some(Tok::Str))
     }
     /// The token that starts at byte `at`.
     pub fn tok_at(&self, at: usize) -> Option<usize> {
@@ -386,7 +408,7 @@ impl FileInfo {
             {
                 return j;
             }
-            j += 1;
+            j = self.string_pair(j).filter(|&p| p > j).unwrap_or(j) + 1;
         }
         j
     }
@@ -3097,7 +3119,10 @@ impl<'a> Resolver<'a> {
         }
         // `x as T`
         let mut depth = 0;
-        for k in (a..b).rev() {
+        let mut k = b;
+        while k > a {
+            k -= 1;
+            k = f.string_pair(k).filter(|o| (a..k).contains(o)).unwrap_or(k);
             match f.t(k) {
                 ")" | "]" | "}" => depth += 1,
                 "(" | "[" | "{" => depth -= 1,
@@ -3769,6 +3794,12 @@ impl<'a> Resolver<'a> {
                 return None;
             }
             k -= 1;
+            if let Some(o) = f.string_pair(k) {
+                if o > k {
+                    return None; // `i` is in a template of this string
+                }
+                k = o;
+            }
             match f.t(k) {
                 ")" | "]" | "}" => depth += 1,
                 "[" | "{" => {
@@ -4802,6 +4833,7 @@ impl FileInfo {
                     || matches!(self.t(p), "this" | "super")
                     || matches!(self.kind(p), Some(Tok::Str | Tok::Num)) =>
                 {
+                    let p = self.string_pair(p).filter(|&o| o < p).unwrap_or(p);
                     k = p;
                     if p == 0 || !matches!(self.t(p - 1), "." | "?") {
                         if p > 0 && self.t(p - 1) == "." {
@@ -5640,7 +5672,7 @@ fn split_args_tokens(f: &FileInfo, open: usize) -> Vec<(usize, usize)> {
             }
             _ => {}
         }
-        k += 1;
+        k = f.string_pair(k).filter(|&p| p > k).unwrap_or(k) + 1;
     }
     if s < close {
         out.push((s, close));
@@ -6346,6 +6378,23 @@ mod tests {
         assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a template is a String");
         let uses = usages_of(&r, "/p/Seat.kt", "name", 2, &["/p/U.kt", "/p/J.java"]);
         assert_eq!(uses, ["/p/U.kt:5", "/p/U.kt:7"], "Java has no templates");
+    }
+
+    /// The code in a template says nothing about the type of the string or the end of its expression.
+    #[test]
+    fn a_string_with_code_in_it_is_a_string() {
+        for value in [
+            "\"${n ?: 0}\"", "\"${n as Int}\"", "\"a $n b ${n ?: \"${n as Int}\"} c $n\"", "\"$n${n ?: 0}$n\"",
+            "\"\"\"${\n    n\n} and ${\n    n ?: 0\n}\"\"\"", "\"${if (n == 0) n else 1}\"", "if (n == 0) \"${n}\" else \"${n ?: 0}\"",
+        ] {
+            let u = format!(
+                "package a\nfun show(s: String) = 1\nfun show(n: Int) = 2\nfun f(n: Int) {{\n    val s = {value}\n    show(s)\n    show({value})\n}}\n"
+            );
+            let (i, t) = project(&[("/p/U.kt", &u)]);
+            let r = Resolver::new(&i, &t);
+            assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a variable: {value}");
+            assert_eq!(at(&r, "/p/U.kt", "show", 4), "/p/U.kt:2", "an argument: {value}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::lexer::{Tok, Token, is_keyword, lex, lex_names};
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::Path;
 
 /// Byte ranges where `name` is used as an identifier (also as `` `name` ``). Strings and comments are skipped.
 pub fn occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
@@ -13,9 +14,12 @@ pub fn occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
     named(lex_names(text), text, name)
 }
 
-/// [`occurrences`] in Java, whose strings have no templates.
-pub fn java_occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
-    named(lex(text), text, name)
+/// [`occurrences`] in the file `path`: a Java string has no templates.
+pub fn occurrences_in(path: &Path, text: &str, name: &str) -> Vec<Range<usize>> {
+    if path.extension().is_some_and(|e| e == "java") {
+        return named(lex(text), text, name);
+    }
+    occurrences(text, name)
 }
 
 fn named(toks: Vec<Token>, text: &str, name: &str) -> Vec<Range<usize>> {
@@ -217,7 +221,7 @@ mod tests {
         let t = "val s = \"user $user ${user.name} \\$user\"";
         let r = occurrences(t, "user");
         assert_eq!(r.iter().map(|r| r.start).collect::<Vec<_>>(), [15, 22]);
-        assert!(java_occurrences(t, "user").is_empty());
+        assert!(occurrences_in(Path::new("A.java"), t, "user").is_empty());
     }
 
     #[test]
