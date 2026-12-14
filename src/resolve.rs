@@ -158,14 +158,16 @@ impl FileInfo {
                 let on = s.starts_with('}') || i > 1 && piece(i - 2, "$") && toks[i - 1].range.end == t.range.start;
                 let more = piece(i, "$") || piece(i, "${");
                 if !on && more {
-                    strings.push(i);
+                    strings.push((i, stack.len()));
                 } else if on
                     && !more
-                    && let Some(o) = strings.pop()
+                    && let Some((o, open)) = strings.pop()
                 {
                     pairs[o] = i as u32;
                     pairs[i] = o as u32;
+                    stack.truncate(open); // a bracket left open in the string ends with it
                 }
+                continue;
             }
             match s {
                 "(" | "[" | "{" => stack.push(i),
@@ -6378,6 +6380,22 @@ mod tests {
         assert_eq!(at(&r, "/p/U.kt", "show", 3), "/p/U.kt:2", "a template is a String");
         let uses = usages_of(&r, "/p/Seat.kt", "name", 2, &["/p/U.kt", "/p/J.java"]);
         assert_eq!(uses, ["/p/U.kt:5", "/p/U.kt:7"], "Java has no templates");
+    }
+
+    #[test]
+    fn brackets_in_a_string_do_not_move_the_ones_after_it() {
+        for value in ["\"${s.count { it == '}' }}\"", "\"${s.count { it == '{' }}\"", "\"${s.get(}\"", "\"${s"] {
+            let u = format!(
+                "package a\nclass A(val s: String) {{\n    fun f() {{\n        val x = {value}\n    }}\n    fun g() = this\n}}\nfun s() = 1\nfun h() = s()\n"
+            );
+            let (i, t) = project(&[("/p/U.kt", &u)]);
+            let r = Resolver::new(&i, &t);
+            let last = crate::refactor::occurrences(&u, "s").len();
+            assert_eq!(at(&r, "/p/U.kt", "s", last), "/p/U.kt:8", "not the property of A: {value}");
+            let f = r.file(Path::new("/p/U.kt")).unwrap();
+            let open = (0..f.toks.len()).find(|&k| f.t(k) == "{").unwrap();
+            assert_eq!(f.pair(open).map(|k| f.text[..f.start(k)].matches('\n').count() + 1), Some(7), "the class: {value}");
+        }
     }
 
     /// The code in a template says nothing about the type of the string or the end of its expression.

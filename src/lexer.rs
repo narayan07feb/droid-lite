@@ -197,6 +197,13 @@ fn template_end(b: &[u8], mut i: usize) -> usize {
                 }
             }
             b'"' => i = skip_quoted(b, i) - 1,
+            // a brace or a quote in a char literal, up to `'\u007D'` (not the `'` of a word)
+            b'\'' => {
+                let end = skip_quoted(b, i);
+                if (3..=8).contains(&(end - i)) && b[end - 1] == b'\'' {
+                    i = end - 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -286,6 +293,7 @@ mod tests {
         assert_eq!(names("\"\"\"$a\n${b(\"}\")} \\$c\"\"\""), ["a", "b", "c"]);
         assert_eq!(names(r#""\$no $5 ${} $" + yes"#), ["yes"]);
         assert_eq!(names("'$' + \"${near"), ["near"]);
+        assert_eq!(names(r#""${a { it == '}' }} ${b('"', '\'', '\u007D')} $c""#), ["a", "it", "b", "c"]);
         // the text around the code stays a string from its first piece to its last
         let ends = lex_names(r#""${a}""#);
         assert_eq!((ends[0].kind, ends[2].kind, ends.len()), (Tok::Str, Tok::Str, 3));
