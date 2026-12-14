@@ -410,7 +410,8 @@ impl FileInfo {
                 && !matches!(self.t(j), "." | "?" | ":" | "*" | "/" | "&" | "|" | "=" | "as")
                 // (in Kotlin `++n` or `-n` on the next line is a statement of its own)
                 && !(matches!(self.t(j), "+" | "-") && (self.java || self.arrow(j)))
-                && !matches!(self.t(j - 1), "." | "=" | "(" | "," | "+" | "-" | "&" | "|")
+                && (self.postfix(j - 1)
+                    || !matches!(self.t(j - 1), "." | "=" | "(" | "," | "+" | "-" | "&" | "|"))
                 && !(j > 1 && self.arrow(j - 2))
             {
                 return j;
@@ -418,6 +419,15 @@ impl FileInfo {
             j = self.string_pair(j).filter(|&p| p > j).unwrap_or(j) + 1;
         }
         j
+    }
+
+    /// Whether token `i` ends the `++` or `--` after a value (`val id = next++`).
+    fn postfix(&self, i: usize) -> bool {
+        matches!(self.t(i), "+" | "-")
+            && i > 1
+            && self.t(i - 1) == self.t(i)
+            && self.end(i - 1) == self.start(i)
+            && self.ends_value(i - 2)
     }
 
     /// Whether a value can end at token `i` (not at an operator, `else` or `if (…)`).
@@ -429,6 +439,7 @@ impl FileInfo {
             || matches!(self.kind(i), Some(Tok::Str | Tok::Num))
             || matches!(self.t(i), "]" | "}" | "!" | "this" | "null" | "true" | "false")
             || self.t(i) == ")" && !of_if()
+            || self.postfix(i)
     }
 
     /// Innermost `{ … }` (token indexes) around token `i`.
@@ -6604,6 +6615,11 @@ fun button(tap: (() -> Unit)? = null) {
     class Box<T>(val t: T) where T : Any {
         fun grab(n: Int) = n
     }
+    var next = 0
+    val id = next++
+    println(id)
+    val low = next--
+    (low as Any).hashCode()
 }
 enum class Kind {
     A {
@@ -6638,8 +6654,10 @@ class Page(val n: Int)
         assert_eq!(line("tap", 3), 31, "the parameter, in the value of the new one");
         assert_eq!(line("tap", 4), 32, "the nearest variable, also when its type is not known");
         assert_eq!(line("page", 4), 34, "a variable with a type that is no function");
+        assert_eq!(line("id", 2), 44, "its value ends at the ++");
+        assert_eq!(line("low", 2), 46, "also before a `(`");
         assert_ne!(line("grab", 1), 41, "a member of a class with `where`");
-        assert_ne!(line("label", 1), 46, "a member of an enum entry");
+        assert_ne!(line("label", 1), 51, "a member of an enum entry");
         let value = |f: &FileInfo, name: &str| {
             let l = f.locals.iter().find(|l| l.name == name).unwrap();
             let i = l.init.unwrap();
