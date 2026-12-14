@@ -1591,12 +1591,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult\n\
                              ^^^^^^^\n\
 Users/n/a/Screen.kt:6:30: error: unresolved reference 'result'.\n\
 import androidx.activity.result.IntentSenderRequest\n\
-/Users/n/a/Screen.kt:17:22: error: unresolved reference 'designsystem'.\n\
-import org.example.kit.neem.component.scaffold.Scaffold\n\
-/Users/n/a/Screen.kt:18:22: error: unresolved reference 'designsystem'.\n\
-import org.example.kit.neem.component.toast.ToastVariant\n";
+/Users/n/a/Screen.kt:17:22: error: unresolved reference 'badge'.\n\
+import org.example.kit.badge.part.frame.Frame\n\
+/Users/n/a/Screen.kt:18:22: error: unresolved reference 'badge'.\n\
+import org.example.kit.badge.part.label.LabelKind\n";
         let s = short_error(text, f);
-        assert!(s.starts_with("Not found (3 packages):\n  androidx.activity.compose (1)\n  androidx.activity.result (1)\n  org.example.kit.neem (2)"), "{s}");
+        assert!(s.starts_with("Not found (3 packages):\n  androidx.activity.compose (1)\n  androidx.activity.result (1)\n  org.example.kit.badge (2)"), "{s}");
         assert!(s.contains("\nScreen.kt:5:30: error: unresolved reference 'compose'."), "{s}");
         assert!(!s.contains("Users/n"), "paths cut to the file name, with or without the leading /: {s}");
         assert!(s.ends_with("… 1 more errors"), "{s}");
@@ -1955,7 +1955,7 @@ import org.example.kit.neem.component.toast.ToastVariant\n";
         let ids = |java: &str| -> Vec<u32> {
             java.lines().filter_map(|l| l.split("= 0x").nth(1)).map(|h| u32::from_str_radix(h.trim_end_matches(';'), 16).unwrap()).collect()
         };
-        let rtxt = "int string title 0x0\nint drawable icon 0x0\nint styleable Neem_tint 0\n";
+        let rtxt = "int string title 0x0\nint drawable icon 0x0\nint styleable Badge_tint 0\n";
         // two calls (a second engine, or a later read of the libraries): each starts from the file
         let a = ids(&library_r_java(&d, "lib.a", rtxt).unwrap());
         let b = ids(&library_r_java(&d, "lib.b", rtxt).unwrap());
