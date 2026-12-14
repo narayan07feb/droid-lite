@@ -397,7 +397,7 @@ fn compose_res(module: &Path) -> (Vec<PathBuf>, Option<ComposeAssets>) {
     (kt, assets)
 }
 
-/// `namespace = "org.example.feature.onboarding"` (or `android.namespace = …`) in a build file.
+/// `namespace = "org.example.feature.settings"` (or `android.namespace = …`) in a build file.
 fn namespace_of(build: &str) -> Option<String> {
     build.lines().map(str::trim).find_map(|l| {
         let rest = l.strip_prefix("android.").unwrap_or(l).strip_prefix("namespace")?.trim_start();
@@ -504,7 +504,7 @@ pub fn r_java(namespace: &str, res_dirs: &[PathBuf], next: &mut u32) -> String {
 }
 
 /// `R.java` of a library from its `R.txt` (an aar ships one): `int string title 0x7f0b0001`,
-/// `int[] styleable Neem { 0x1, 0x2 }`, `int styleable Neem_tint 0`. A library's R.txt has
+/// `int[] styleable Badge { 0x1, 0x2 }`, `int styleable Badge_tint 0`. A library's R.txt has
 /// placeholder ids (the app build gives the real ones), and Android rejects some of them (View.setTag
 /// needs an app id), so every resource gets a fresh `0x7f…` id from `next`; styleable indexes stay.
 pub fn r_txt_java(package: &str, r_txt: &str, next: &mut u32) -> String {
@@ -566,11 +566,11 @@ mod tests {
         assert_eq!(r, ["a.ui"]);
         assert!(pk.closure(&screen, &text, 2).is_err(), "a limit stops a closure that grows too big");
         // a file the open one needs that calls back into it: the open file is compiled with the project code
-        let host = write(&d, "feature/ui/src/main/kotlin/a/ui/Host.kt", "package a.ui\n\nfun host() { PrimerScreen() }\n");
-        let primer = write(&d, "feature/ui/src/main/kotlin/a/ui/PrimerScreen.kt", "package a.ui\n\ninternal fun PrimerScreen() { host() }\n");
-        let pk3 = Packages::read(&[host.clone(), primer.clone()]);
-        let (f3, _) = pk3.closure(&primer, &std::fs::read_to_string(&primer).unwrap(), 10).unwrap();
-        assert_eq!(f3, [host, primer.clone()], "the open file comes along when project code calls it");
+        let host = write(&d, "feature/ui/src/main/kotlin/a/ui/Host.kt", "package a.ui\n\nfun host() { IntroScreen() }\n");
+        let intro = write(&d, "feature/ui/src/main/kotlin/a/ui/IntroScreen.kt", "package a.ui\n\ninternal fun IntroScreen() { host() }\n");
+        let pk3 = Packages::read(&[host.clone(), intro.clone()]);
+        let (f3, _) = pk3.closure(&intro, &std::fs::read_to_string(&intro).unwrap(), 10).unwrap();
+        assert_eq!(f3, [host, intro.clone()], "the open file comes along when project code calls it");
         let (f4, _) = pk.closure(&screen, &text, 100).unwrap();
         assert!(!f4.contains(&screen), "not when nothing calls back");
         let fq = write(&d, "feature/ui/src/main/kotlin/a/ui/sub/Font.kt", "package a.ui.sub\n\nval f = a.ui.R.font.x\n");
@@ -630,8 +630,8 @@ mod tests {
 
     #[test]
     fn declared_names_cover_extensions_and_generics() {
-        let d = declared("internal fun Array<out LoggerIntegration>.breadcrumbLogger(x: Int) = 1\nfun <T> List<T>.second(): T = this[1]\nval String.shout get() = this\ndata class UiState(val a: Int)\nprivate object Keys\nsuspend fun load() {}\n");
-        for n in ["breadcrumbLogger", "second", "shout", "UiState", "Keys", "load"] {
+        let d = declared("internal fun Array<out Shape>.outlines(x: Int) = 1\nfun <T> List<T>.second(): T = this[1]\nval String.shout get() = this\ndata class UiState(val a: Int)\nprivate object Keys\nsuspend fun load() {}\n");
+        for n in ["outlines", "second", "shout", "UiState", "Keys", "load"] {
             assert!(d.contains(n), "{n} in {d:?}");
         }
     }
@@ -641,29 +641,29 @@ mod tests {
         let mut next = 0x7f00_0000;
         let java = r_txt_java(
             "org.example.kit.font",
-            "int font circular_std_book 0x0\nint id holder 0x0\nint[] styleable Neem { 0x7f010001, 0x7f010002 }\nint styleable Neem_tint 0\n",
+            "int font sans_regular 0x0\nint id holder 0x0\nint[] styleable Badge { 0x7f010001, 0x7f010002 }\nint styleable Badge_tint 0\n",
             &mut next,
         );
         assert!(java.contains("package org.example.kit.font;"));
-        assert!(java.contains("class font {\n    public static final int circular_std_book = 0x7f000001;"), "{java}");
+        assert!(java.contains("class font {\n    public static final int sans_regular = 0x7f000001;"), "{java}");
         assert!(java.contains("public static final int holder = 0x7f000002;"), "placeholder ids become app ids: {java}");
-        assert!(java.contains("public static final int[] Neem = new int[] { 0x7f010001, 0x7f010002 };"));
-        assert!(java.contains("public static final int Neem_tint = 0;"));
+        assert!(java.contains("public static final int[] Badge = new int[] { 0x7f010001, 0x7f010002 };"));
+        assert!(java.contains("public static final int Badge_tint = 0;"));
     }
 
     #[test]
     fn r_java_lists_every_resource_name() {
         let d = std::env::temp_dir().join(format!("dl-rjava-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        write(&d, "values/strings.xml", "<resources>\n<string name=\"phone_title\">P</string>\n<plurals name=\"days\"><item quantity=\"one\">d</item></plurals>\n<style name=\"Theme.App\"/>\n<declare-styleable name=\"Neem\"><attr name=\"tint\" format=\"color\"/><attr name=\"android:text\"/></declare-styleable>\n<item name=\"anchor\" type=\"id\"/>\n</resources>\n");
+        write(&d, "values/strings.xml", "<resources>\n<string name=\"phone_title\">P</string>\n<plurals name=\"days\"><item quantity=\"one\">d</item></plurals>\n<style name=\"Theme.App\"/>\n<declare-styleable name=\"Badge\"><attr name=\"tint\" format=\"color\"/><attr name=\"android:text\"/></declare-styleable>\n<item name=\"anchor\" type=\"id\"/>\n</resources>\n");
         write(&d, "drawable/ic_phone.xml", "<vector/>");
         write(&d, "drawable-night/ic_phone.xml", "<vector/>");
         write(&d, "layout/row.xml", "<LinearLayout android:id=\"@+id/row_root\"/>");
         let mut next = 0x7f00_0000;
         let java = r_java("a.ui", std::slice::from_ref(&d), &mut next);
         for want in ["package a.ui;", "class string", "phone_title", "class plurals", "days", "class style", "Theme_App",
-            "class drawable", "ic_phone", "class layout", "row", "row_root", "anchor", "int[] Neem = new int[2]",
-            "Neem_tint = 0", "Neem_android_text = 1", "class attr", "tint"] {
+            "class drawable", "ic_phone", "class layout", "row", "row_root", "anchor", "int[] Badge = new int[2]",
+            "Badge_tint = 0", "Badge_android_text = 1", "class attr", "tint"] {
             assert!(java.contains(want), "{want} missing in:\n{java}");
         }
         assert_eq!(java.matches("ic_phone").count(), 1, "one name per resource across qualifiers");
