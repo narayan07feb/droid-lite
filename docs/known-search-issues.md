@@ -6,7 +6,7 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 - Repro: Go to Class, query `'12a`, a name `x12A` (or `x12a`). Expected: found. Actual: not found.
 - Cause: nucleo 0.3.1 `exact.rs` `substring_match_ascii`, the `Some(len)` case: when the first lowercase letter of the needle is at index 2 or later, it searches the lowercase needle with case (`memmem`) in a haystack cut short by that index.
-- The same query with a capital (`'12A`) finds the name: `rank` then also tries the query with the old case rule.
+- The same query with a capital (`'12A`) finds the name: a query with nucleo syntax and a capital keeps the old case rule.
 
 ## 2. A final sigma in a name trips a nucleo debug check
 

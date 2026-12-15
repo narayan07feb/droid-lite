@@ -1130,17 +1130,9 @@ fn rank<T>(
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
     // Go to dialogs only: completion keeps its own rule
     let goto = matches!(case, CaseMatching::Ignore);
-    let mut pattern = Pattern::parse(query, case, Normalization::Smart);
-    // the earlier search, for a query or a name outside ASCII (Kotlin and Java names are ASCII)
+    // the earlier search: for a name outside ASCII (Kotlin and Java names are ASCII), and the case
+    // rule of any query the piece rule does not check
     let old = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    // nucleo's `'` search in any case misses `x12A` for `'12a` (docs/known-search-issues.md): a
-    // name the old case rule finds stays found, and one a `!` word hid stays hidden (`x !12A`)
-    let smart = (goto && query.contains(['\'', '!'])).then_some(&old);
-    for (a, b) in pattern.atoms.iter_mut().zip(smart.iter().flat_map(|s| &s.atoms)) {
-        if a.negative {
-            *a = b.clone();
-        }
-    }
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
@@ -1160,9 +1152,13 @@ fn rank<T>(
         && !lower
         && short
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-    // past that IntelliJ asks for the query's letters together, in any case (`matchBySubstring`)
-    let together: Option<Vec<u8>> = (goto && !syntax && !short)
-        .then(|| core.bytes().filter(|c| !matches!(c, b' ' | b'*')).collect());
+    // any case only where the piece rule decides (one word, no space around it): another query
+    // with a capital (`Main Activity`, `File `, `User$VH`, past 100 letters) keeps the case rule
+    // of the earlier search, so it finds no name that search did not (a lowercase query: any case)
+    let pattern = match plain && core.len() == query.len() {
+        true => Pattern::parse(query, case, Normalization::Smart),
+        false => old.clone(),
+    };
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
     // shortcut: only the last letter is checked, and any space in the name lets it through
@@ -1208,13 +1204,7 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            if together.as_ref().is_some_and(|q| !by_substring(q, k.as_bytes())) {
-                return None;
-            }
-            let s = match pattern.score(Utf32Str::new(k, &mut buf), &mut matcher) {
-                Some(s) => s,
-                None => smart.as_ref()?.score(Utf32Str::new(k, &mut buf), &mut matcher)?,
-            };
+            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1285,25 +1275,6 @@ fn word_start(name: &str, i: usize) -> bool {
 /// IntelliJ's `isLetterOrDigit`. shortcut: digits outside ASCII count as no letter.
 fn letter(c: char) -> bool {
     c.is_alphabetic() || c.is_ascii_digit()
-}
-
-/// IntelliJ `matchBySubstring` for a query past 100 characters (Go to's `*` first): from some
-/// start the name has the query's letters `q` together in any case, its spaces and `*` skipped.
-/// As IntelliJ, a name that ends first still matches (`meaningfulCharsMatchAt`).
-fn by_substring(q: &[u8], name: &[u8]) -> bool {
-    let at = |start: usize| {
-        let (mut j, mut p) = (0, start);
-        while p < name.len() && j < q.len() {
-            match name[p] {
-                c if c.eq_ignore_ascii_case(&q[j]) => j += 1,
-                b' ' | b'*' => {}
-                _ => return false,
-            }
-            p += 1;
-        }
-        p > start
-    };
-    name.len() >= q.len() && (0..=name.len() - q.len()).any(at)
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1636,32 +1607,24 @@ mod tests {
         assert_eq!(found("foo !test ", &["foobar"]), ["foobar"]);
         assert_eq!(found("New\\ File", &["New File"]), ["New File"]);
         // a query is cut at 1000 letters (no typed query is longer): nucleo's score cannot overflow
-        for (q, n) in [("A", "a"), ("a", "a")] {
-            let (q, n) = (q.repeat(2521), n.repeat(2521));
+        for c in ["A", "a"] {
+            let (q, n) = (c.repeat(2521), c.repeat(2521));
             assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         }
-        // Go to adds `*`: a query of 100 letters already has no camel humps (IntelliJ)
-        let (q, n) = (format!("AbC{}", "d".repeat(97)), format!("xabc{}", "d".repeat(97)));
-        assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
-        // a `'` word with a digit first finds what master finds (`'12a` alone: a tracked issue)
+        // a query with a capital that is not one word keeps the earlier case rule: no name that
+        // search hid (`Main Activity`: not `MainInactivity`, `File `: not `fileName`, `User$VH`,
+        // nucleo's `'` and `!`, a query of 100 letters); one word still finds both
+        assert!(found("Main Activity", &["MainInactivity"]).is_empty());
+        assert!(found("File ", &["fileName"]).is_empty());
+        assert!(found("User$VH", &["User$Viewholder"]).is_empty());
         assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
-        // a `!` word hides what the old case rule hid
         assert!(found("x !12A", &["x12A"]).is_empty());
-        // past 100 the query's letters stand together in the name, in any case
-        let (q, c) = (format!("Ab{}", "c".repeat(100)), "c".repeat(50));
-        let names = [format!("xab{}", "C".repeat(100)), format!("ab{c}x{c}")];
-        let all = rank_by(&q, names.iter(), |n| n, 10);
-        assert_eq!(all.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [&names[0]]);
-        // as IntelliJ, past 100 a match may reach the end of the name (`... Machines.pdf f`)
-        let n = format!("a b{}.pdf", "c".repeat(100));
-        assert_eq!(rank_by(&format!("{n} f"), [n.as_str()].iter(), |n| n, 10).len(), 1);
+        let (q, n) = (format!("AbC{}", "d".repeat(97)), format!("xabc{}", "d".repeat(97)));
+        assert!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).is_empty());
+        assert_eq!(found("File", &["fileName", "FileName"]).len(), 2);
         // a `$` inside a word is a name (`User$ViewHolder`), not nucleo syntax: space rule kept
-        assert!(found("USER$View ", &["User$ViewHolder.class"]).is_empty());
+        assert!(found("user$view ", &["User$ViewHolder.class"]).is_empty());
         assert!(found("it's ", &["it'sMine"]).is_empty());
-        // past 100 spaces in the name are skipped
-        let q = format!("A b{}", "c".repeat(100));
-        let names = [format!("a b{}.pdf", "c".repeat(100))];
-        assert_eq!(rank_by(&q, names.iter(), |n| n, 10).len(), 1);
         // a query or a name outside ASCII: the earlier search, unchanged (`Mf` finds the Hindi or
         // kana name, `FB` and the Cyrillic `КТ` stay case sensitive; an ASCII name in any case)
         let hindi = "My\u{939}\u{93f}\u{902}\u{926}\u{940}file.kt";
