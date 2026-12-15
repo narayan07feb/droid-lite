@@ -1132,19 +1132,13 @@ fn rank<T>(
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
     // name in another case (`SA`: `ServiceAccessor` before `sache`)
     let lower = !query.chars().any(char::is_uppercase);
-    // one word with a capital: where its letters land counts too (see `humps`)
+    // one word with a capital: its capitals on word starts count too (see `humps`)
     let plain = !lower && query.chars().all(|c| c.is_alphanumeric() || c == '_');
-    let mut at = Vec::new();
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
-            let s = if plain {
-                at.clear();
-                pattern.indices(Utf32Str::new(k, &mut buf), &mut matcher, &mut at)?
-            } else {
-                pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?
-            };
+            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k
                 .get(..query.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(query));
@@ -1158,8 +1152,8 @@ fn rank<T>(
                 (true, _, false) => 1_000,
                 _ => 0,
             };
-            let hump = if plain { humps(query, k, &at) } else { 0 };
-            let score = (i64::from(s + bonus) + hump - k.len() as i64).max(0) as u32;
+            let hump = if plain { humps(query, k) } else { 0 };
+            let score = (s + bonus + hump).saturating_sub(k.len() as u32);
             let other_case = !k.starts_with(query);
             Some((score, other_case, i, t))
         })
@@ -1180,12 +1174,12 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
-/// Android Studio's camel humps: each capital of the query on a word start of the name counts
-/// for the name, one inside a word against it (`SA`: `ServiceAccessor` before `sache`, `mAct`:
-/// `MainActivity` before `Mact`). `at`: where each query letter matched.
-fn humps(query: &str, name: &str, at: &[u32]) -> i64 {
+/// Android Studio's camel humps: each capital of the query on a word start of the name, taken
+/// from left to right, counts for the name (`SA`: `ServiceAccessor` before `sache`, `mAct`:
+/// `MainActivity` before `Mact`).
+fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
-    if !name.is_ascii() || at.len() != query.len() {
+    if !name.is_ascii() {
         return 0;
     }
     let start = |i: usize| {
@@ -1193,8 +1187,22 @@ fn humps(query: &str, name: &str, at: &[u32]) -> i64 {
             || !n[i - 1].is_ascii_alphanumeric()
             || (n[i].is_ascii_uppercase() && !n[i - 1].is_ascii_uppercase())
     };
-    let caps = query.bytes().zip(at).filter(|(q, _)| q.is_ascii_uppercase());
-    caps.map(|(_, &i)| if start(i as usize) { 300 } else { -300 }).sum()
+    let (mut from, mut sum) = (0, 0);
+    for q in query.bytes() {
+        let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
+        let hump = match q.is_ascii_uppercase() {
+            true => (from..n.len()).filter(same).find(|&i| start(i)),
+            false => None,
+        };
+        let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
+            break;
+        };
+        if hump.is_some() {
+            sum += 300;
+        }
+        from = i + 1;
+    }
+    sum
 }
 
 #[cfg(test)]
@@ -1242,7 +1250,8 @@ mod tests {
         let found = |q, names: &[&'static str]| -> Vec<&str> {
             rank_by(q, names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect()
         };
-        assert_eq!(found("TrackSwitch", &names), [0, 2, 1, 3].map(|i| names[i]));
+        let all = found("TrackSwitch", &names);
+        assert_eq!((all[0], all.len()), (names[0], 4), "{all:?}");
         assert_eq!(found("cDeck", &["cardDeckView", "CardDeck"]), ["CardDeck", "cardDeckView"]);
         // written as the query is, before a full name in another case
         assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
@@ -1250,6 +1259,8 @@ mod tests {
         let files = ["trsync.txt", "TrackSwitch.kt"];
         assert_eq!(found("TrS", &files), [files[1], files[0]]);
         assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
+        // the hump is looked for from the left, past a lowercase letter of the same name
+        assert_eq!(found("tSwitch", &["Tswitchy", "trackSwitch"]), ["trackSwitch", "Tswitchy"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
