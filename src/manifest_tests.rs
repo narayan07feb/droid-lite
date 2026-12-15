@@ -99,19 +99,22 @@ impl Fixture {
         let build = Build::new(&self.0.join(module), variant);
         let text = edit(fs::read_to_string(&build.report).unwrap());
         fs::write(&build.report, text).unwrap();
-        // The merged XML must stay at least as new as the sources the test adds.
+        // The merged XML must stay at least as new as the sources the test adds. The report gets
+        // the same time: the file system's write time can be a few microseconds before `now`.
         let xml = [build.xml.clone()]
             .into_iter()
             .chain(build.library_xml_candidates())
             .find(|xml| xml.exists())
             .unwrap();
         let now = SystemTime::now();
-        fs::File::options()
-            .write(true)
-            .open(xml)
-            .unwrap()
-            .set_modified(now)
-            .unwrap();
+        for path in [xml, build.report] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now)
+                .unwrap();
+        }
         if module != "app" {
             // The app merged this module's outputs after they were written.
             let app = Build::new(&self.0.join("app"), variant);
