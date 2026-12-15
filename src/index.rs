@@ -1158,6 +1158,9 @@ fn rank<T>(
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
+            // nucleo first: it turns most names away fast, and each name the rules below keep has
+            // the query's letters in order, so nucleo keeps it too (search speed)
+            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             if plain && !pieces(core.as_bytes(), k, mixed, &mut ends, &mut next) {
                 return None;
             }
@@ -1170,7 +1173,6 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1257,13 +1259,10 @@ fn pieces(
     ends: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
-    // most names lack a letter: out before any table (memchr: this runs on every name)
-    let (n, mut at) = (name.as_bytes(), 0);
-    for q in query {
-        match memchr::memchr2(q.to_ascii_lowercase(), q.to_ascii_uppercase(), &n[at..]) {
-            Some(i) => at += i + 1,
-            None => return false,
-        }
+    // a name without the query's letters in order: out before any table
+    let mut rest = name.bytes();
+    if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
+        return false;
     }
     bits(query, name.as_bytes(), mixed).unwrap_or_else(|| table(query, name, mixed, ends, next))
 }
