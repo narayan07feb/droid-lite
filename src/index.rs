@@ -1132,11 +1132,12 @@ fn rank<T>(
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
     // name in another case (`SA`: `ServiceAccessor` before `sache`)
     let lower = !query.chars().any(char::is_uppercase);
-    // one word with a capital: its capitals on word starts count too (see `humps`)
-    // (Go to dialogs only: completion keeps its own rule)
-    let plain = matches!(case, CaseMatching::Ignore)
+    // Go to dialogs only: completion keeps its own rule
+    let goto = matches!(case, CaseMatching::Ignore);
+    // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
+    let plain = goto
         && !lower
-        && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        && query.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     let mixed =
         query.chars().any(char::is_lowercase) && query.chars().skip(1).any(char::is_uppercase);
@@ -1155,11 +1156,12 @@ fn rank<T>(
             let exact = k.len() == query.len();
             // written as the query is first, even before a full name in another case
             // (`xfile`: `xfile_baton` before `XFile`)
-            let bonus = match (prefix && lower, k.starts_with(query), exact) {
-                (_, true, true) => 40_000,
-                (_, true, false) => 20_000,
-                (true, _, true) => 10_000,
-                (true, _, false) => 1_000,
+            // (completion: a prefix in any case, as before)
+            let bonus = match (goto && k.starts_with(query), prefix && (lower || !goto), exact) {
+                (true, _, true) => 40_000,
+                (true, _, false) => 20_000,
+                (_, true, true) => 10_000,
+                (_, true, false) => 1_000,
                 _ => 0,
             };
             let hump = if plain { humps(query, k) } else { 0 };
@@ -1184,18 +1186,21 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
-/// As IntelliJ's `isWordStart`: a letter or digit that is the first, a digit, one after a
-/// non-letter, a capital after a lowercase letter, or a capital after a capital when a lowercase
-/// letter follows (`SDKAdapter`: `A`). A byte of a non-ASCII letter counts as a lowercase letter.
-fn word_start(n: &[u8], i: usize) -> bool {
-    let letter = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80;
-    let lower = |b: &u8| b.is_ascii_lowercase() || *b >= 0x80;
-    letter(n[i])
-        && (i == 0
-            || n[i].is_ascii_digit()
-            || !letter(n[i - 1])
-            || (n[i].is_ascii_uppercase()
-                && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(lower))))
+/// As IntelliJ's `isWordStart`: a digit, a capital after a non-capital, a capital after a capital
+/// when a lowercase letter follows (`SDKAdapter`: `A`), or a letter after no letter or digit.
+fn word_start(name: &str, i: usize) -> bool {
+    if !name.is_char_boundary(i) {
+        return false;
+    }
+    let mut next = name[i..].chars();
+    let (Some(c), prev) = (next.next(), name[..i].chars().next_back()) else {
+        return false;
+    };
+    if c.is_uppercase() {
+        let lower_next = next.next().is_some_and(char::is_lowercase);
+        return !prev.is_some_and(char::is_uppercase) || lower_next;
+    }
+    c.is_numeric() || (c.is_alphabetic() && !prev.is_some_and(char::is_alphanumeric))
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1222,9 +1227,9 @@ fn pieces(
     let m = query.len().min(3);
     // a first piece inside a word: its first `m` letters together from byte `s`
     let mid = |s: usize| {
-        !word_start(n, s)
+        (0..m).all(|j| fits(j, s + j))
             && !(mixed && query[0].is_ascii_uppercase() && !n[s].is_ascii_uppercase())
-            && (0..m).all(|j| fits(j, s + j))
+            && !word_start(name, s)
     };
     // ends[j]: the query so far can end just before byte j
     ends.clear();
@@ -1242,7 +1247,7 @@ fn pieces(
             if !fits(k, i) {
                 continue;
             }
-            let start = word_start(n, i) || !q.is_ascii_alphanumeric();
+            let start = word_start(name, i) || !q.is_ascii_alphanumeric();
             next[i + 1] = if k == 0 { start } else { ends[i] || (before && start && may_start) };
         }
         if k + 1 == m {
@@ -1265,7 +1270,7 @@ fn pieces(
 /// jumps over after its first letter counts against it (IntelliJ's `skippedHumps`).
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
-    let start = |i: usize| word_start(n, i);
+    let start = |i: usize| word_start(name, i);
     let (mut from, mut sum, mut skipped) = (0, 0u32, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
@@ -1361,6 +1366,10 @@ mod tests {
         assert_eq!(found("V12", &["v102", "View12"]), ["View12"]);
         // a capital before a non-ASCII lowercase letter starts a word
         assert_eq!(found("PB", &["PDFB\u{fc}cher"]), ["PDFB\u{fc}cher"]);
+        // a separator in the query: still pieces (`.kt` does not let `s` start one)
+        assert_eq!(found("PS.kt", &["Pass.kt", "PlayState.kt"]), ["PlayState.kt"]);
+        // a letter after punctuation outside ASCII starts a word
+        assert_eq!(found("Fb", &["Foo\u{2013}bar.kt"]), ["Foo\u{2013}bar.kt"]);
         // a separator is no word start: two of them skip no hump
         assert_eq!(humps("FB", "Foo__Bar"), 600);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
@@ -1391,6 +1400,9 @@ mod tests {
         assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["Track"]);
         let names = rank_names("ArrLst", ["ArrayList"].into_iter(), 10);
         assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["ArrayList"]);
+        // and its order: an exact name in any case before a longer one
+        let names = rank_names("view", ["view01", "View"].into_iter(), 1);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["View"]);
     }
 
     #[test]
