@@ -922,21 +922,13 @@ impl FileInfo {
     }
 
     /// Whether `at` is in the value of the Kotlin variable `l`, where its name is not known yet
-    /// (`val room = room()`). Only the line of the value counts, with the brackets opened on it:
-    /// a later line is a statement of its own more often than not.
+    /// (`val room = room()`). Only the line of the value counts, with the brackets opened on it
+    /// (`expr_end` steps over them): a later line is a statement of its own more often than not.
     fn in_own_value(&self, l: &Local, at: usize) -> bool {
         !self.java
             && l.init.filter(|&i| self.start(i) <= at).is_some_and(|i| {
-                let mut line = i;
-                while line < self.toks.len() && !(line > i && self.newline_before(line)) {
-                    line = match self.t(line) {
-                        "(" | "[" | "{" => match self.pair(line) {
-                            Some(p) => p + 1,
-                            None => return false,
-                        },
-                        _ => self.string_pair(line).filter(|&p| p > line).unwrap_or(line) + 1,
-                    };
-                }
+                let n = self.toks.len();
+                let line = (i + 1..n).find(|&k| self.newline_before(k)).unwrap_or(n);
                 let e = self.expr_end(i, line);
                 e > i && at < self.end(e - 1)
             })
