@@ -1256,14 +1256,15 @@ fn pieces(
 
 /// Android Studio's camel humps: each capital of the query on a word start of the name, taken
 /// from left to right on a walk that takes the whole query, counts for the name (`SA`:
-/// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`).
+/// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`). A word start the walk
+/// jumps over after its first letter counts against it (IntelliJ's `skippedHumps`).
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     if !name.is_ascii() {
         return 0;
     }
     let start = |i: usize| word_start(n, i);
-    let (mut from, mut sum) = (0, 0);
+    let (mut from, mut sum, mut skipped) = (0, 0u32, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
         let hump = match q.is_ascii_uppercase() {
@@ -1277,9 +1278,12 @@ fn humps(query: &str, name: &str) -> u32 {
         if hump.is_some() {
             sum += 300;
         }
+        if from > 0 {
+            skipped += (from..i).filter(|&j| start(j)).count() as u32;
+        }
         from = i + 1;
     }
-    sum
+    sum.saturating_sub(skipped * 100)
 }
 
 #[cfg(test)]
@@ -1338,6 +1342,8 @@ mod tests {
         assert_eq!(found("TS", &["tsTable", "TileStack"]), ["TileStack", "tsTable"]);
         // a capital after capitals starts a word when a lowercase letter follows
         assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
+        // a hump the walk jumps over counts against the name
+        assert_eq!(found("UIB", &["UInAxBox", "UserIconBoxView"]), ["UserIconBoxView", "UInAxBox"]);
         // a hump the rest of the query cannot follow does not count
         assert_eq!(found("PAR", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
         // a query with a capital keeps only names it can be cut into: pieces after the first on
