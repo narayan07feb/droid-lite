@@ -6788,7 +6788,7 @@ class Page(val n: Int)
     fn the_uses_of_an_override_in_an_object_value_are_its_own() {
         // `play()` and `this.play()` in its body, `o.play()` on a local `object` value; a
         // receiver type (`fun Track.ring()`) is never the declaration
-        let text = "package a\nclass Track\ninterface Sounds {\n    fun play(n: Int)\n    fun Track.ring()\n}\nfun demo() {\n    val o = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n        fun again() {\n            play(1)\n            this.play(2)\n            val q = object : Sounds {\n                override fun play(n: Int) { play(5) }\n                override fun Track.ring() {}\n            }\n        }\n    }\n    o.play(3)\n    val p = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n    }\n    p.play(4)\n}\n";
+        let text = "package a\nclass Track\ninterface Sounds {\n    fun play(n: Int)\n    fun Track.ring()\n}\nfun demo() {\n    val o = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n        fun again() {\n            play(1)\n            this.play(2)\n            Track()\n            val q = object : Sounds {\n                override fun play(n: Int) { play(5) }\n                override fun Track.ring() {}\n            }\n        }\n    }\n    o.play(3)\n    val p = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n    }\n    p.play(4)\n}\n";
         let (i, t) = project(&[("/p/O.kt", text)]);
         let r = Resolver::new(&i, &t);
         let f = r.file(Path::new("/p/O.kt")).unwrap();
@@ -6802,8 +6802,8 @@ class Page(val n: Int)
         assert_eq!(at("play", 9), Res::Local(place("play", 8)), "p, not o");
         let uses = r.usages_in(&[o], Path::new("/p/O.kt"), &Arc::from(text));
         assert_eq!(uses.len(), 3, "{uses:?}");
-        for n in [3, 4, 5] {
-            assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}");
+        for n in [3, 4, 5, 6] {
+            assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}: a receiver, a constructor call");
         }
     }
 
