@@ -1139,6 +1139,9 @@ fn rank<T>(
         && !lower
         && query.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
+    // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
+    // `activity_main`, `nameContainsAllMeaningfulCharsInOrder`)
+    let ordered = goto && query.contains(' ') && !query.contains(['!', '^', '$', '\'']);
     let mixed =
         query.chars().any(char::is_lowercase) && query.chars().skip(1).any(char::is_uppercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
@@ -1147,6 +1150,9 @@ fn rank<T>(
         .filter_map(|(i, t)| {
             let k = key(&t);
             if plain && !pieces(query.as_bytes(), k, mixed, &mut ends, &mut next) {
+                return None;
+            }
+            if ordered && !in_order(query, k) {
                 return None;
             }
             let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
@@ -1200,7 +1206,12 @@ fn word_start(name: &str, i: usize) -> bool {
         let lower_next = next.next().is_some_and(char::is_lowercase);
         return !prev.is_some_and(char::is_uppercase) || lower_next;
     }
-    c.is_numeric() || (c.is_alphabetic() && !prev.is_some_and(char::is_alphanumeric))
+    c.is_ascii_digit() || (c.is_alphabetic() && !prev.is_some_and(letter))
+}
+
+/// IntelliJ's `isLetterOrDigit`. shortcut: digits outside ASCII count as no letter.
+fn letter(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit()
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1264,6 +1275,12 @@ fn pieces(
     true
 }
 
+/// The letters of `query` (not its spaces) in `name` in the same order, in any case.
+fn in_order(query: &str, name: &str) -> bool {
+    let mut rest = name.chars().flat_map(char::to_lowercase);
+    query.chars().filter(|&c| c != ' ').flat_map(char::to_lowercase).all(|q| rest.any(|c| c == q))
+}
+
 /// Android Studio's camel humps: each capital of the query on the same capital at a word start,
 /// taken from left to right on a walk that takes the whole query, counts for the name (`SA`:
 /// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`). A word start the walk
@@ -1283,12 +1300,15 @@ fn humps(query: &str, name: &str) -> u32 {
         let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
             return 0;
         };
-        if hump.is_some() {
+        // each own capital counts, on a hump or not (IntelliJ `evaluateCaseMatching`: `XML`)
+        if n[i] == q && q.is_ascii_uppercase() {
             sum += 300;
         }
         if from > 0 {
             // a separator is a hump of its own (IntelliJ `nextWord`)
-            let sep = |j: usize| !(n[j].is_ascii_alphanumeric() || n[j] >= 0x80);
+            let sep = |j: usize| {
+                name.is_char_boundary(j) && name[j..].chars().next().is_some_and(|c| !letter(c))
+            };
             skipped += (from..i).filter(|&j| start(j) || sep(j)).count() as u32;
         }
         from = i + 1;
@@ -1381,6 +1401,15 @@ mod tests {
         let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
         assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (0, 600));
+        // every own capital counts, also inside a run of capitals
+        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (900, 300));
+        assert_eq!(found("XML", &["XmlView", "MyXMLParser"]), ["MyXMLParser", "XmlView"]);
+        // words of a query keep their order
+        let all = found("Main Activity", &["activity_main.xml", "MainActivity.kt"]);
+        assert_eq!(all, ["MainActivity.kt"]);
+        // punctuation outside ASCII is a skipped hump; a number sign that is no digit is no letter
+        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 500);
+        assert_eq!(found("Fb", &["Foo\u{b2}bar.kt"]), ["Foo\u{b2}bar.kt"]);
         // each separator the walk jumps over is a skipped hump
         assert_eq!(humps("FB", "Foo__Bar"), 400);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
