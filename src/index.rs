@@ -1357,6 +1357,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_word_start_next_to_a_letter_outside_ascii_follows_the_same_rule() {
+        // a capital in a run of capitals, a digit after a letter, a capital before a lowercase
+        assert!(!word_start("ÉAB", 2));
+        assert!(word_start("é1", 2));
+        assert!(word_start("ÉAé", 2));
+        assert!(!word_start("éa", 2));
+    }
+
+    #[test]
     fn a_search_gives_the_same_list_each_time() {
         // two indexes: each has its own hash order, as two starts of the app
         let lists = [(); 2].map(|_| {
