@@ -108,6 +108,8 @@ struct Local {
     lambda: Option<(usize, usize)>,
     /// Destructured (`(a, b) ->`, `val (a, b) =`, `for ((a, b) in …)`): which component it is.
     component: Option<usize>,
+    /// A function inside a function; `ty` and `init` are what it returns.
+    fun: bool,
 }
 
 struct Imports {
@@ -461,6 +463,7 @@ impl FileInfo {
                 }
                 match w {
                     "(" | "<" => depth += 1,
+                    ">" if j > a && f.arrow(j - 1) => {}
                     ")" | ">" => {
                         if depth == 0 {
                             break;
@@ -491,6 +494,7 @@ impl FileInfo {
                         for_in: false,
                         lambda: None,
                         component: None,
+                        fun: false,
                     });
                 }
             }
@@ -521,6 +525,7 @@ impl FileInfo {
                                 for_in: false,
                                 lambda: None,
                                 component: None,
+                                fun: false,
                             });
                         }
                         from = h.end;
@@ -552,6 +557,7 @@ impl FileInfo {
                         for_in: self.t(i + 2) == ":",
                         lambda: None,
                         component: None,
+                        fun: false,
                     });
                 }
                 i += 1;
@@ -579,6 +585,7 @@ impl FileInfo {
                                     for_in: false,
                                     lambda: None,
                                     component: Some(n),
+                                    fun: false,
                                 });
                             }
                         }
@@ -607,6 +614,7 @@ impl FileInfo {
                             for_in: false,
                             lambda: None,
                             component: None,
+                            fun: false,
                         });
                     }
                 }
@@ -637,6 +645,7 @@ impl FileInfo {
                                     for_in: in_at == k + 1 || parts,
                                     lambda: None,
                                     component: parts.then_some(n),
+                                    fun: false,
                                 });
                             }
                         }
@@ -656,6 +665,7 @@ impl FileInfo {
                         for_in: false,
                         lambda: None,
                         component: None,
+                        fun: false,
                     });
                 }
                 "fun" => {
@@ -672,12 +682,48 @@ impl FileInfo {
                         }
                         let end = match self.t(k) {
                             "{" => self.pair(k).map_or(self.text.len(), |e| self.end(e)),
+                            "=" => {
+                                let e = self.expr_end(k + 1, n);
+                                if e > k + 1 { self.end(e - 1) } else { self.scope_of(i).end }
+                            }
                             _ => self.scope_of(i).end,
                         };
+                        // `fun Recv.name()` is called after a dot, a member of `object : X { }`
+                        // from outside too: neither is a plain local name
+                        // (nor is the one in an enum entry: `A { override fun f() }`)
+                        let mut words = (0..i).rev().take_while(|&k| self.kind(k) == Some(Tok::Keyword));
+                        if j > i + 1
+                            && !words.any(|k| self.t(k) == "override")
+                            && self.ident(j - 1)
+                            && self.t(j - 2) != "."
+                            && self.block_around(i).is_some_and(|(o, _)| !self.is_class_body(o))
+                        {
+                            let (mut ty, mut init) = (None, None);
+                            // (a type parameter of its own has no type here)
+                            if self.t(i + 1) != "<" {
+                                if self.t(close + 1) == ":" {
+                                    ty = Some(type_until(self, close + 2, &["=", "{"]).0);
+                                } else if self.t(close + 1) == "=" {
+                                    init = Some(close + 2);
+                                }
+                            }
+                            out.push(Local {
+                                name: self.name(j - 1).to_string(),
+                                at: self.start(j - 1),
+                                scope: self.scope_of(j - 1),
+                                ty,
+                                init,
+                                for_in: false,
+                                lambda: None,
+                                component: None,
+                                fun: true,
+                            });
+                        }
                         let mut depth = 0;
                         for p in j + 1..close {
                             match self.t(p) {
                                 "(" | "<" | "[" => depth += 1,
+                                ">" if self.arrow(p - 1) => {}
                                 ")" | ">" | "]" => depth -= 1,
                                 _ => {}
                             }
@@ -696,6 +742,7 @@ impl FileInfo {
                                     for_in: false,
                                     lambda: None,
                                     component: None,
+                                    fun: false,
                                 });
                             }
                         }
@@ -761,6 +808,7 @@ impl FileInfo {
                                     for_in: false,
                                     lambda: Some((i, pos)),
                                     component: part,
+                                    fun: false,
                                 });
                             }
                         }
@@ -830,12 +878,73 @@ impl FileInfo {
                     .is_some_and(|o| o > 0 && self.t(o - 1) == "when")
     }
 
-    /// The local declaration of `name` visible at byte `at`, innermost first.
-    fn local(&self, name: &str, at: usize) -> Option<&Local> {
+    /// The local declaration of `name` visible at byte `at`, innermost first. A local function
+    /// is one only for a `call` (or `::name`) whose `args` it takes, and only when no variable
+    /// of that name is visible: which of the two a call means needs types.
+    fn local(&self, name: &str, at: usize, call: bool, args: Option<&Args>) -> Option<&Local> {
         self.locals
             .iter()
             .filter(|l| l.name == name && l.scope.contains(&at) && l.at <= at)
-            .max_by_key(|l| l.at)
+            .filter(|l| match l.fun {
+                true => l.at == at || call && args.is_none_or(|a| self.takes(l, a.count)),
+                false => !self.in_own_value(l, at),
+            })
+            .max_by_key(|l| (!l.fun || l.at == at, l.at))
+    }
+
+    /// Whether the local function `l` can be called with `n` arguments.
+    fn takes(&self, l: &Local, n: usize) -> bool {
+        let Some((open, close)) = self.tok_at(l.at).and_then(|i| Some((i + 1, self.pair(i + 1)?))) else {
+            return true;
+        };
+        let vararg = (open..close).any(|k| self.t(k) == "vararg");
+        let list = self.start(open)..self.start(close);
+        let params: Vec<usize> = self
+            .locals
+            .iter()
+            .filter(|p| list.contains(&p.at) && !p.fun && p.lambda.is_none() && p.init.is_none())
+            .filter_map(|p| self.tok_at(p.at))
+            .collect();
+        let needed = params.iter().enumerate().filter(|&(k, &p)| {
+            let end = params.get(k + 1).copied().unwrap_or(close);
+            !(p..end).any(|j| self.t(j) == "=")
+        });
+        let needed = needed.count();
+        if vararg { n >= needed } else { (needed..=params.len()).contains(&n) }
+    }
+
+    /// Whether `at` is in the value of the Kotlin variable `l`, where its name is not known yet
+    /// (`val room = room()`). Only the line of the value counts, with the brackets opened on it
+    /// (`expr_end` steps over them): a later line is a statement of its own more often than not.
+    fn in_own_value(&self, l: &Local, at: usize) -> bool {
+        !self.java
+            && l.init.filter(|&i| self.start(i) <= at).is_some_and(|i| {
+                let n = self.toks.len();
+                let line = (i + 1..n).find(|&k| self.newline_before(k)).unwrap_or(n);
+                let e = self.expr_end(i, line);
+                e > i && at < self.end(e - 1)
+            })
+    }
+
+    /// Whether the `{` at token `open` starts the body of a class or an `object : X { }`.
+    fn is_class_body(&self, open: usize) -> bool {
+        let mut k = open;
+        while k > 0 {
+            k -= 1;
+            match self.t(k) {
+                ")" => match self.pair(k) {
+                    Some(o) => k = o,
+                    None => return false,
+                },
+                "class" | "object" | "interface" => return true,
+                ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
+                // a star type argument (`Base<List<*>>`), not a product
+                "*" if matches!(self.t(k + 1), ">" | ",") => {}
+                _ if self.ident(k) => {}
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Classes whose body holds `at`, innermost first.
@@ -3289,6 +3398,9 @@ impl<'a> Resolver<'a> {
                 let inv = self.member_of(&t, "invoke", None).into_iter().next()?;
                 self.type_of_decl(&inv)
             }
+            Res::Local(at) if f.locals.iter().any(|l| l.at == at && l.fun) => {
+                self.local_type(f, f.locals.iter().find(|l| l.at == at)?)
+            }
             _ => {
                 if let Some(t) = &targs
                     && matches!(
@@ -3873,6 +3985,13 @@ impl<'a> Resolver<'a> {
                     self.decl(r)
                         .is_some_and(|(g, gi)| g.syms.decls[gi].kind.is_type())
                 }),
+                // a local function's parameter is in its `( … )`
+                Res::Local(at) => {
+                    let open = f.tok_at(at).map_or(0, |n| n + 1);
+                    let ps = f.start(open)..f.pair(open).map_or(0, |c| f.end(c));
+                    let p = f.locals.iter().find(|l| l.name == name && ps.contains(&l.at));
+                    return Some(p.map_or(Res::None, |p| Res::Local(p.at)));
+                }
                 _ => None,
             }
         };
@@ -3894,7 +4013,8 @@ impl<'a> Resolver<'a> {
 
     fn unqualified(&self, f: &FileInfo, i: usize, name: &str, args: Option<&Args>) -> Res {
         let at = f.start(i);
-        if let Some(l) = f.local(name, at) {
+        let call = args.is_some() || i > 1 && f.t(i - 1) == ":" && f.t(i - 2) == ":";
+        if let Some(l) = f.local(name, at, call, args) {
             return Res::Local(l.at);
         }
         if name == "it" || name == "this" {
@@ -4111,7 +4231,7 @@ impl<'a> Resolver<'a> {
                 .first()
                 .is_some_and(|s| s.starts_with(char::is_lowercase))
             && self.is_package(&segs.join("."))
-            && f.local(segs[0], f.start(start)).is_none()
+            && f.local(segs[0], f.start(start), false, None).is_none()
         {
             let mut v = self.by_fqn(&format!("{}.{name}", segs.join(".")));
             v.retain(|r| {
@@ -6358,6 +6478,211 @@ mod tests {
         assert_eq!(num_type("0b101", false), "Int");
         assert_eq!(num_type("0xFF000000", true), "Int", "a Java color is an int");
         assert_eq!(num_type("0xFF000000L", true), "Long");
+    }
+
+    #[test]
+    fn a_function_inside_a_function_is_a_local_name() {
+        let src = "package a
+class Seat(val row: Int)
+fun box(n: Int) = 1
+fun outer(s: Seat) {
+    box(0)
+    fun box(size: Int, deep: Int = 1): Seat = s
+    fun twin() = Seat(2)
+    box(size = 3).row
+    twin().row
+    listOf(1).map(::twin)
+    val box = box(4)
+    println(box)
+    box(5)
+    val o = object : Runnable {
+        override fun run() { }
+        fun step() = 1
+    }
+    o.step()
+    run()
+    fun box2(box: (Int) -> Int, last: Int) = box(last)
+}
+fun other() = box(7)
+fun again(last: Int) {
+    val last = last + 1
+}
+fun twice(act: (Int) -> Int) {
+    val act: (Int) -> Int = act
+}
+";
+        let (i, t) = project(&[("/p/A.kt", src)]);
+        let r = Resolver::new(&i, &t);
+        // the line of the declaration of the `n`-th `name`, local or not
+        let line = |name: &str, n: usize| {
+            let f = r.file(Path::new("/p/A.kt")).unwrap();
+            let o = crate::refactor::occurrences(src, name)[n - 1].start;
+            let at = match r.resolve(&f, o) {
+                Res::Local(at) => at,
+                Res::Decls(v) => v[0].1,
+                _ => return 0,
+            };
+            src[..at].matches('\n').count() + 1
+        };
+        assert_eq!(line("box", 2), 3, "not declared yet");
+        assert_eq!(line("box", 3), 6, "its own name");
+        assert_eq!(line("box", 4), 6);
+        assert_eq!(line("size", 2), 6, "a named argument is its parameter");
+        assert_eq!(line("row", 2), 2, "by the declared type");
+        assert_eq!(line("row", 3), 2, "by its expression");
+        assert_eq!(line("twin", 3), 7, "a reference");
+        assert_eq!(line("box", 6), 6, "a variable is not known in its own value");
+        assert_eq!(line("box", 7), 11, "the variable");
+        assert_eq!(line("box", 8), 11, "a visible variable is meant, as on master");
+        assert_eq!(line("run", 2), 0, "a member of the object, not a local function");
+        assert_eq!(line("step", 1), 0, "the same at its own name");
+        assert_eq!(line("box", 10), 20, "a parameter that is a function");
+        assert_eq!(line("last", 2), 20, "a parameter after a function type");
+        assert_eq!(line("box", 11), 3, "outside the function");
+        assert_eq!(line("last", 5), 23, "the parameter, not the new variable");
+        assert_eq!(line("act", 3), 26, "also after a type with an arrow");
+    }
+
+    #[test]
+    fn the_innermost_name_that_takes_the_call_is_meant() {
+        let src = "package a
+fun log(s: String) = 1
+fun outer(v: Any, act: () -> Unit) {
+    fun log(a: Int, m: Map<Int, Int> = mapOf(), f: (Int) -> Unit = { x -> }) {
+        log(a + 1)
+    }
+    log(1, mapOf())
+    log()
+    log(1) { }
+    fun two(a: Int) = 1
+    fun two(a: Int, b: Int) = 2
+    two(1)
+    two(1, 2)
+    fun all(vararg n: Int) = 3
+    all(1, 2, 3)
+    if (v is String) {
+        val two = { n: Int -> n }
+        two(1)
+    }
+    val view = find(1)
+    (view as String).length
+    var n = 0
+    ++n
+    val sum = 1 +
+        (n)
+    val pick = if (n > 0)
+        (n) else (n + 1)
+    println(sum + pick)
+}
+fun far() = log(1, mapOf())
+fun button(tap: (() -> Unit)? = null) {
+    val tap = tap ?: {}
+    tap()
+    fun page(n: Int) = Page(n)
+    val page: Page = page(1)
+    page(2)
+    val pair = 1 to
+        (tap)
+    val end = pair
+    class Box<T>(val t: T) where T : Any {
+        fun grab(n: Int) = n
+    }
+    var next = 0
+    val id = next++
+    println(id)
+    val low = next--
+    (low as Any).hashCode()
+}
+enum class Kind {
+    A {
+        override fun label() = toString()
+    };
+    abstract fun label(): String
+}
+class Page(val n: Int)
+";
+        let (i, t) = project(&[("/p/A.kt", src)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/A.kt")).unwrap();
+        let line = |name: &str, n: usize| {
+            let o = crate::refactor::occurrences(src, name)[n - 1].start;
+            let at = match r.resolve(&f, o) {
+                Res::Local(at) => at,
+                Res::Decls(v) => v[0].1,
+                _ => return 0,
+            };
+            src[..at].matches('\n').count() + 1
+        };
+        assert_eq!(line("log", 3), 4, "it calls itself");
+        assert_eq!(line("log", 4), 4);
+        assert_ne!(line("log", 5), 4, "the local one needs an argument");
+        assert_eq!(line("log", 6), 4, "with a lambda after it");
+        assert_eq!(line("two", 3), 10);
+        assert_eq!(line("two", 4), 11);
+        assert_eq!(line("all", 2), 14, "any number of arguments");
+        assert_eq!(line("two", 6), 17, "a lambda in an inner block");
+        assert_eq!(line("view", 2), 20, "a cast on the next line");
+        assert_eq!(line("n", 5), 22, "the next line starts with ++");
+        assert_eq!(line("tap", 3), 31, "the parameter, in the value of the new one");
+        assert_eq!(line("tap", 4), 32, "the nearest variable, also when its type is not known");
+        assert_eq!(line("page", 4), 35, "also when its type is no function");
+        assert_eq!(line("id", 2), 44, "its value ends at the ++");
+        assert_eq!(line("low", 2), 46, "also before a `(`");
+        assert_ne!(line("grab", 1), 41, "a member of a class with `where`");
+        assert_ne!(line("label", 1), 51, "a member of an enum entry");
+        // a later line is never in the value: the name there is the new variable
+        let ends = [
+            "a", "a.b()", "a[0]", "a { }", "a!!", "a++", "!a", "1", "\"s $a\"", "this", "this@P", "null",
+            "a as T?", "a as? T", "a as List<T>", "a as List<*>", "T::class", "a > b", "a ?: continue",
+            "a ?: return", "a ?: return b", "a ?: return@f b", "if (a) b else c", "a to b", "a !in b",
+            "this@A to b", "a as T", "super.a", "a to", "a in", "a ?:", "a +", "if (a)",
+        ];
+        for v in ends {
+            let text = format!("package a\nfun f(x: Int) {{\n    val x = {v}\n    (x).go()\n    [x]\n}}\n");
+            let (i, t) = project(&[("/p/V.kt", &text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/V.kt")).unwrap();
+            let decl = text.find("val x").unwrap() + 4;
+            for o in crate::refactor::occurrences(&text, "x").into_iter().skip(2) {
+                assert_eq!(r.resolve(&f, o.start), Res::Local(decl), "after `{v}`");
+            }
+        }
+        {
+            // in the value: the brackets opened on its line, up to `;`
+            let text = "package a\nfun g(x: Int, y: Int) {\n    val x = listOf(\n        x,\n    ); val y = y; y.go()\n    for (z in listOf(x)) z.go()\n}\n";
+            let (i, t) = project(&[("/p/W.kt", text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/W.kt")).unwrap();
+            let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
+            let param = |name: &str| Res::Local(text.find(&format!("{name}: Int")).unwrap());
+            assert_eq!(at("x", 3), param("x"), "on the next line, in brackets of the value");
+            assert_eq!(at("y", 3), param("y"));
+            assert_eq!(at("y", 4), Res::Local(text.find("val y").unwrap() + 4), "after `;`");
+            assert_eq!(at("x", 4), Res::Local(text.find("val x").unwrap() + 4));
+            assert_eq!(at("z", 2), Res::Local(text.find("z in").unwrap()));
+        }
+        {
+            // the parameters of a `= value` body, `vararg`, an object with `<*>`
+            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val tick = 1\n    fun tick() = 2\n    tick()\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n    val r = String::class.hashCode() * run {\n        fun factor() = 2\n        factor()\n    }\n}\nopen class Base<T>\n";
+            let (i, t) = project(&[("/p/X.kt", text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/X.kt")).unwrap();
+            let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
+            let decl = |s: &str| Res::Local(text.find(s).unwrap());
+            assert_eq!(at("count", 3), decl("count: Int) ="), "in the value");
+            assert_eq!(at("count", 4), decl("count: Int) {"), "after the value");
+            assert_ne!(at("note", 2), decl("note("), "the tag is needed");
+            assert_eq!(at("note", 3), decl("note("));
+            assert_eq!(at("tick", 3), decl("tick = 1"), "a visible variable, also before a nearer function");
+            assert!(!matches!(at("inspect", 1), Res::Local(_)), "a member of the object");
+            assert_eq!(at("factor", 2), decl("factor("), "a product before a lambda");
+        }
+        // Find usages of the local function: the calls in its scope, not `far`
+        let at = crate::refactor::occurrences(src, "log")[1].start;
+        let here: DeclRef = (PathBuf::from("/p/A.kt"), at);
+        assert!(r.stays_in_file(&here));
+        let uses = r.usages_in(&[here], Path::new("/p/A.kt"), &Arc::from(src));
+        assert_eq!(uses.len(), 3, "{uses:?}");
     }
 
     #[test]
