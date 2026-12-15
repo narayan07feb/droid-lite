@@ -1129,6 +1129,10 @@ fn rank<T>(
     // no typed query is that long; it keeps nucleo's u16 score of a word from overflowing
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
     let pattern = Pattern::parse(query, case, Normalization::Smart);
+    // nucleo's `'` search in any case misses `x12A` for `'12a` (docs/known-search-issues.md): a
+    // name the old case rule finds stays found
+    let smart = (matches!(case, CaseMatching::Ignore) && query.contains('\''))
+        .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
@@ -1179,7 +1183,10 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
+            let s = match pattern.score(Utf32Str::new(k, &mut buf), &mut matcher) {
+                Some(s) => s,
+                None => smart.as_ref()?.score(Utf32Str::new(k, &mut buf), &mut matcher)?,
+            };
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1600,6 +1607,8 @@ mod tests {
         // Go to adds `*`: a query of 100 letters already has no camel humps (IntelliJ)
         let (q, n) = (format!("AbC{}", "d".repeat(97)), format!("xabc{}", "d".repeat(97)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
+        // a `'` word with a digit first finds what master finds (`'12a` alone: a tracked issue)
+        assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
         // the word start bonus looks at the letter before, not at the byte before
         assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
         // the class list too

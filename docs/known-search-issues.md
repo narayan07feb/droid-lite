@@ -1,0 +1,24 @@
+# Known search issues
+
+Faults in name search that the earlier search had too. Each one has a repro. They come from the review of the letter case change (PR #19) and were found by reading nucleo-matcher 0.3.1, not by a run.
+
+## 1. A `'` word in lowercase with a digit first misses a name
+
+- Repro: Go to Class, query `'12a`, a name `x12A`. Expected: found (the name holds `12A`). Actual: not found.
+- Cause: nucleo 0.3.1 `exact.rs` `substring_match_ascii`, the `Some(len)` case: when the first lowercase letter of the needle is at index 2 or later, it searches the lowercase needle with case (`memmem`).
+- The same query with a capital (`'12A`) finds the name: `rank` then also tries the query with the old case rule.
+
+## 2. A final sigma in a name trips a nucleo debug check
+
+- Repro: query `σé`, a name `ςσé`, in a debug build. Expected: found. Actual: a `debug_assert` in `fuzzy_optimal.rs` fails (release builds go on).
+- Cause: `Char::normalize` folds a lowercase `ς` to `σ` (prefilter), `char_class_and_normalize` does not when normalization is off (the `é` turns it off).
+
+## 3. Letters with combining marks do not find the same name
+
+- Repro: a query of letters that each have a combining accent (`a` + U+0301, again and again), and a name that is the same text. Expected: found. Actual: not found.
+- Cause: nucleo keeps the needle as Unicode (the raw query is not ASCII), but `Utf32Str::new` gives an ASCII haystack when each grapheme starts with ASCII.
+
+## 4. A query of very many words is slow on a very long name
+
+- Repro: a query of many one-letter words (`a a a ...`, up to the 1000 character cut, about 500 words) on a name of millions of letters. Each word scans the whole name.
+- Low priority: real names are short.
