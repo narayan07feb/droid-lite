@@ -1145,10 +1145,12 @@ fn rank<T>(
     // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
     let syntax = query.contains(['!', '^', '$', '\'', '\\']);
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
-    // (IntelliJ: no camel humps past 100 letters, `MAX_CAMEL_HUMP_MATCHING_LENGTH`, `*` included)
+    // IntelliJ: no camel humps or end space rule past 100 letters
+    // (`MAX_CAMEL_HUMP_MATCHING_LENGTH`; its pattern has Go to's `*` and the spaces, in UTF-16)
+    let short = query.encode_utf16().count() < 100;
     let plain = goto
         && !lower
-        && core.len() < 100
+        && short
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
@@ -1158,7 +1160,6 @@ fn rank<T>(
         .next_back()
         // (`is_numeric` takes more than Kotlin's `isDigit`: it only lets more names through)
         .filter(|c| {
-            let short = core.len() < 100;
             goto && !syntax && short && query.ends_with(' ') && !c.is_uppercase() && !c.is_numeric()
         });
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
@@ -1404,12 +1405,17 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    // the query's first letter can start a word (IntelliJ `matchingDegree`: `UI`, `UserNavItem`
-    // before `GUI`), also later than the walk takes it (`onC`: `button_onClick`)
+    // the match can start at a word start (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before
+    // `GUI`), also later than the walk takes it (`onC`: `button_onClick`): the query's first letter
+    // there and the rest of its letters after it (`UI`: not `GUI_update`)
     let after_start =
         |i: usize| name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
-    let lead = |i: usize| query.bytes().next().is_some_and(|q| n[i].eq_ignore_ascii_case(&q));
-    let first = match (0..n.len()).any(|i| lead(i) && (i == 0 || start(i) && !after_start(i))) {
+    let lead = |i: usize| {
+        let mut rest = n[i..].iter();
+        query.bytes().next().is_some_and(|q| n[i].eq_ignore_ascii_case(&q))
+            && query.bytes().all(|q| rest.any(|c| c.eq_ignore_ascii_case(&q)))
+    };
+    let first = match (0..n.len()).any(|i| (i == 0 || start(i) && !after_start(i)) && lead(i)) {
         true => 1000,
         false => 0,
     };
@@ -1617,8 +1623,10 @@ mod tests {
         // a match that can start a word later than the walk takes it counts too
         let all = found("onC", &["onViewStateChanged", "button_onClick"]);
         assert_eq!(all, ["button_onClick", "onViewStateChanged"]);
-        // a query of 100 letters and more has no space rule at the end either (IntelliJ)
-        let (q, n) = (format!("{}c ", "Ab".repeat(50)), format!("{}c.java", "Ab".repeat(50)));
+        // the bonus needs the rest of the query after that word start
+        assert_eq!(found("UI", &["GUI_update", "GUI"]), ["GUI", "GUI_update"]);
+        // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
+        let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         // the word start bonus looks at the letter before, not at the byte before
         assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
