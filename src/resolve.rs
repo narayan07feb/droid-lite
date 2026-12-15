@@ -390,10 +390,6 @@ impl FileInfo {
         let mut j = i;
         while j < limit.min(self.toks.len()) {
             match self.t(j) {
-                // `val v = find(id)`, next line `(v as T).x()`: a statement of its own
-                "(" | "[" if !self.java && j > i && self.newline_before(j) && self.ends_value(j - 1) => {
-                    return j;
-                }
                 "(" | "[" | "{" => match self.pair(j) {
                     Some(p) => {
                         j = p + 1;
@@ -407,11 +403,11 @@ impl FileInfo {
             }
             if j > i
                 && self.newline_before(j)
-                && !matches!(self.t(j), "." | "?" | ":" | "*" | "/" | "&" | "|" | "=" | "as")
-                // (in Kotlin `++n` or `-n` on the next line is a statement of its own)
-                && !(matches!(self.t(j), "+" | "-") && (self.java || self.arrow(j)))
-                && (self.postfix(j - 1)
-                    || !matches!(self.t(j - 1), "." | "=" | "(" | "," | "+" | "-" | "&" | "|"))
+                && !matches!(
+                    self.t(j),
+                    "." | "?" | ":" | "+" | "-" | "*" | "/" | "&" | "|" | "=" | "as"
+                )
+                && !matches!(self.t(j - 1), "." | "=" | "(" | "," | "+" | "-" | "&" | "|")
                 && !(j > 1 && self.arrow(j - 2))
             {
                 return j;
@@ -419,39 +415,6 @@ impl FileInfo {
             j = self.string_pair(j).filter(|&p| p > j).unwrap_or(j) + 1;
         }
         j
-    }
-
-    /// Whether token `i` ends the `++`, `--` or `!!` after a value (`val id = next++`).
-    fn postfix(&self, i: usize) -> bool {
-        matches!(self.t(i), "+" | "-" | "!")
-            && i > 1
-            && self.t(i - 1) == self.t(i)
-            && self.end(i - 1) == self.start(i)
-            && self.ends_value(i - 2)
-    }
-
-    /// Whether a value can end at token `i` (not at an operator, `else` or `if (…)`).
-    fn ends_value(&self, i: usize) -> bool {
-        let of_if = || self.pair(i).is_some_and(|o| o > 0 && self.t(o - 1) == "if");
-        // (the `to` of `a to`, the `in` of `x in`: the value goes on; not the `x` of `return x`)
-        let infix = || {
-            i > 0
-                && !self.newline_before(i)
-                && self.t(i - 1) != "return"
-                && self.kind(i - 1) != Some(Tok::Annotation)
-                && self.ends_value(i - 1)
-        };
-        // the `>` of `List<T>`, not of `a > b` or `->`
-        let generic = || i > 0 && self.end(i - 1) == self.start(i) && !self.arrow(i - 1);
-        self.ident(i) && !infix()
-            // (an annotation is the `@Page` of `this@Page` here)
-            || matches!(self.kind(i), Some(Tok::Str | Tok::Num | Tok::Annotation))
-            || matches!(self.t(i), "]" | "}" | "this" | "super" | "null" | "true" | "false")
-            // `as T?`, `T::class`, `a ?: continue`
-            || matches!(self.t(i), "?" | "class" | "return" | "break" | "continue")
-            || self.t(i) == ">" && generic()
-            || self.t(i) == ")" && !of_if()
-            || self.postfix(i)
     }
 
     /// Innermost `{ … }` (token indexes) around token `i`.
@@ -959,11 +922,22 @@ impl FileInfo {
     }
 
     /// Whether `at` is in the value of the Kotlin variable `l`, where its name is not known yet
-    /// (`val room = room()`).
+    /// (`val room = room()`). Only the line of the value counts, with the brackets opened on it:
+    /// a later line is a statement of its own more often than not.
     fn in_own_value(&self, l: &Local, at: usize) -> bool {
         !self.java
             && l.init.filter(|&i| self.start(i) <= at).is_some_and(|i| {
-                let e = self.expr_end(i, self.toks.len());
+                let mut line = i;
+                while line < self.toks.len() && !(line > i && self.newline_before(line)) {
+                    line = match self.t(line) {
+                        "(" | "[" | "{" => match self.pair(line) {
+                            Some(p) => p + 1,
+                            None => return false,
+                        },
+                        _ => self.string_pair(line).filter(|&p| p > line).unwrap_or(line) + 1,
+                    };
+                }
+                let e = self.expr_end(i, line);
                 e > i && at < self.end(e - 1)
             })
     }
@@ -6670,32 +6644,35 @@ class Page(val n: Int)
         assert_eq!(line("low", 2), 46, "also before a `(`");
         assert_ne!(line("grab", 1), 41, "a member of a class with `where`");
         assert_ne!(line("label", 1), 51, "a member of an enum entry");
-        let value = |f: &FileInfo, name: &str| {
-            let l = f.locals.iter().find(|l| l.name == name).unwrap();
-            let i = l.init.unwrap();
-            f.text[f.start(i)..f.end(f.expr_end(i, f.toks.len()) - 1)].to_string()
-        };
-        assert_eq!(value(&f, "sum"), "1 +\n        (n)");
-        assert_eq!(value(&f, "pick"), "if (n > 0)\n        (n) else (n + 1)");
-        assert_eq!(value(&f, "pair"), "1 to\n        (tap)", "an infix function goes on");
-        // the next line starts with a bracket: a statement of its own, or still the value
+        // a later line is never in the value: the name there is the new variable
         let ends = [
             "a", "a.b()", "a[0]", "a { }", "a!!", "a++", "!a", "1", "\"s $a\"", "this", "this@P", "null",
-            "a as T?", "a as List<T>", "a as List<*>", "T::class", "a > b", "a ?: continue", "a ?: return",
-            "a ?: return b", "a ?: return@f b", "if (a) b else c", "a to b", "a as T", "super.a",
+            "a as T?", "a as? T", "a as List<T>", "a as List<*>", "T::class", "a > b", "a ?: continue",
+            "a ?: return", "a ?: return b", "a ?: return@f b", "if (a) b else c", "a to b", "a !in b",
+            "this@A to b", "a as T", "super.a", "a to", "a in", "a ?:", "a +", "if (a)",
         ];
-        let goes_on = [
-            "a to", "a!! to", "a in", "a >", "a ||", "a ?:", "a +", "a -", "a *", "if (a)", "if (a) b else",
-        ];
-        for (v, whole) in ends.map(|v| (v, false)).into_iter().chain(goes_on.map(|v| (v, true))) {
-            let text = format!("fun f() {{\n    val x = {v}\n    (x).go()\n}}\n");
-            let f = FileInfo::new(Path::new("/p/V.kt"), Arc::from(text));
-            let want = if whole { format!("{v}\n    (x).go()") } else { v.to_string() };
-            assert_eq!(value(&f, "x"), want);
+        for v in ends {
+            let text = format!("package a\nfun f(x: Int) {{\n    val x = {v}\n    (x).go()\n    [x]\n}}\n");
+            let (i, t) = project(&[("/p/V.kt", &text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/V.kt")).unwrap();
+            let decl = text.find("val x").unwrap() + 4;
+            for o in crate::refactor::occurrences(&text, "x").into_iter().skip(2) {
+                assert_eq!(r.resolve(&f, o.start), Res::Local(decl), "after `{v}`");
+            }
         }
-        let java = "class J {\n  int m(int a) {\n    int s = (int)\n      (a + 1);\n    return s;\n  }\n}\n";
-        let java = FileInfo::new(Path::new("/p/J.java"), Arc::from(java));
-        assert_eq!(value(&java, "s"), "(int)\n      (a + 1)", "a Java cast goes on");
+        // in the value: the brackets opened on its line, up to `;`
+        let text = "package a\nfun g(x: Int, y: Int) {\n    val x = listOf(\n        x,\n    ); val y = y; y.go()\n    for (z in listOf(x)) z.go()\n}\n";
+        let (i, t) = project(&[("/p/W.kt", text)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/W.kt")).unwrap();
+        let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
+        let param = |name: &str| Res::Local(text.find(&format!("{name}: Int")).unwrap());
+        assert_eq!(at("x", 3), param("x"), "on the next line, in brackets of the value");
+        assert_eq!(at("y", 3), param("y"));
+        assert_eq!(at("y", 4), Res::Local(text.find("val y").unwrap() + 4), "after `;`");
+        assert_eq!(at("x", 4), Res::Local(text.find("val x").unwrap() + 4));
+        assert_eq!(at("z", 2), Res::Local(text.find("z in").unwrap()));
         // Find usages of the local function: the calls in its scope, not `far`
         let at = crate::refactor::occurrences(src, "log")[1].start;
         let here: DeclRef = (PathBuf::from("/p/A.kt"), at);
