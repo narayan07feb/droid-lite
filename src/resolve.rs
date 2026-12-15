@@ -937,7 +937,9 @@ impl FileInfo {
                     None => return false,
                 },
                 "class" | "object" | "interface" => return true,
-                ":" | "," | "." | "<" | ">" | "?" | "*" | "by" | "where" => {}
+                ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
+                // a star type argument (`Base<List<*>>`), not a product
+                "*" if matches!(self.t(k + 1), ">" | ",") => {}
                 _ if self.ident(k) => {}
                 _ => return false,
             }
@@ -6661,7 +6663,7 @@ class Page(val n: Int)
         }
         {
             // the parameters of a `= value` body, `vararg`, an object with `<*>`
-            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val tick = 1\n    fun tick() = 2\n    tick()\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n}\nopen class Base<T>\n";
+            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val tick = 1\n    fun tick() = 2\n    tick()\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n    val r = String::class.hashCode() * run {\n        fun factor() = 2\n        factor()\n    }\n}\nopen class Base<T>\n";
             let (i, t) = project(&[("/p/X.kt", text)]);
             let r = Resolver::new(&i, &t);
             let f = r.file(Path::new("/p/X.kt")).unwrap();
@@ -6673,6 +6675,7 @@ class Page(val n: Int)
             assert_eq!(at("note", 3), decl("note("));
             assert_eq!(at("tick", 3), decl("tick = 1"), "a visible variable, also before a nearer function");
             assert!(!matches!(at("inspect", 1), Res::Local(_)), "a member of the object");
+            assert_eq!(at("factor", 2), decl("factor("), "a product before a lambda");
         }
         // Find usages of the local function: the calls in its scope, not `far`
         let at = crate::refactor::occurrences(src, "log")[1].start;
