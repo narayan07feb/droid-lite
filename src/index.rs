@@ -1138,12 +1138,11 @@ fn rank<T>(
     let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
     let starred;
     let query = if star {
+        // as IntelliJ: one `* ` at the end goes (`foo * ` is `foo `, the name ends there), then
+        // stars at the end take the rest of the name with the spaces before them (`foo *`)
         let q = query.trim_start_matches('*');
-        // (a space before the end star stays: `foo * ` asks the name to end, as IntelliJ)
-        let q = match q.trim_end_matches(' ').ends_with('*') {
-            true => q.trim_end_matches(' ').trim_end_matches('*'),
-            false => q,
-        };
+        let q = q.strip_suffix("* ").unwrap_or(q);
+        let q = if q.ends_with('*') { q.trim_end_matches(['*', ' ']) } else { q };
         starred = q.replace('*', " ");
         starred.as_str()
     } else {
@@ -1493,8 +1492,10 @@ mod tests {
         assert_eq!(found("deck* ", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
         // the star Go to puts first is no space: the query keeps the any case rule of one word
         assert_eq!(found("*Deck", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
-        // a space before the end star stays: the name must end there
+        // a space before an end `* ` stays: the name must end there; an end star takes the rest
         assert_eq!(found("deck * ", &["DeckBuilder", "mydeck"]), ["mydeck"]);
+        assert_eq!(found("deck *", &["DeckBuilder", "mydeck"]), ["DeckBuilder", "mydeck"]);
+        assert_eq!(found("deck*  ", &["DeckBuilder", "mydeck"]), ["mydeck"]);
         // only stars: every name, as an empty query
         assert_eq!(found("**", &names).len(), 4);
         // a capital after a star still asks for that capital (IntelliJ: `*get*A` not `getClass`)
