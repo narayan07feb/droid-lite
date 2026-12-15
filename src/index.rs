@@ -1405,33 +1405,6 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    // a match can start at a word start (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before
-    // `GUI`), also where the walk does not take it (`onC`: `button_onClick`): from there each query
-    // letter comes right after the one before or at a later word start (`UI`: not `GUI_utility`)
-    let after_start =
-        |i: usize| name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
-    let fits = |i: usize| {
-        let same = |j: usize, q: u8| n[j].eq_ignore_ascii_case(&q);
-        if !query.bytes().next().is_some_and(|q| same(i, q)) {
-            return false;
-        }
-        let mut at: Vec<bool> = (0..n.len()).map(|j| j == i).collect();
-        for q in query.bytes().skip(1) {
-            let mut seen = false;
-            at = (0..n.len())
-                .map(|j| {
-                    let ok = same(j, q) && (j > 0 && at[j - 1] || seen && start(j));
-                    seen |= at[j];
-                    ok
-                })
-                .collect();
-        }
-        at.contains(&true)
-    };
-    let first = match (0..n.len()).any(|i| (i == 0 || start(i) && !after_start(i)) && fits(i)) {
-        true => 1000,
-        false => 0,
-    };
     let (mut from, mut sum, mut skipped, mut lowered) = (0, 0u32, 0, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
@@ -1442,7 +1415,7 @@ fn humps(query: &str, name: &str) -> u32 {
         };
         // a hump counts only on a walk that takes every letter of the query
         let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
-            return first;
+            return 0;
         };
         // each own capital counts, on a hump or not (IntelliJ `evaluateCaseMatching`: `XML`)
         if n[i] == q && q.is_ascii_uppercase() {
@@ -1459,7 +1432,7 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         from = i + 1;
     }
-    sum.saturating_sub(skipped.saturating_mul(100).saturating_add(lowered * 50)) + first
+    sum.saturating_sub(skipped * 100 + lowered * 50)
 }
 
 #[cfg(test)]
@@ -1583,18 +1556,18 @@ mod tests {
         // a hump is the query's own capital (`my_app` has none for `MA`)
         let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
-        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (1000, 1600));
+        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (0, 600));
         // every own capital counts, also inside a run of capitals
-        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (1900, 1300));
+        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (900, 300));
         assert_eq!(found("XML", &["XmlView", "MyXMLParser"]), ["MyXMLParser", "XmlView"]);
         // words of a query keep their order
         let all = found("Main Activity", &["activity_main.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt"]);
         // punctuation outside ASCII is a skipped hump; a number sign that is no digit is no letter
-        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 1500);
+        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 500);
         assert_eq!(found("Fb", &["Foo\u{b2}bar.kt"]), ["Foo\u{b2}bar.kt"]);
         // each separator the walk jumps over is a skipped hump
-        assert_eq!(humps("FB", "Foo__Bar"), 1400);
+        assert_eq!(humps("FB", "Foo__Bar"), 400);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
         // a lowercase letter starts no later piece in a query with both cases
@@ -1613,10 +1586,6 @@ mod tests {
         // a first piece inside a word needs 3 letters, or the whole query
         assert_eq!(found("MA", &["HomeActivity", "MyAlert"]), ["MyAlert"]);
         assert_eq!(found("MAL", &["SmallAlert"]), ["SmallAlert"]);
-        // a match that starts a word comes before one inside a run of capitals
-        assert_eq!(found("UI", &["GUI", "UserNavItem"]), ["UserNavItem", "GUI"]);
-        // a digit right after a digit starts no word of its own for this bonus
-        assert_eq!(humps("2B", "x12Bar"), 300);
         // nucleo's own syntax keeps its meaning with a space at the end
         assert_eq!(found("Foo$ ", &["MyFoo"]), ["MyFoo"]);
         assert_eq!(found("foo !test ", &["foobar"]), ["foobar"]);
@@ -1633,20 +1602,9 @@ mod tests {
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         // a `'` word with a digit first finds what master finds (`'12a` alone: a tracked issue)
         assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
-        // a match that can start a word later than the walk takes it counts too
-        let all = found("onC", &["onViewStateChanged", "button_onClick"]);
-        assert_eq!(all, ["button_onClick", "onViewStateChanged"]);
-        // the bonus needs a match from that word start, as the piece rule takes it
-        assert_eq!(found("UI", &["GUI_update", "GUI"]), ["GUI", "GUI_update"]);
-        assert_eq!(found("UI", &["GUI_utility", "GUI"]), ["GUI", "GUI_utility"]);
-        // and stays when the walk for the hump score does not get through
-        let all = found("API", &["getCAPIVersion", "getAPIParser"]);
-        assert_eq!(all, ["getAPIParser", "getCAPIVersion"]);
         // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
         let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
-        // the word start bonus looks at the letter before, not at the byte before
-        assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
