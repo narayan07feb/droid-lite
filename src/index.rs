@@ -1136,6 +1136,11 @@ fn rank<T>(
     let goto = matches!(case, CaseMatching::Ignore);
     // the query without the spaces around it (`grdebT `, ` Boo`)
     let core = query.trim();
+    // nucleo adds a score in u16 and takes no needle over 2048 letters on its own slow path; a
+    // longer query only asks that the name holds it, in any case (IntelliJ: over 100 letters)
+    let long = (query.chars().count() > 2048).then(|| core.to_lowercase());
+    // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
+    let syntax = query.contains(['!', '^', '$', '\'', '\\']);
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
     let plain = goto
         && !lower
@@ -1146,11 +1151,14 @@ fn rank<T>(
     let end = core
         .chars()
         .next_back()
-        .filter(|c| goto && query.ends_with(' ') && !c.is_uppercase() && !c.is_ascii_digit());
+        // (`is_numeric` takes more than Kotlin's `isDigit`: it only lets more names through)
+        .filter(|c| {
+            goto && !syntax && query.ends_with(' ') && !c.is_uppercase() && !c.is_numeric()
+        });
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
     // `activity_main`, `nameContainsAllMeaningfulCharsInOrder`)
-    let ordered = goto && query.contains(' ') && !query.contains(['!', '^', '$', '\'']);
+    let ordered = goto && !syntax && query.contains(' ');
     let mixed =
         core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
@@ -1170,7 +1178,10 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
+            let s = match &long {
+                Some(q) => k.to_lowercase().contains(q.as_str()).then_some(0)?,
+                None => pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?,
+            };
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1387,7 +1398,7 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    let (mut from, mut sum, mut skipped, mut lowered) = (0, 0u32, 0, 0);
+    let (mut from, mut sum, mut skipped, mut lowered, mut first) = (0, 0u32, 0, 0, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
         let hump = match q.is_ascii_uppercase() {
@@ -1405,6 +1416,10 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         // a lowercase query letter on a capital counts against (`ProVi`: `ProjectView` first)
         lowered += u32::from(q.is_ascii_lowercase() && n[i].is_ascii_uppercase());
+        if from == 0 && (i == 0 || start(i) && !start(i - 1)) {
+            // the match starts a word (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before `GUI`)
+            first = 1000;
+        }
         if from > 0 {
             // a separator is a hump of its own (IntelliJ `nextWord`)
             let sep = |j: usize| {
@@ -1414,7 +1429,7 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         from = i + 1;
     }
-    sum.saturating_sub(skipped * 100 + lowered * 50)
+    sum.saturating_sub(skipped * 100 + lowered * 50) + first
 }
 
 #[cfg(test)]
@@ -1538,18 +1553,18 @@ mod tests {
         // a hump is the query's own capital (`my_app` has none for `MA`)
         let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
-        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (0, 600));
+        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (1000, 1600));
         // every own capital counts, also inside a run of capitals
-        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (900, 300));
+        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (1900, 1300));
         assert_eq!(found("XML", &["XmlView", "MyXMLParser"]), ["MyXMLParser", "XmlView"]);
         // words of a query keep their order
         let all = found("Main Activity", &["activity_main.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt"]);
         // punctuation outside ASCII is a skipped hump; a number sign that is no digit is no letter
-        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 500);
+        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 1500);
         assert_eq!(found("Fb", &["Foo\u{b2}bar.kt"]), ["Foo\u{b2}bar.kt"]);
         // each separator the walk jumps over is a skipped hump
-        assert_eq!(humps("FB", "Foo__Bar"), 400);
+        assert_eq!(humps("FB", "Foo__Bar"), 1400);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
         // a lowercase letter starts no later piece in a query with both cases
@@ -1568,6 +1583,21 @@ mod tests {
         // a first piece inside a word needs 3 letters, or the whole query
         assert_eq!(found("MA", &["HomeActivity", "MyAlert"]), ["MyAlert"]);
         assert_eq!(found("MAL", &["SmallAlert"]), ["SmallAlert"]);
+        // a match that starts a word comes before one inside a run of capitals
+        assert_eq!(found("UI", &["GUI", "UserNavItem"]), ["UserNavItem", "GUI"]);
+        // a digit right after a digit starts no word of its own for this bonus
+        assert_eq!(humps("2B", "x12Bar"), 300);
+        // nucleo's own syntax keeps its meaning with a space at the end
+        assert_eq!(found("Foo$ ", &["MyFoo"]), ["MyFoo"]);
+        assert_eq!(found("foo !test ", &["foobar"]), ["foobar"]);
+        assert_eq!(found("New\\ File", &["New File"]), ["New File"]);
+        // a digit outside ASCII before the space at the end also lets the name go on
+        assert_eq!(found("v\u{662} ", &["v\u{662}Beta"]), ["v\u{662}Beta"]);
+        // a very long query in any case does not overflow nucleo's score
+        for (q, n) in [("A", "a"), ("a", "a")] {
+            let (q, n) = (q.repeat(2521), n.repeat(2521));
+            assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
+        }
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
