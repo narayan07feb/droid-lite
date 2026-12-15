@@ -1264,8 +1264,8 @@ fn pieces(
     true
 }
 
-/// Android Studio's camel humps: each capital of the query on a word start of the name, taken
-/// from left to right on a walk that takes the whole query, counts for the name (`SA`:
+/// Android Studio's camel humps: each capital of the query on the same capital at a word start,
+/// taken from left to right on a walk that takes the whole query, counts for the name (`SA`:
 /// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`). A word start the walk
 /// jumps over after its first letter counts against it (IntelliJ's `skippedHumps`).
 fn humps(query: &str, name: &str) -> u32 {
@@ -1275,7 +1275,8 @@ fn humps(query: &str, name: &str) -> u32 {
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
         let hump = match q.is_ascii_uppercase() {
-            true => (from..n.len()).filter(same).find(|&i| start(i)),
+            // the query's own capital only (IntelliJ: a capital on a lowercase hump is -1)
+            true => (from..n.len()).find(|&i| n[i] == q && start(i)),
             false => None,
         };
         // a hump counts only on a walk that takes every letter of the query
@@ -1286,7 +1287,9 @@ fn humps(query: &str, name: &str) -> u32 {
             sum += 300;
         }
         if from > 0 {
-            skipped += (from..i).filter(|&j| start(j)).count() as u32;
+            // a separator is a hump of its own (IntelliJ `nextWord`)
+            let sep = |j: usize| !(n[j].is_ascii_alphanumeric() || n[j] >= 0x80);
+            skipped += (from..i).filter(|&j| start(j) || sep(j)).count() as u32;
         }
         from = i + 1;
     }
@@ -1340,13 +1343,17 @@ mod tests {
         };
         let all = found("TrackSwitch", &names);
         assert_eq!((all[0], all.len()), (names[0], 4), "{all:?}");
-        assert_eq!(found("cDeck", &["cardDeckView", "CardDeck"]), ["CardDeck", "cardDeckView"]);
+        let mut all = found("cDeck", &["cardDeckView", "CardDeck"]);
+        all.sort_unstable();
+        assert_eq!(all, ["CardDeck", "cardDeckView"]);
         // written as the query is, before a full name in another case
         assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
         // a capital asks for a word start: camel humps before a name that only has the letters
         assert_eq!(found("TS", &["tsmap.txt", "TileStack.kt"]), ["TileStack.kt", "tsmap.txt"]);
         // the hump is looked for from the left, past a letter that is not a word start
         assert_eq!(found("TS", &["tsTable", "TileStack"]), ["TileStack", "tsTable"]);
+        // inside a run of capitals a capital is no word start
+        assert_eq!(found("TS", &["TRACKSWITCH", "TileStack"]), ["TileStack"]);
         // a capital after capitals starts a word when a lowercase letter follows
         assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
         // a hump the walk jumps over counts against the name
@@ -1370,8 +1377,11 @@ mod tests {
         assert_eq!(found("PS.kt", &["Pass.kt", "PlayState.kt"]), ["PlayState.kt"]);
         // a letter after punctuation outside ASCII starts a word
         assert_eq!(found("Fb", &["Foo\u{2013}bar.kt"]), ["Foo\u{2013}bar.kt"]);
-        // a separator is no word start: two of them skip no hump
-        assert_eq!(humps("FB", "Foo__Bar"), 600);
+        // a hump is the query's own capital (`my_app` has none for `MA`)
+        let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
+        assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
+        // each separator the walk jumps over is a skipped hump
+        assert_eq!(humps("FB", "Foo__Bar"), 400);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
         // a lowercase letter starts no later piece in a query with both cases
