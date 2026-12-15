@@ -3840,7 +3840,7 @@ impl<'a> Resolver<'a> {
         if f.syms.decls.iter().any(|d| d.offset == at) {
             return Res::Decls(vec![(f.path.clone(), at)]);
         }
-        if f.locals.iter().any(|l| l.at == at) || f.object_override(i) {
+        if f.locals.iter().any(|l| l.at == at) {
             return Res::Local(at);
         }
         // `import a.b.C` / `package a.b`
