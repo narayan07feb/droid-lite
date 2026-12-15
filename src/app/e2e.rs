@@ -10323,10 +10323,11 @@ fn answers_on_a_real_project() {
         let started;
         let mut answer = match q["kind"].as_str().unwrap() {
             "sym" => {
-                let (a, query) = (h.state(), text("query"));
+                let a = h.state();
                 // the search alone: reading each hit's file (a whole jar for a library hit) and
-                // freeing the hits are not part of it
+                // freeing the hits and the query are not part of it
                 let (v, took) = {
+                    let query = text("query");
                     let t0 = std::time::Instant::now();
                     let [class, symbol, file, everywhere] = [
                         SearchKind::Class,
