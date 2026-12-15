@@ -2,7 +2,7 @@
 
 use crate::kotlin::{Atom, Decl, FileSyms, Kind, scan_file};
 use crate::project::is_code;
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom as Word, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1126,7 +1126,18 @@ fn rank<T>(
     if query.is_empty() {
         return items.take(limit).map(|t| (0, t)).collect();
     }
-    let pattern = Pattern::parse(query, case, Normalization::Smart);
+    let mut pattern = Pattern::parse(query, case, Normalization::Smart);
+    // nucleo adds a word's score in u16 (at most 36 + 26 a letter): a parsed word over 2048
+    // letters can overflow it. Such a word asks only for its first 2048 letters, such a `!` word
+    // is dropped: each finds every name the whole word finds.
+    // shortcut: a word that long loses its `^ $ '` kind; no real name is that long
+    pattern.atoms.retain(|a| !a.negative || a.needle_text().len() <= 2048);
+    for a in &mut pattern.atoms {
+        if a.needle_text().len() > 2048 {
+            let first: String = a.needle_text().chars().take(2048).collect();
+            *a = Word::new(&first, case, Normalization::Smart, AtomKind::Fuzzy, false);
+        }
+    }
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
@@ -1136,14 +1147,13 @@ fn rank<T>(
     let goto = matches!(case, CaseMatching::Ignore);
     // the query without the spaces around it (`grdebT `, ` Boo`)
     let core = query.trim();
-    // nucleo adds a score in u16 and takes no needle over 2048 letters on its own slow path; a
-    // longer query only asks that the name holds it, in any case (IntelliJ: over 100 letters)
-    let long = (query.chars().count() > 2048).then(|| core.to_lowercase());
     // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
     let syntax = query.contains(['!', '^', '$', '\'', '\\']);
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
+    // (IntelliJ: no camel humps past 100 letters, `MAX_CAMEL_HUMP_MATCHING_LENGTH`)
     let plain = goto
         && !lower
+        && core.len() <= 100
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
@@ -1178,10 +1188,7 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            let s = match &long {
-                Some(q) => k.to_lowercase().contains(q.as_str()).then_some(0)?,
-                None => pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?,
-            };
+            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1416,7 +1423,8 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         // a lowercase query letter on a capital counts against (`ProVi`: `ProjectView` first)
         lowered += u32::from(q.is_ascii_lowercase() && n[i].is_ascii_uppercase());
-        if from == 0 && (i == 0 || start(i) && !start(i - 1)) {
+        let after_start = || name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
+        if from == 0 && (i == 0 || start(i) && !after_start()) {
             // the match starts a word (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before `GUI`)
             first = 1000;
         }
@@ -1598,6 +1606,35 @@ mod tests {
             let (q, n) = (q.repeat(2521), n.repeat(2521));
             assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         }
+        // the length nucleo sees is the parsed word's: a backslash before a letter counts twice
+        let long = |q: String, names: &[String]| -> Vec<String> {
+            rank_by(&q, names.iter(), |n| n, 10).into_iter().map(|f| f.1.clone()).collect()
+        };
+        let n = format!("{}\u{3bb}", "\\".repeat(3600));
+        assert_eq!(long(format!("{}\u{3bb}", "\\".repeat(1800)), &[n.clone()]), [n]);
+        // no camel humps past 100 letters: the piece rule does not hide a name that holds the query
+        let n = format!("xabc{}", "d".repeat(2046));
+        assert_eq!(long(format!("AbC{}", "d".repeat(2046)), &[n.clone()]), [n]);
+        // and a long query in another case takes no quadratic walk
+        let n = "a".repeat(100_000);
+        assert_eq!(long("A".repeat(100_000), &[n.clone()]), [n]);
+        // a long query keeps nucleo's words and operators
+        assert_eq!(long(format!("Foo${}", " ".repeat(2045)), &["MyFoo".into()]), ["MyFoo"]);
+        let n = format!("{}{}", "a".repeat(1024), "b".repeat(1024));
+        let q = format!("{} {}", "a".repeat(1024), "b".repeat(1024));
+        assert_eq!(long(q, &[n.clone()]), [n]);
+        // and a letter's case by itself (a final sigma is still a sigma)
+        let n = format!("{}\u{3a3}x", "a".repeat(2048));
+        assert_eq!(long(format!("{}\u{3a3}", "a".repeat(2048)), &[n.clone()]), [n]);
+        // and the name that starts with it first
+        let q = "a".repeat(2049);
+        let names = [format!("x{q}"), format!("{}x", "A".repeat(2049))];
+        assert_eq!(long(q, &names), [names[1].clone(), names[0].clone()]);
+        // shortcut of `rank`: a `!` word over 2048 letters is dropped, it does not crash
+        let q = format!("foo !{}", "b".repeat(2049));
+        assert_eq!(long(q, &[format!("foo{}", "b".repeat(2049))]).len(), 1);
+        // the word start bonus looks at the letter before, not at the byte before
+        assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
