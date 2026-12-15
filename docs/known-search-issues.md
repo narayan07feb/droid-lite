@@ -27,3 +27,8 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 - Repro: query `'Foo`, a name `éFoo`. Expected: found. Actual: not found.
 - Cause: nucleo 0.3.1 `exact.rs` `substring_match_non_ascii` tries start positions `start..end`, so the last possible start is never tried.
+
+## 6. A `^` or `$` word with a capital misses a longer name
+
+- Repro: query `^Foo` on a name `FooBar`, or `Foo$` on `MyFoo`. Expected: found. Actual: not found. The same words in lowercase (`^foo`, `foo$`) find them.
+- Cause: nucleo 0.3.1 `lib.rs` `exact_match_impl`: with case respected, it compares the whole name with the word (`haystack == needle`), not the part from `start` to `end`.

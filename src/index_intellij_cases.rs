@@ -362,6 +362,9 @@ const LIMITS: &[(char, &str, &str, &str)] = &[
     // a query with no capital gets no hump score, so the order can differ (2)
     ('P', "*icon", "isControlKeyDown", "getErrorIcon"),
     ('P', "*les", "configureByFiles", "getLookupElementStrings"),
+    // a query with a capital and a space keeps master's case rule (no piece rule for spaces) (2)
+    ('M', "Na Ut Te", "name util test", ""),
+    ('M', "Na Ut Te", "name Util Test", ""),
     // IntelliJ also tries the query typed in a Russian keyboard layout (1)
     ('M', "ыек", "String", ""),
     // IntelliJ's test matcher is anchored at the start; Go to adds `*` and matches too (2)
