@@ -1257,6 +1257,69 @@ fn pieces(
     ends: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
+    bits(query, name.as_bytes(), mixed).unwrap_or_else(|| table(query, name, mixed, ends, next))
+}
+
+/// `pieces` on bit masks, one bit for each byte: most names are ASCII and short, and this is the
+/// hot loop of a search. `None` for a longer or non-ASCII name, or a long query.
+fn bits(query: &[u8], n: &[u8], mixed: bool) -> Option<bool> {
+    if n.len() > 63 || query.len() > 32 || !n.is_ascii() {
+        return None;
+    }
+    let (mut up, mut low, mut dig, mut fit) = (0u64, 0u64, 0u64, [0u64; 32]);
+    for (i, &b) in n.iter().enumerate() {
+        let bit = 1 << i;
+        up |= u64::from(b.is_ascii_uppercase()) << i;
+        low |= u64::from(b.is_ascii_lowercase()) << i;
+        dig |= u64::from(b.is_ascii_digit()) << i;
+        for (k, q) in query.iter().enumerate() {
+            if b.eq_ignore_ascii_case(q) {
+                fit[k] |= bit;
+            }
+        }
+    }
+    let letter = up | low | dig;
+    // `word_start` for each byte: a digit, a lowercase letter after no letter, a capital after no
+    // capital or before a lowercase letter
+    let starts = dig | (low & !(letter << 1)) | (up & (!(up << 1) | (low >> 1)));
+    let m = query.len().min(3);
+    // a first piece inside a word: bit `s` when its first `m` letters fit from byte `s`
+    let first_cap = mixed && query[0].is_ascii_uppercase();
+    let mid =
+        (0..m).fold(!0u64, |a, j| a & (fit[j] >> j)) & !starts & if first_cap { up } else { !0 };
+    let mut ends = 0u64;
+    for (k, &q) in query.iter().enumerate() {
+        let may_start = !(mixed && q.is_ascii_lowercase())
+            || (k > 0 && !query[k - 1].is_ascii_alphanumeric());
+        let digits = k > 0 && q.is_ascii_digit() && query[k - 1].is_ascii_digit();
+        let open = ends & !if digits { dig & !fit[k] } else { 0 };
+        // every byte from the first open end on
+        let before = if open == 0 { 0 } else { !0u64 << open.trailing_zeros() };
+        let start = if q.is_ascii_alphanumeric() { starts } else { !0 };
+        let reach = match k {
+            0 => start,
+            _ => ends | if may_start { before & start } else { 0 },
+        };
+        let mut next = (fit[k] & reach) << 1;
+        if k + 1 == m {
+            next |= mid << m;
+        }
+        ends = next;
+        if ends == 0 && (k + 1 >= m || mid == 0) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// `pieces` on a table, for the names `bits` does not take.
+fn table(
+    query: &[u8],
+    name: &str,
+    mixed: bool,
+    ends: &mut Vec<bool>,
+    next: &mut Vec<bool>,
+) -> bool {
     let n = name.as_bytes();
     // most names lack a letter: out before the table
     let mut rest = n.iter();
@@ -1355,6 +1418,30 @@ mod intellij_cases;
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn the_piece_rule_on_bit_masks_gives_the_table_s_answer() {
+        // every name of up to 5 bytes and every query of up to 3 bytes from a small alphabet
+        let abc = b"aAb12_";
+        let all = |len: usize| {
+            (0..abc.len().pow(len as u32)).map(move |mut x| {
+                (0..len).map(|_| (abc[x % abc.len()], x /= abc.len()).0).collect::<Vec<u8>>()
+            })
+        };
+        let (mut ends, mut next, mut checked) = (Vec::new(), Vec::new(), 0);
+        for q in (1..=3).flat_map(all) {
+            let qs = std::str::from_utf8(&q).unwrap();
+            let mixed = qs.chars().any(char::is_lowercase)
+                && qs.chars().skip(1).any(char::is_uppercase);
+            for name in (0..=5).flat_map(all) {
+                let ns = std::str::from_utf8(&name).unwrap();
+                let want = table(&q, ns, mixed, &mut ends, &mut next);
+                assert_eq!(bits(&q, &name, mixed), Some(want), "{qs:?} on {ns:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 100_000);
+    }
 
     #[test]
     fn a_word_start_next_to_a_letter_outside_ascii_follows_the_same_rule() {
