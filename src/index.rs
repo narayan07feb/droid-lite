@@ -1123,13 +1123,28 @@ fn rank<T>(
     limit: usize,
     tie: impl Fn(&T, &T) -> std::cmp::Ordering,
 ) -> Vec<(u32, T)> {
-    if query.is_empty() {
-        return items.take(limit).map(|t| (0, t)).collect();
-    }
     // no typed query is that long; it keeps nucleo's u16 score of a word from overflowing
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
     // Go to dialogs only: completion keeps its own rule
     let goto = matches!(case, CaseMatching::Ignore);
+    // IntelliJ's wildcard `*`: any text. One at the start is the `*` Go to puts there itself, one
+    // at the end (also before end spaces) asks for nothing more, one inside splits the query as a
+    // space does (`Collec*Util`; IntelliJ `isWildcard` is `*` or a space)
+    let starred;
+    let query = if goto && query.contains('*') {
+        let q = query.trim_start_matches('*');
+        let q = match q.trim_end_matches(' ').ends_with('*') {
+            true => q.trim_end_matches(['*', ' ']),
+            false => q,
+        };
+        starred = q.replace('*', " ");
+        starred.as_str()
+    } else {
+        query
+    };
+    if query.is_empty() {
+        return items.take(limit).map(|t| (0, t)).collect();
+    }
     // the earlier search: for a name outside ASCII (Kotlin and Java names are ASCII), and the case
     // rule of any query the piece rule does not check
     let old = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
@@ -1447,6 +1462,30 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn go_to_search_takes_a_star_as_any_text() {
+        // as Android Studio's Go to: `*` stands for any text (the earlier search found nothing)
+        let found = |q, names: &[&'static str]| -> Vec<&str> {
+            let mut v: Vec<_> =
+                rank_by(q, names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect();
+            v.sort_unstable();
+            v
+        };
+        let names = ["DeckBuilder", "deck_view.xml", "TrayBuilder", "Deck"];
+        assert_eq!(found("Deck*Builder", &names), ["DeckBuilder"]);
+        assert_eq!(found("*Builder", &names), ["DeckBuilder", "TrayBuilder"]);
+        assert_eq!(found("de*.xml", &names), ["deck_view.xml"]);
+        // at the end, also before a space, it asks for nothing more (no end space rule)
+        assert_eq!(found("Deck*", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
+        assert_eq!(found("deck* ", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
+        // only stars: every name, as an empty query
+        assert_eq!(found("**", &names).len(), 4);
+        // a capital after a star still asks for that capital (IntelliJ: `*get*A` not `getClass`)
+        assert!(found("*get*A", &["getClass"]).is_empty());
+        // completion keeps the star as a letter
+        assert!(rank_names("De*", ["DeckBuilder"].into_iter(), 10).is_empty());
     }
 
     #[test]
