@@ -949,14 +949,12 @@ impl FileInfo {
         None
     }
 
-    /// Token `i` names an `override fun`, `val` or `var` of an `object : X { }` value: no index
-    /// has it, and it is called through `X`, so it is its own declaration with no uses outside.
+    /// Token `i` names an `override fun` of an `object : X { }` value: no index has it, and it is
+    /// called through `X`, so it is its own declaration with no uses outside. (Its `val`s are
+    /// local names already; a companion and a named class or object are in the index.)
     fn object_override(&self, i: usize) -> bool {
-        // no name after the keyword: only an `object` value (or a companion) has none
-        let object_value =
-            |k: usize| matches!(self.t(k + 1), ":" | "{") && (k == 0 || self.t(k - 1) != "companion");
         i > 0
-            && matches!(self.t(i - 1), "fun" | "val" | "var")
+            && self.t(i - 1) == "fun"
             && (0..i - 1)
                 .rev()
                 .take_while(|&k| self.kind(k) == Some(Tok::Keyword))
@@ -964,7 +962,8 @@ impl FileInfo {
             && self
                 .block_around(i)
                 .and_then(|(o, _)| self.class_keyword(o))
-                .is_some_and(object_value)
+                // no name after the keyword: only an `object` value has none
+                .is_some_and(|k| matches!(self.t(k + 1), ":" | "{"))
     }
 
     /// Classes whose body holds `at`, innermost first.
@@ -6712,7 +6711,7 @@ class Page(val n: Int)
     fn an_override_in_an_object_value_is_its_own_declaration() {
         // called through its supertype, so Find usages lists nothing (as kotlin-lsp), not every
         // `play` of the project; an `object Named`, a companion and a plain member stay as before
-        let text = "package a\ninterface Sounds {\n    fun play(n: Int)\n    val ready: Boolean\n}\nclass Holder(val d: Sounds) {\n    private val s = listOf(object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = true\n        fun extra() = 1\n    })\n    fun g() = object : Sounds by d {\n        override fun play(n: Int) {}\n    }\n    companion object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = false\n    }\n}\nobject Named : Sounds {\n    override fun play(n: Int) {}\n    override val ready = false\n}\nfun use(x: Sounds) {\n    x.play(1)\n    println(x.ready)\n}\n";
+        let text = "package a\ninterface Sounds {\n    fun play(n: Int)\n    val ready: Boolean\n}\nclass Holder(val d: Sounds) {\n    private val s = listOf(object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = true\n        fun extra() = 1\n    })\n    fun g() = object : Sounds by d {\n        override fun play(n: Int) {}\n    }\n    companion object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = false\n    }\n}\nobject Named : Sounds {\n    override fun play(n: Int) {}\n    override val ready = false\n}\nfun use(x: Sounds) {\n    x.play(1)\n    println(x.ready)\n    class Mine : Sounds {\n        override fun play(n: Int) {}\n        override val ready = true\n    }\n    Mine().play(2)\n}\n";
         let (i, t) = project(&[("/p/S.kt", text)]);
         let r = Resolver::new(&i, &t);
         let f = r.file(Path::new("/p/S.kt")).unwrap();
@@ -6732,6 +6731,7 @@ class Page(val n: Int)
             ("play", 5, "an object declaration"),
             ("ready", 4, "an object declaration"),
             ("play", 6, "a call through the supertype"),
+            ("play", 7, "a local class: called by its own name"),
         ] {
             assert!(!matches!(at(name, n), Res::Local(_)), "{name} {n}: {why}");
         }
