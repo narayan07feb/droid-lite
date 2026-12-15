@@ -130,6 +130,9 @@ pub struct FileInfo {
     /// Body (`{ … }`) of each class, by declaration index.
     bodies: HashMap<usize, Range<usize>>,
     locals: Vec<Local>,
+    /// Each `override fun` of an `object : X { }` value: its name token, the `object` token, and
+    /// the `{` and `}` of the body.
+    object_funs: Vec<(usize, usize, usize, usize)>,
     imports: Imports,
     java: bool,
     /// The text has `JvmName`: a property may have Java accessor names of its own.
@@ -191,6 +194,7 @@ impl FileInfo {
             pairs,
             bodies: HashMap::new(),
             locals: Vec::new(),
+            object_funs: Vec::new(),
             imports: Imports {
                 named: HashMap::new(),
                 stars: Vec::new(),
@@ -202,6 +206,7 @@ impl FileInfo {
         f.bodies = f.class_bodies();
         f.imports = f.read_imports();
         f.locals = f.read_locals();
+        f.object_funs = f.read_object_funs();
         f
     }
 
@@ -949,21 +954,45 @@ impl FileInfo {
         None
     }
 
-    /// Token `i` names an `override fun` of an `object : X { }` value: no index has it, and it is
-    /// called through `X`, so it is its own declaration with no uses outside. (Its `val`s are
-    /// local names already; a companion and a named class or object are in the index.)
-    fn object_override(&self, i: usize) -> bool {
-        i > 0
-            && self.t(i - 1) == "fun"
-            && (0..i - 1)
-                .rev()
-                .take_while(|&k| self.kind(k) == Some(Tok::Keyword))
-                .any(|k| self.t(k) == "override")
-            && self
-                .block_around(i)
-                .and_then(|(o, _)| self.class_keyword(o))
+    /// The `override fun`s of `object : X { }` values: no index has them, and outside the value
+    /// they are called through `X`. (Its `val`s are local names already; a companion and a named
+    /// class or object are in the index.)
+    fn read_object_funs(&self) -> Vec<(usize, usize, usize, usize)> {
+        (1..self.toks.len().saturating_sub(1))
+            .filter(|&i| self.t(i - 1) == "fun" && self.t(i + 1) == "(") // not `fun Recv.f()`
+            .filter(|&i| {
+                (0..i - 1)
+                    .rev()
+                    .take_while(|&k| self.kind(k) == Some(Tok::Keyword))
+                    .any(|k| self.t(k) == "override")
+            })
+            .filter_map(|i| {
+                let (open, close) = self.block_around(i)?;
+                let k = self.class_keyword(open)?;
                 // no name after the keyword: only an `object` value has none
-                .is_some_and(|k| matches!(self.t(k + 1), ":" | "{"))
+                matches!(self.t(k + 1), ":" | "{").then_some((i, k, open, close))
+            })
+            .collect()
+    }
+
+    /// Token `i` names one of [`FileInfo::read_object_funs`]: its own declaration.
+    fn object_override(&self, i: usize) -> bool {
+        self.object_funs.iter().any(|o| o.0 == i)
+    }
+
+    /// The declaration of the `override fun name` that a call at byte `at` means: in the
+    /// innermost `object` value around it (`name()`, `this.name()`), or in the value that starts
+    /// at token `object` (`o.name()` where `val o = object : X { … }`).
+    fn object_fun(&self, name: &str, at: usize, object: Option<usize>) -> Option<usize> {
+        self.object_funs
+            .iter()
+            .filter(|o| self.name(o.0) == name)
+            .filter(|o| match object {
+                Some(k) => o.1 == k,
+                None => self.start(o.2) < at && at < self.start(o.3),
+            })
+            .max_by_key(|o| o.2)
+            .map(|o| self.start(o.0))
     }
 
     /// Classes whose body holds `at`, innermost first.
@@ -3872,6 +3901,21 @@ impl<'a> Resolver<'a> {
             if e > 0 && f.t(e - 1) == "." {
                 return Res::None; // `..` range
             }
+            // `this.name()` and `o.name()` on an `object` value
+            if args.is_some() && e > 0 && (e < 2 || f.t(e - 2) != ".") {
+                let object = match f.t(e - 1) {
+                    "this" => Some(None),
+                    _ if f.ident(e - 1) => f
+                        .local(f.name(e - 1), f.start(e - 1), false, None)
+                        .and_then(|l| l.init)
+                        .filter(|&k| f.t(k) == "object")
+                        .map(Some),
+                    _ => None,
+                };
+                if let Some(d) = object.and_then(|o| f.object_fun(&name, f.start(i), o)) {
+                    return Res::Local(d);
+                }
+            }
             return self.qualified(f, i, &name, e, args.as_ref());
         }
         self.unqualified(f, i, &name, args.as_ref())
@@ -4038,6 +4082,9 @@ impl<'a> Resolver<'a> {
         let call = args.is_some() || i > 1 && f.t(i - 1) == ":" && f.t(i - 2) == ":";
         if let Some(l) = f.local(name, at, call, args) {
             return Res::Local(l.at);
+        }
+        if call && let Some(d) = f.object_fun(name, at, None) {
+            return Res::Local(d);
         }
         if name == "it" || name == "this" {
             return Res::None;
@@ -6734,6 +6781,29 @@ class Page(val n: Int)
             ("play", 7, "a local class: called by its own name"),
         ] {
             assert!(!matches!(at(name, n), Res::Local(_)), "{name} {n}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_uses_of_an_override_in_an_object_value_are_its_own() {
+        // `play()` and `this.play()` in its body, `o.play()` on a local `object` value; a
+        // receiver type (`fun Track.ring()`) is never the declaration
+        let text = "package a\nclass Track\ninterface Sounds {\n    fun play(n: Int)\n    fun Track.ring()\n}\nfun demo() {\n    val o = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n        fun again() {\n            play(1)\n            this.play(2)\n            val q = object : Sounds {\n                override fun play(n: Int) { play(5) }\n                override fun Track.ring() {}\n            }\n        }\n    }\n    o.play(3)\n    val p = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n    }\n    p.play(4)\n}\n";
+        let (i, t) = project(&[("/p/O.kt", text)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/O.kt")).unwrap();
+        let place = |name: &str, n: usize| crate::refactor::occurrences(text, name)[n - 1].start;
+        let at = |name: &str, n: usize| r.resolve(&f, place(name, n));
+        let o: DeclRef = (PathBuf::from("/p/O.kt"), place("play", 2));
+        for n in [3, 4, 7] {
+            assert_eq!(at("play", n), Res::Local(o.1), "play {n}");
+        }
+        assert_eq!(at("play", 6), Res::Local(place("play", 5)), "the innermost object");
+        assert_eq!(at("play", 9), Res::Local(place("play", 8)), "p, not o");
+        let uses = r.usages_in(&[o], Path::new("/p/O.kt"), &Arc::from(text));
+        assert_eq!(uses.len(), 3, "{uses:?}");
+        for n in [3, 4, 5] {
+            assert_eq!(at("Track", n), Res::Decls(vec![(PathBuf::from("/p/O.kt"), place("Track", 1))]));
         }
     }
 
