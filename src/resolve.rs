@@ -6661,7 +6661,7 @@ class Page(val n: Int)
         }
         {
             // the parameters of a `= value` body, `vararg`, an object with `<*>`
-            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n}\nopen class Base<T>\n";
+            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val tick = 1\n    fun tick() = 2\n    tick()\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n}\nopen class Base<T>\n";
             let (i, t) = project(&[("/p/X.kt", text)]);
             let r = Resolver::new(&i, &t);
             let f = r.file(Path::new("/p/X.kt")).unwrap();
@@ -6671,6 +6671,7 @@ class Page(val n: Int)
             assert_eq!(at("count", 4), decl("count: Int) {"), "after the value");
             assert_ne!(at("note", 2), decl("note("), "the tag is needed");
             assert_eq!(at("note", 3), decl("note("));
+            assert_eq!(at("tick", 3), decl("tick = 1"), "a visible variable, also before a nearer function");
             assert!(!matches!(at("inspect", 1), Res::Local(_)), "a member of the object");
         }
         // Find usages of the local function: the calls in its scope, not `far`
