@@ -957,14 +957,18 @@ impl FileInfo {
     /// already; a companion and a named class or object are in the index.)
     fn read_object_funs(&self) -> Vec<(usize, usize, usize, usize)> {
         let n = self.toks.len();
+        let indexed: HashSet<usize> = self.syms.decls.iter().map(|d| d.offset).collect();
         let mut out = Vec::new();
         for k in (0..n).filter(|&k| self.t(k) == "object") {
-            // the body: the first `{` after the supertypes' `( )` (`object : Base({ }) { }`)
+            // the body: the `{` after the supertypes and their `( )` (`object : Base({ }) { }`);
+            // anything else ends a body-less object
             let mut open = k + 1;
             while open < n && self.t(open) != "{" {
                 open = match self.t(open) {
                     "(" => self.pair(open).map_or(n, |p| p + 1),
-                    _ => open + 1,
+                    ":" | "," | "." | "<" | ">" | "?" | "*" | "by" => open + 1,
+                    _ if self.ident(open) => open + 1,
+                    _ => n,
                 };
             }
             let Some(close) = self.pair(open) else {
@@ -981,7 +985,7 @@ impl FileInfo {
                     && self.ident(j + 1)
                     && self.t(j + 2) == "("
                     // a named object or a companion: the index has it, and answers first
-                    && !self.syms.decls.iter().any(|d| d.offset == self.start(j + 1))
+                    && !indexed.contains(&self.start(j + 1))
                     && (0..j)
                         .rev()
                         .take_while(|&m| self.kind(m) == Some(Tok::Keyword))
@@ -1014,11 +1018,15 @@ impl FileInfo {
         });
         inner.max_by_key(|x| x.2).is_some_and(|x| x.2 == o.2)
             || self.tok_at(at).is_some_and(|i| {
-                i > 1
-                    && self.t(i - 1) == "."
-                    && self.ident(i - 2)
+                // `o.name` or the reference `o::name` (`::` is two `:` tokens)
+                let r = match (self.t(i.wrapping_sub(2)), self.t(i.wrapping_sub(1))) {
+                    (_, ".") => i - 2,
+                    (":", ":") => i.wrapping_sub(3),
+                    _ => return false,
+                };
+                self.ident(r)
                     && self
-                        .local(self.name(i - 2), self.start(i - 2), false, None)
+                        .local(self.name(r), self.start(r), false, None)
                         .is_some_and(|l| l.init == Some(o.1))
             })
     }
@@ -6799,7 +6807,7 @@ class Page(val n: Int)
     fn the_uses_of_an_override_in_an_object_value_are_its_own() {
         // `play()` and `this.play()` in its body, `o.play()` on a local `object` value; a
         // receiver type (`fun Track.ring()`) is never the declaration
-        let text = "package a\nclass Track\ninterface Sounds {\n    fun play(n: Int)\n    fun Track.ring()\n}\nfun demo() {\n    val o = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n        fun again() {\n            play(1)\n            this.play(2)\n            Track()\n            val q = object : Sounds {\n                override fun play(n: Int) { play(5) }\n                override fun Track.ring() {}\n            }\n        }\n    }\n    o.play(3)\n    val p = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n    }\n    p.play(4)\n    val two = object : Sounds {\n        override fun play(n: Int) {}\n        override fun play() {}\n    }\n    two.play()\n    val w = object : Base({ two.play() }) {\n        override fun play(n: Int) {}\n    }\n    w.play(6)\n}\nabstract class Base(f: () -> Unit) : Sounds\n";
+        let text = "package a\nclass Track\ninterface Sounds {\n    fun play(n: Int)\n    fun Track.ring()\n}\nfun demo() {\n    val o = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n        fun again() {\n            play(1)\n            this.play(2)\n            Track()\n            val q = object : Sounds {\n                override fun play(n: Int) { play(5) }\n                override fun Track.ring() {}\n            }\n        }\n    }\n    o.play(3)\n    val p = object : Sounds {\n        override fun play(n: Int) {}\n        override fun Track.ring() {}\n    }\n    p.play(4)\n    val two = object : Sounds {\n        override fun play(n: Int) {}\n        override fun play() {}\n    }\n    two.play()\n    val first = object : Base({ })\n    val w = object : Base({ two.play() }) {\n        override fun play(n: Int) {}\n    }\n    w.play(6)\n    val r = w::play\n}\nabstract class Base(f: () -> Unit) : Sounds\n";
         let (i, t) = project(&[("/p/O.kt", text)]);
         let r = Resolver::new(&i, &t);
         let f = r.file(Path::new("/p/O.kt")).unwrap();
@@ -6817,7 +6825,8 @@ class Page(val n: Int)
         let two = [12, 13].map(|n| place("play", n));
         assert_eq!(uses(10), two, "an overload: each is its own declaration");
         assert_eq!(uses(11), two);
-        assert_eq!(uses(14), [place("play", 15)], "the body, not the lambda before it");
+        let w = [15, 16].map(|n| place("play", n));
+        assert_eq!(uses(14), w, "the body, not the lambda or a body-less object before; w::play");
         for n in [3, 4, 5, 6] {
             assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}: receiver, constructor");
         }
