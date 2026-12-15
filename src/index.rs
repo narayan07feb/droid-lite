@@ -1128,11 +1128,16 @@ fn rank<T>(
     }
     // no typed query is that long; it keeps nucleo's u16 score of a word from overflowing
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
-    let pattern = Pattern::parse(query, case, Normalization::Smart);
+    let mut pattern = Pattern::parse(query, case, Normalization::Smart);
     // nucleo's `'` search in any case misses `x12A` for `'12a` (docs/known-search-issues.md): a
-    // name the old case rule finds stays found
-    let smart = (matches!(case, CaseMatching::Ignore) && query.contains('\''))
+    // name the old case rule finds stays found, and one a `!` word hid stays hidden (`x !12A`)
+    let smart = (matches!(case, CaseMatching::Ignore) && query.contains(['\'', '!']))
         .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
+    for (a, b) in pattern.atoms.iter_mut().zip(smart.iter().flat_map(|s| &s.atoms)) {
+        if a.negative {
+            *a = b.clone();
+        }
+    }
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
@@ -1152,6 +1157,8 @@ fn rank<T>(
         && !lower
         && short
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    // past that IntelliJ asks for the query's letters together, in any case (`matchBySubstring`)
+    let together = (goto && !syntax && !short).then(|| core.replace(' ', "").to_lowercase());
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
     // shortcut: only the last letter is checked, and any space in the name lets it through
@@ -1183,6 +1190,9 @@ fn rank<T>(
                 return None;
             }
             if ordered && !in_order(query, k) {
+                return None;
+            }
+            if together.as_ref().is_some_and(|q| !k.to_lowercase().contains(q.as_str())) {
                 return None;
             }
             let s = match pattern.score(Utf32Str::new(k, &mut buf), &mut matcher) {
@@ -1253,12 +1263,14 @@ fn word_start(name: &str, i: usize) -> bool {
         let lower_next = next.next().is_some_and(char::is_lowercase);
         return !prev.is_some_and(char::is_uppercase) || lower_next;
     }
-    c.is_ascii_digit() || (c.is_alphabetic() && !prev.is_some_and(letter))
+    c.is_ascii_digit() || (letter(c) && !prev.is_some_and(letter))
 }
 
-/// IntelliJ's `isLetterOrDigit`. shortcut: digits outside ASCII count as no letter.
+/// IntelliJ's `isLetterOrDigit`: a vowel sign or another mark is none (`हिंदीfile`: `f` starts
+/// a word). shortcut: digits outside ASCII count as no letter.
 fn letter(c: char) -> bool {
-    c.is_alphabetic() || c.is_ascii_digit()
+    let category = unicode_general_category::get_general_category(c);
+    c.is_ascii_digit() || category.abbreviation().starts_with('L')
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1602,6 +1614,15 @@ mod tests {
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         // a `'` word with a digit first finds what master finds (`'12a` alone: a tracked issue)
         assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
+        // a `!` word hides what the old case rule hid
+        assert!(found("x !12A", &["x12A"]).is_empty());
+        // past 100 the query's letters stand together in the name, in any case
+        let (q, c) = (format!("Ab{}", "c".repeat(100)), "c".repeat(50));
+        let names = [format!("xab{}", "C".repeat(100)), format!("ab{c}x{c}")];
+        let all = rank_by(&q, names.iter(), |n| n, 10);
+        assert_eq!(all.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [&names[0]]);
+        // a vowel sign is no letter: the letter after it starts a word
+        assert_eq!(found("Mf", &["My\u{939}\u{93f}\u{902}\u{926}\u{940}file.kt"]).len(), 1);
         // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
         let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
