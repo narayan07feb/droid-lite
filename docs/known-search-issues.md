@@ -4,8 +4,8 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 ## 1. A `'` word in lowercase with a digit first misses a name
 
-- Repro: Go to Class, query `'12a`, a name `x12A`. Expected: found (the name holds `12A`). Actual: not found.
-- Cause: nucleo 0.3.1 `exact.rs` `substring_match_ascii`, the `Some(len)` case: when the first lowercase letter of the needle is at index 2 or later, it searches the lowercase needle with case (`memmem`).
+- Repro: Go to Class, query `'12a`, a name `x12A` (or `x12a`). Expected: found. Actual: not found.
+- Cause: nucleo 0.3.1 `exact.rs` `substring_match_ascii`, the `Some(len)` case: when the first lowercase letter of the needle is at index 2 or later, it searches the lowercase needle with case (`memmem`) in a haystack cut short by that index.
 - The same query with a capital (`'12A`) finds the name: `rank` then also tries the query with the old case rule.
 
 ## 2. A final sigma in a name trips a nucleo debug check
@@ -20,5 +20,5 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 ## 4. A query of very many words is slow on a very long name
 
-- Repro: a query of many one-letter words (`a a a ...`, up to the 1000 character cut, about 500 words) on a name of millions of letters. Each word scans the whole name.
+- Repro: a query of many one-letter words (`a a a ...`, up to the 1000 character cut, about 500 words) on a name of millions of `b` letters with `a` only late in it. Each word scans the whole name.
 - Low priority: real names are short.
