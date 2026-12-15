@@ -1288,7 +1288,7 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    let (mut from, mut sum, mut skipped) = (0, 0u32, 0);
+    let (mut from, mut sum, mut skipped, mut lowered) = (0, 0u32, 0, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
         let hump = match q.is_ascii_uppercase() {
@@ -1304,6 +1304,8 @@ fn humps(query: &str, name: &str) -> u32 {
         if n[i] == q && q.is_ascii_uppercase() {
             sum += 300;
         }
+        // a lowercase query letter on a capital counts against (`ProVi`: `ProjectView` first)
+        lowered += u32::from(q.is_ascii_lowercase() && n[i].is_ascii_uppercase());
         if from > 0 {
             // a separator is a hump of its own (IntelliJ `nextWord`)
             let sep = |j: usize| {
@@ -1313,7 +1315,7 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         from = i + 1;
     }
-    sum.saturating_sub(skipped * 100)
+    sum.saturating_sub(skipped * 100 + lowered * 50)
 }
 
 #[cfg(test)]
