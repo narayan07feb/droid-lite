@@ -312,13 +312,68 @@ pub(super) const ORDERS: &[(&str, &[&str])] = &[
 ];
 
 /// Cases Droid Lite does not follow yet, each with its reason (see the PR's known limits).
-const LIMITS: &[(char, &str, &str, &str)] = &[];
+const LIMITS: &[(char, &str, &str, &str)] = &[
+    // `*` inside the query: the next PR (G3); master misses these too (18)
+    ('M', "*foo.*bar", "foo.b.bar", ""),
+    ('M', "*Git*", "AtpGenerationItem", ""),
+    ('M', "*inspection*.pro", "InspectionsBundle.properties", ""),
+    ('M', "*TEST-* ", "TEST-001", ""),
+    ('M', "*TEST-0* ", "TEST-001", ""),
+    ('M', "*zz*", "ListConfigzzKey", ""),
+    ('M', "A*.html", "A.html", ""),
+    ('M', "A*.html", "Abc.html", ""),
+    ('M', "A*.html", "after.html", ""),
+    ('M', "Collec*Util*", "CollectionUtils", ""),
+    ('M', "Collec*Util*", "CollectionUtilsTest", ""),
+    ('M', "Google Test*.html", "Google Test Test.cc.html", ""),
+    ('M', "groovy*.jar", "groovy-1.7.jar", ""),
+    ('M', "h*:", "h:aaa", ""),
+    ('M', "SWU*H*7", "SWUpgradeHdlrFSPR7Test", ""),
+    ('M', "SWU*H*R", "SWUpgradeHdlrFSPR7Test", ""),
+    ('M', "SWU*H*R", "SWUPGRADEHDLRFSPR7TEST", ""),
+    ('M', "text*:sh", "textField:shouldChangeCharactersInRange:replacementString:", ""),
+    // spaces: a space at the start and between words keeps nucleo's words in order; the end rule checks only the last letter (11)
+    ('D', " b", "fbi", ""),
+    ('D', " for", "performAction", ""),
+    ('D', "*le ", "AppDelegate", ""),
+    ('D', "a ", "alpha+beta", ""),
+    ('D', "alias imple", "alias simple", ""),
+    ('D', "alias mple", "alias simple", ""),
+    ('D', "alias nother", "alias another", ""),
+    ('D', "grdebt ", "GroovyDebuggerTest", ""),
+    ('D', "na ti", "name_util_test", ""),
+    ('P', " fb", "FooBar", "_fooBar"),
+    ('P', " sto", "StackOverflowError", "ArrayStoreException"),
+    // a query with no capital keeps master's fuzzy match: an extra name, never a lost one (14)
+    ('D', "*.ico", "a.i.c.o", ""),
+    ('D', "*.ico", "sm.th.iks.concierge", ""),
+    ('D', "*012", "001122", ""),
+    ('D', "*fc", "reformatCode", ""),
+    ('D', "*foc", "reformatCode", ""),
+    ('D', "*ico", "drawLinePickedOut", ""),
+    ('D', "*inc", "LEADING_CONSTRUCTOR", ""),
+    ('D', "d+g", "alphaDelta+betaGamma", ""),
+    ('D', "foo", "fxoo", ""),
+    ('D', "j.ajs", "jquery.autocomplete.js", ""),
+    ('D', "ja.js", "jquery.autocomplete.js", ""),
+    ('D', "nc", "unit_controller_test", ""),
+    ('D', "utc", "unit_controller_test", ""),
+    ('M', "**_dark.png", "collapseAll_dark.png", ""),
+    // a query with no capital gets no hump score, so the order can differ (2)
+    ('P', "*icon", "isControlKeyDown", "getErrorIcon"),
+    ('P', "*les", "configureByFiles", "getLookupElementStrings"),
+    // IntelliJ also tries the query typed in a Russian keyboard layout (1)
+    ('M', "ыек", "String", ""),
+    // IntelliJ's test matcher is anchored at the start; Go to adds `*` and matches too (2)
+    ('D', "form", "_form.html.erb", ""),
+    ('D', "N", "anameUtilTest", ""),
+];
 
 use super::rank_by;
 
 /// Go to puts `*` before the query itself, so a leading `*` of a case is that same `*`.
 fn hits(q: &str, names: &[&'static str]) -> Vec<&'static str> {
-    rank_by(q.strip_prefix('*').unwrap_or(q), names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect()
+    // spaces: a space at the start or between words keeps nucleo's words; the end rule checks one letter (11)
 }
 
 fn holds(&(kind, q, a, b): &(char, &str, &'static str, &'static str)) -> bool {
