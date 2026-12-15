@@ -1137,7 +1137,9 @@ fn rank<T>(
     let plain = matches!(case, CaseMatching::Ignore)
         && !lower
         && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let mixed = query.chars().any(char::is_lowercase);
+    // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
+    let mixed =
+        query.chars().any(char::is_lowercase) && query.chars().skip(1).any(char::is_uppercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
@@ -1182,23 +1184,27 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
-/// As IntelliJ's `isWordStart`: the first letter, a digit, one after a non-letter, a capital after
-/// a lowercase letter, or a capital after a capital when a lowercase letter follows (`SDKAdapter`:
-/// `A`). A byte of a non-ASCII letter counts as a lowercase letter.
+/// As IntelliJ's `isWordStart`: a letter or digit that is the first, a digit, one after a
+/// non-letter, a capital after a lowercase letter, or a capital after a capital when a lowercase
+/// letter follows (`SDKAdapter`: `A`). A byte of a non-ASCII letter counts as a lowercase letter.
 fn word_start(n: &[u8], i: usize) -> bool {
-    i == 0
-        || n[i].is_ascii_digit()
-        || !(n[i - 1].is_ascii_alphanumeric() || n[i - 1] >= 0x80)
-        || (n[i].is_ascii_uppercase()
-            && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
+    let letter = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80;
+    let lower = |b: &u8| b.is_ascii_lowercase() || *b >= 0x80;
+    letter(n[i])
+        && (i == 0
+            || n[i].is_ascii_digit()
+            || !letter(n[i - 1])
+            || (n[i].is_ascii_uppercase()
+                && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(lower))))
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
 /// each written together in the name. The first piece starts at a word start, or inside a word
 /// with 3 letters (or the whole query); a later one at a word start or with a separator, and in a
-/// query with both cases a lowercase letter starts one only after a separator in the query. In
-/// such a query a capital needs a capital or a word start (`mAct`: `MainActivity`, not `Mact`).
-/// `ends` and `next` are buffers.
+/// query with both cases (a capital after the first letter) a lowercase letter starts one only
+/// after a separator in the query. Inside a piece any case fits; in such a query a capital starts
+/// one inside a word only on a capital. After two query digits a piece does not jump over another
+/// digit (`V12`: not `v102`). `ends` and `next` are buffers.
 fn pieces(
     query: &[u8],
     name: &str,
@@ -1212,14 +1218,14 @@ fn pieces(
     if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
         return false;
     }
-    let fits = |k: usize, i: usize| {
-        let q = query[k];
-        n[i].eq_ignore_ascii_case(&q)
-            && !(mixed && q.is_ascii_uppercase() && !word_start(n, i) && !n[i].is_ascii_uppercase())
-    };
+    let fits = |k: usize, i: usize| n[i].eq_ignore_ascii_case(&query[k]);
     let m = query.len().min(3);
     // a first piece inside a word: its first `m` letters together from byte `s`
-    let mid = |s: usize| !word_start(n, s) && (0..m).all(|j| fits(j, s + j));
+    let mid = |s: usize| {
+        !word_start(n, s)
+            && !(mixed && query[0].is_ascii_uppercase() && !n[s].is_ascii_uppercase())
+            && (0..m).all(|j| fits(j, s + j))
+    };
     // ends[j]: the query so far can end just before byte j
     ends.clear();
     ends.resize(n.len() + 1, false);
@@ -1228,9 +1234,11 @@ fn pieces(
         next.resize(n.len() + 1, false);
         let may_start = !(mixed && q.is_ascii_lowercase())
             || (k > 0 && !query[k - 1].is_ascii_alphanumeric());
+        let digits = k > 0 && q.is_ascii_digit() && query[k - 1].is_ascii_digit();
         let mut before = false;
         for i in 0..n.len() {
-            before |= ends[i];
+            // shortcut: IntelliJ drops the whole piece start here, this drops only this path
+            before |= ends[i] && !(digits && n[i].is_ascii_digit() && n[i] != q);
             if !fits(k, i) {
                 continue;
             }
@@ -1340,10 +1348,21 @@ mod tests {
         assert_eq!(found("UIB", &["UInAxBox", "UserIconBoxView"]), ["UserIconBoxView", "UInAxBox"]);
         // a hump the rest of the query cannot follow does not count
         assert_eq!(found("PAR", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
-        // a query with a capital keeps only names it can be cut into: pieces after the first on
-        // word starts, a capital on a capital or a word start
-        assert_eq!(found("mAct", &["Mact", "MainActivity", "macTable"]), ["MainActivity"]);
-        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck"]);
+        // a query with a capital keeps only names it can be cut into, pieces after the first on
+        // word starts; inside a piece any case fits, the humps come first
+        let all = found("mAct", &["Mact", "MainActivity", "macTable"]);
+        assert_eq!((all[0], all.len()), ("MainActivity", 3), "{all:?}");
+        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
+        // a capital starts a piece inside a word only on a capital
+        assert_eq!(found("MAl", &["Xmal", "MyAlpha"]), ["MyAlpha"]);
+        // a capital only at the start: a lowercase letter may start a piece
+        assert_eq!(found("Of", &["Open file"]), ["Open file"]);
+        // after two query digits a piece does not jump over another digit
+        assert_eq!(found("V12", &["v102", "View12"]), ["View12"]);
+        // a capital before a non-ASCII lowercase letter starts a word
+        assert_eq!(found("PB", &["PDFB\u{fc}cher"]), ["PDFB\u{fc}cher"]);
+        // a separator is no word start: two of them skip no hump
+        assert_eq!(humps("FB", "Foo__Bar"), 600);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
         // a lowercase letter starts no later piece in a query with both cases
