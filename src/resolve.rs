@@ -960,11 +960,15 @@ impl FileInfo {
     fn read_object_funs(&self) -> Vec<(usize, usize, usize, usize)> {
         let n = self.toks.len();
         let mut out = Vec::new();
-        // (a named object is in the index, and the index answers first)
         for k in (0..n).filter(|&k| self.t(k) == "object") {
-            let Some(open) = (k + 1..n).find(|&j| self.t(j) == "{") else {
-                continue;
-            };
+            // the body: the first `{` after the supertypes' `( )` (`object : Base({ }) { }`)
+            let mut open = k + 1;
+            while open < n && self.t(open) != "{" {
+                open = match self.t(open) {
+                    "(" => self.pair(open).map_or(n, |p| p + 1),
+                    _ => open + 1,
+                };
+            }
             let Some(close) = self.pair(open).filter(|_| self.class_keyword(open) == Some(k)) else {
                 continue;
             };
@@ -978,6 +982,8 @@ impl FileInfo {
                 if self.t(j) == "fun"
                     && self.ident(j + 1)
                     && self.t(j + 2) == "("
+                    // a named object or a companion: the index has it, and answers first
+                    && !self.syms.decls.iter().any(|d| d.offset == self.start(j + 1))
                     && (0..j)
                         .rev()
                         .take_while(|&m| self.kind(m) == Some(Tok::Keyword))
@@ -6816,6 +6822,20 @@ class Page(val n: Int)
         assert_eq!(uses(14), [place("play", 15)], "the body, not the lambda before it");
         for n in [3, 4, 5, 6] {
             assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}: receiver, constructor");
+        }
+    }
+
+    #[test]
+    fn find_usages_on_a_named_object_or_companion_is_as_before() {
+        // their overrides are in the index: a call on another receiver in the body is not theirs
+        let text = "package a\ninterface Sounds { fun play(n: Int) }\nclass Other { fun play(n: Int) {} }\nobject Named : Sounds {\n    override fun play(n: Int) {}\n    fun x(o: Other) { o.play(1) }\n}\nclass C {\n    companion object : Sounds {\n        override fun play(n: Int) {}\n        fun y(o: Other) { o.play(2) }\n    }\n}\n";
+        let (i, t) = project(&[("/p/N.kt", text)]);
+        let r = Resolver::new(&i, &t);
+        let place = |n: usize| crate::refactor::occurrences(text, "play")[n - 1].start;
+        for (decl, call) in [(3, 4), (5, 6)] {
+            let d: DeclRef = (PathBuf::from("/p/N.kt"), place(decl));
+            let uses = r.usages_in(&[d], Path::new("/p/N.kt"), &Arc::from(text));
+            assert!(!uses.iter().any(|u| u.1 == place(call)), "play {decl}: {uses:?}");
         }
     }
 
