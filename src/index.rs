@@ -1139,8 +1139,9 @@ fn rank<T>(
     let starred;
     let query = if star {
         let q = query.trim_start_matches('*');
+        // (a space before the end star stays: `foo * ` asks the name to end, as IntelliJ)
         let q = match q.trim_end_matches(' ').ends_with('*') {
-            true => q.trim_end_matches(['*', ' ']),
+            true => q.trim_end_matches(' ').trim_end_matches('*'),
             false => q,
         };
         starred = q.replace('*', " ");
@@ -1492,6 +1493,8 @@ mod tests {
         assert_eq!(found("deck* ", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
         // the star Go to puts first is no space: the query keeps the any case rule of one word
         assert_eq!(found("*Deck", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
+        // a space before the end star stays: the name must end there
+        assert_eq!(found("deck * ", &["DeckBuilder", "mydeck"]), ["mydeck"]);
         // only stars: every name, as an empty query
         assert_eq!(found("**", &names).len(), 4);
         // a capital after a star still asks for that capital (IntelliJ: `*get*A` not `getClass`)
