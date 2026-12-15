@@ -332,7 +332,7 @@ const LIMITS: &[(char, &str, &str, &str)] = &[
     ('M', "SWU*H*R", "SWUpgradeHdlrFSPR7Test", ""),
     ('M', "SWU*H*R", "SWUPGRADEHDLRFSPR7TEST", ""),
     ('M', "text*:sh", "textField:shouldChangeCharactersInRange:replacementString:", ""),
-    // spaces: a space at the start and between words keeps nucleo's words in order; the end rule checks only the last letter (11)
+    // spaces: a space at the start or between words keeps nucleo's words; the end rule checks one letter (11)
     ('D', " b", "fbi", ""),
     ('D', " for", "performAction", ""),
     ('D', "*le ", "AppDelegate", ""),
@@ -373,7 +373,8 @@ use super::rank_by;
 
 /// Go to puts `*` before the query itself, so a leading `*` of a case is that same `*`.
 fn hits(q: &str, names: &[&'static str]) -> Vec<&'static str> {
-    // spaces: a space at the start or between words keeps nucleo's words; the end rule checks one letter (11)
+    let q = q.strip_prefix('*').unwrap_or(q);
+    rank_by(q, names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect()
 }
 
 fn holds(&(kind, q, a, b): &(char, &str, &'static str, &'static str)) -> bool {
