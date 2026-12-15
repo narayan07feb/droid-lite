@@ -1149,7 +1149,9 @@ fn rank<T>(
     // the query without the spaces around it (`grdebT `, ` Boo`)
     let core = query.trim();
     // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
-    let syntax = query.contains(['!', '^', '$', '\'', '\\']);
+    // (an operator starts or ends a word; `User$ViewHolder` is a name)
+    let syntax = query.contains('\\')
+        || query.split(' ').any(|w| w.starts_with(['!', '^', '\'']) || w.ends_with('$'));
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
     // IntelliJ: no camel humps or end space rule past 100 letters
     // (`MAX_CAMEL_HUMP_MATCHING_LENGTH`; its pattern has Go to's `*` and the spaces)
@@ -1159,12 +1161,8 @@ fn rank<T>(
         && short
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // past that IntelliJ asks for the query's letters together, in any case (`matchBySubstring`)
-    // (spaces and `*` skipped on both sides, as IntelliJ `meaningfulCharsMatchAt`)
-    let fold = |s: &str| {
-        let kept = s.chars().filter(|c| !matches!(c, ' ' | '*'));
-        kept.map(|c| c.to_ascii_lowercase()).collect::<String>()
-    };
-    let together = (goto && !syntax && !short).then(|| fold(core));
+    let together: Option<Vec<u8>> = (goto && !syntax && !short)
+        .then(|| core.bytes().filter(|c| !matches!(c, b' ' | b'*')).collect());
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
     // shortcut: only the last letter is checked, and any space in the name lets it through
@@ -1178,7 +1176,7 @@ fn rank<T>(
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
     // `activity_main`, `nameContainsAllMeaningfulCharsInOrder`)
-    let ordered = goto && !syntax && query.contains(' ');
+    let ordered = goto && !syntax && short && query.contains(' ');
     let mixed =
         core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
@@ -1210,7 +1208,7 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            if together.as_ref().is_some_and(|q| !fold(k).contains(q.as_str())) {
+            if together.as_ref().is_some_and(|q| !by_substring(q, k.as_bytes())) {
                 return None;
             }
             let s = match pattern.score(Utf32Str::new(k, &mut buf), &mut matcher) {
@@ -1287,6 +1285,25 @@ fn word_start(name: &str, i: usize) -> bool {
 /// IntelliJ's `isLetterOrDigit`. shortcut: digits outside ASCII count as no letter.
 fn letter(c: char) -> bool {
     c.is_alphabetic() || c.is_ascii_digit()
+}
+
+/// IntelliJ `matchBySubstring` for a query past 100 characters (Go to's `*` first): from some
+/// start the name has the query's letters `q` together in any case, its spaces and `*` skipped.
+/// As IntelliJ, a name that ends first still matches (`meaningfulCharsMatchAt`).
+fn by_substring(q: &[u8], name: &[u8]) -> bool {
+    let at = |start: usize| {
+        let (mut j, mut p) = (0, start);
+        while p < name.len() && j < q.len() {
+            match name[p] {
+                c if c.eq_ignore_ascii_case(&q[j]) => j += 1,
+                b' ' | b'*' => {}
+                _ => return false,
+            }
+            p += 1;
+        }
+        p > start
+    };
+    name.len() >= q.len() && (0..=name.len() - q.len()).any(at)
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1635,6 +1652,12 @@ mod tests {
         let names = [format!("xab{}", "C".repeat(100)), format!("ab{c}x{c}")];
         let all = rank_by(&q, names.iter(), |n| n, 10);
         assert_eq!(all.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [&names[0]]);
+        // as IntelliJ, past 100 a match may reach the end of the name (`... Machines.pdf f`)
+        let n = format!("a b{}.pdf", "c".repeat(100));
+        assert_eq!(rank_by(&format!("{n} f"), [n.as_str()].iter(), |n| n, 10).len(), 1);
+        // a `$` inside a word is a name (`User$ViewHolder`), not nucleo syntax: space rule kept
+        assert!(found("USER$View ", &["User$ViewHolder.class"]).is_empty());
+        assert!(found("it's ", &["it'sMine"]).is_empty());
         // past 100 spaces in the name are skipped
         let q = format!("A b{}", "c".repeat(100));
         let names = [format!("a b{}.pdf", "c".repeat(100))];
