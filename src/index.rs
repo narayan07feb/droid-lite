@@ -1317,6 +1317,10 @@ fn humps(query: &str, name: &str) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "index_intellij_cases.rs"]
+mod intellij_cases;
+
+#[cfg(test)]
 mod tests {
 
     use super::*;
