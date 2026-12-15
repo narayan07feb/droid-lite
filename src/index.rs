@@ -1352,7 +1352,8 @@ mod tests {
         assert_eq!(found("V2", &["ViewPager2"]), ["ViewPager2"]);
         assert_eq!(found("F_BAR", &["FOO_BAR"]), ["FOO_BAR"]);
         // a first piece inside a word needs 3 letters, or the whole query
-        assert_eq!(found("MA", &["HomeActivity", "SmallAlert"]), ["SmallAlert"]);
+        assert_eq!(found("MA", &["HomeActivity", "MyAlert"]), ["MyAlert"]);
+        assert_eq!(found("MAL", &["SmallAlert"]), ["SmallAlert"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
