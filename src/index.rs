@@ -676,7 +676,7 @@ impl Index {
         let items = files
             .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
             .filter(|(_, _, d)| !types_only || d.kind.is_type());
-        rank(query, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
+        rank(query, CaseMatching::Ignore, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
             .into_iter()
             .map(|(score, (p, f, d))| Hit {
                 name: d.name.clone(),
@@ -1092,29 +1092,32 @@ pub fn describe(f: &FileSyms, d: &Decl) -> String {
     s
 }
 
-/// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item.
-/// Exact matches and prefix matches score higher; shorter names win ties, then names written as
-/// the query is, then the input order. An empty query keeps the input order.
+/// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item, in any
+/// letter case (as Android Studio's Go to dialogs: `mAct` finds `MainActivity`). An exact match,
+/// then a prefix, scores higher, the one written as the query is first; shorter names win ties,
+/// then the input order. An empty query keeps the input order.
 pub fn rank_by<T>(
     query: &str,
     items: impl Iterator<Item = T>,
     key: impl Fn(&T) -> &str,
     limit: usize,
 ) -> Vec<(u32, T)> {
-    rank(query, items, key, limit, |_, _| std::cmp::Ordering::Equal)
+    rank(query, CaseMatching::Ignore, items, key, limit, |_, _| std::cmp::Ordering::Equal)
 }
 
 /// [`rank_by`] of names that come in no fixed order (the keys of a hash map): equal ones by name.
+/// For completion: a capital letter in the prefix must match a capital.
 pub fn rank_names<'a>(
     query: &str,
     names: impl Iterator<Item = &'a str>,
     limit: usize,
 ) -> Vec<(u32, &'a str)> {
-    rank(query, names, |n| n, limit, |a, b| a.cmp(b))
+    rank(query, CaseMatching::Smart, names, |n| n, limit, |a, b| a.cmp(b))
 }
 
 fn rank<T>(
     query: &str,
+    case: CaseMatching,
     items: impl Iterator<Item = T>,
     key: impl Fn(&T) -> &str,
     limit: usize,
@@ -1123,7 +1126,7 @@ fn rank<T>(
     if query.is_empty() {
         return items.take(limit).map(|t| (0, t)).collect();
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let pattern = Pattern::parse(query, case, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     let mut scored: Vec<(u32, bool, usize, T)> = items
@@ -1134,12 +1137,15 @@ fn rank<T>(
             let prefix = k
                 .get(..query.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(query));
-            let bonus = if prefix && k.len() == query.len() {
-                10_000
-            } else if prefix {
-                1_000
-            } else {
-                0
+            let exact = k.len() == query.len();
+            // written as the query is first, even before a full name in another case
+            // (`xfile`: `xfile_baton` before `XFile`)
+            let bonus = match (prefix, k.starts_with(query), exact) {
+                (_, true, true) => 40_000,
+                (_, true, false) => 20_000,
+                (true, _, true) => 10_000,
+                (true, _, false) => 1_000,
+                _ => 0,
             };
             let score = (s + bonus).saturating_sub(k.len() as u32);
             let other_case = !k.starts_with(query);
@@ -1198,6 +1204,27 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn go_to_search_finds_any_letter_case_and_the_query_s_own_case_first() {
+        // as Android Studio's Go to Class and Go to File: a capital in the query hides no name
+        let names = ["TrackSwitch", "trackSwitchView", "TRACKSWITCH", "track_switch_panel.xml"];
+        let found = |q, names: &[&'static str]| -> Vec<&str> {
+            rank_by(q, names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect()
+        };
+        assert_eq!(found("TrackSwitch", &names), [0, 2, 1, 3].map(|i| names[i]));
+        assert_eq!(found("cDeck", &["cardDeckView", "CardDeck"]), ["CardDeck", "cardDeckView"]);
+        // written as the query is, before a full name in another case
+        assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
+        // the class list too
+        let mut i = Index::default();
+        i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
+        let hits = i.search("cDeck", true, 10).into_iter().map(|h| h.name);
+        assert_eq!(hits.collect::<Vec<_>>(), ["CardDeck"]);
+        // completion keeps its rule: a capital in the prefix matches a capital
+        let names = rank_names("Tr", ["Track", "train"].into_iter(), 10);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["Track"]);
     }
 
     #[test]
