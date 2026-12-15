@@ -1175,17 +1175,21 @@ fn rank<T>(
 }
 
 /// Android Studio's camel humps: each capital of the query on a word start of the name, taken
-/// from left to right, counts for the name (`SA`: `ServiceAccessor` before `sache`, `mAct`:
-/// `MainActivity` before `Mact`).
+/// from left to right on a walk that takes the whole query, counts for the name (`SA`:
+/// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`).
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     if !name.is_ascii() {
         return 0;
     }
+    // as IntelliJ's `isWordStart`: a capital after a capital starts a word when a lowercase letter
+    // follows (`SDKAdapter`: `A`)
     let start = |i: usize| {
         i == 0
             || !n[i - 1].is_ascii_alphanumeric()
-            || (n[i].is_ascii_uppercase() && !n[i - 1].is_ascii_uppercase())
+            || (n[i].is_ascii_uppercase()
+                && (!n[i - 1].is_ascii_uppercase()
+                    || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
     };
     let (mut from, mut sum) = (0, 0);
     for q in query.bytes() {
@@ -1194,8 +1198,9 @@ fn humps(query: &str, name: &str) -> u32 {
             true => (from..n.len()).filter(same).find(|&i| start(i)),
             false => None,
         };
+        // a hump counts only on a walk that takes every letter of the query
         let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
-            break;
+            return 0;
         };
         if hump.is_some() {
             sum += 300;
@@ -1261,6 +1266,10 @@ mod tests {
         assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
         // the hump is looked for from the left, past a lowercase letter of the same name
         assert_eq!(found("tSwitch", &["Tswitchy", "trackSwitch"]), ["trackSwitch", "Tswitchy"]);
+        // a capital after capitals starts a word when a lowercase letter follows
+        assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
+        // a hump the rest of the query cannot follow does not count
+        assert_eq!(found("pArt", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
