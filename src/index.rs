@@ -1221,6 +1221,8 @@ fn pieces(
             && !(mixed && q.is_ascii_uppercase() && !word_start(n, i) && !n[i].is_ascii_uppercase())
     };
     let m = query.len().min(3);
+    // a first piece inside a word: its first `m` letters together from byte `s`
+    let mid = |s: usize| !word_start(n, s) && (0..m).all(|j| fits(j, s + j));
     // ends[j]: the query so far can end just before byte j
     ends.clear();
     ends.resize(n.len() + 1, false);
@@ -1238,14 +1240,14 @@ fn pieces(
             let start = word_start(n, i) || !q.is_ascii_alphanumeric();
             next[i + 1] = if k == 0 { start } else { ends[i] || (before && start && may_start) };
         }
-        // a first piece inside a word: its first `m` letters together
         if k + 1 == m {
-            for s in (0..=n.len() - m).filter(|&s| !word_start(n, s)) {
-                next[s + m] |= (0..m).all(|j| fits(j, s + j));
+            for s in (0..=n.len() - m).filter(|&s| mid(s)) {
+                next[s + m] = true;
             }
         }
         std::mem::swap(ends, next);
-        if !ends.contains(&true) {
+        // before the first `m` letters a piece inside a word may still come
+        if !ends.contains(&true) && (k + 1 >= m || !(0..=n.len() - m).any(mid)) {
             return false;
         }
     }
