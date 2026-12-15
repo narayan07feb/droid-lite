@@ -1622,6 +1622,8 @@ mod tests {
         assert!(found("x !12A", &["x12A"]).is_empty());
         let (q, n) = (format!("AbC{}", "d".repeat(97)), format!("xabc{}", "d".repeat(97)));
         assert!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).is_empty());
+        let (q, n) = (format!("A{}", "b".repeat(99)), format!("xa{}", "b".repeat(99)));
+        assert!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).is_empty());
         assert_eq!(found("File", &["fileName", "FileName"]).len(), 2);
         // past 100 letters no word order either (IntelliJ), as the earlier search
         let n = format!("a b{}.pdf", "c".repeat(100));
