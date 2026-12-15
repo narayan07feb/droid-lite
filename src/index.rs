@@ -1184,11 +1184,11 @@ fn rank<T>(
 
 /// As IntelliJ's `isWordStart`: the first letter, a digit, one after a non-letter, a capital after
 /// a lowercase letter, or a capital after a capital when a lowercase letter follows (`SDKAdapter`:
-/// `A`).
+/// `A`). A byte of a non-ASCII letter counts as a lowercase letter.
 fn word_start(n: &[u8], i: usize) -> bool {
     i == 0
         || n[i].is_ascii_digit()
-        || !n[i - 1].is_ascii_alphanumeric()
+        || !(n[i - 1].is_ascii_alphanumeric() || n[i - 1] >= 0x80)
         || (n[i].is_ascii_uppercase()
             && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
 }
@@ -1207,9 +1207,6 @@ fn pieces(
     next: &mut Vec<bool>,
 ) -> bool {
     let n = name.as_bytes();
-    if !name.is_ascii() {
-        return true;
-    }
     // most names lack a letter: out before the table
     let mut rest = n.iter();
     if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
@@ -1260,9 +1257,6 @@ fn pieces(
 /// jumps over after its first letter counts against it (IntelliJ's `skippedHumps`).
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
-    if !name.is_ascii() {
-        return 0;
-    }
     let start = |i: usize| word_start(n, i);
     let (mut from, mut sum, mut skipped) = (0, 0u32, 0);
     for q in query.bytes() {
@@ -1356,6 +1350,12 @@ mod tests {
         assert!(found("cardDv", &["cardDeckview", "cardDeckView"]).is_empty());
         // pieces after the first start at a word start
         assert_eq!(found("PS", &["pass", "PlayState"]), ["PlayState"]);
+        // names with a non-ASCII letter keep the same rule
+        assert_eq!(found("NL", &["New Kotlin file\u{2026}", "NewLine"]), ["NewLine"]);
+        assert_eq!(found("PS", &["pass\u{e9}set.kt", "PlayState"]), ["PlayState"]);
+        // after a separator in the query a letter still needs a word start (IntelliJ
+        // `indexOfWordStart`)
+        assert_eq!(found("F_bar", &["Foo_toolbar", "Foo_bar"]), ["Foo_bar"]);
         // a digit starts a word, a separator starts a piece
         assert_eq!(found("V2", &["ViewPager2"]), ["ViewPager2"]);
         assert_eq!(found("F_BAR", &["FOO_BAR"]), ["FOO_BAR"]);
