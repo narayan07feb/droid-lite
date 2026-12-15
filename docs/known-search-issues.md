@@ -22,3 +22,8 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 - Repro: a query of many one-letter words (`a a a ...`, up to the 1000 character cut, about 500 words) on a name of millions of `b` letters with `a` only late in it. Each word scans the whole name.
 - Low priority: real names are short.
+
+## 5. A `'` word misses a match at the very end of a non-ASCII name
+
+- Repro: query `'Foo`, a name `éFoo`. Expected: found. Actual: not found.
+- Cause: nucleo 0.3.1 `exact.rs` `substring_match_non_ascii` tries start positions `start..end`, so the last possible start is never tried.
