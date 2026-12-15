@@ -1257,6 +1257,11 @@ fn pieces(
     ends: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
+    // most names lack a letter: out before any table
+    let mut rest = name.bytes();
+    if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
+        return false;
+    }
     bits(query, name.as_bytes(), mixed).unwrap_or_else(|| table(query, name, mixed, ends, next))
 }
 
@@ -1322,9 +1327,7 @@ fn table(
     next: &mut Vec<bool>,
 ) -> bool {
     let n = name.as_bytes();
-    // most names lack a letter: out before the table
-    let mut rest = n.iter();
-    if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
+    if n.len() < query.len() {
         return false;
     }
     let fits = |k: usize, i: usize| n[i].eq_ignore_ascii_case(&query[k]);
