@@ -1405,17 +1405,30 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    // the match can start at a word start (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before
-    // `GUI`), also later than the walk takes it (`onC`: `button_onClick`): the query's first letter
-    // there and the rest of its letters after it (`UI`: not `GUI_update`)
+    // a match can start at a word start (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before
+    // `GUI`), also where the walk does not take it (`onC`: `button_onClick`): from there each query
+    // letter comes right after the one before or at a later word start (`UI`: not `GUI_utility`)
     let after_start =
         |i: usize| name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
-    let lead = |i: usize| {
-        let mut rest = n[i..].iter();
-        query.bytes().next().is_some_and(|q| n[i].eq_ignore_ascii_case(&q))
-            && query.bytes().all(|q| rest.any(|c| c.eq_ignore_ascii_case(&q)))
+    let fits = |i: usize| {
+        let same = |j: usize, q: u8| n[j].eq_ignore_ascii_case(&q);
+        if !query.bytes().next().is_some_and(|q| same(i, q)) {
+            return false;
+        }
+        let mut at: Vec<bool> = (0..n.len()).map(|j| j == i).collect();
+        for q in query.bytes().skip(1) {
+            let mut seen = false;
+            at = (0..n.len())
+                .map(|j| {
+                    let ok = same(j, q) && (j > 0 && at[j - 1] || seen && start(j));
+                    seen |= at[j];
+                    ok
+                })
+                .collect();
+        }
+        at.contains(&true)
     };
-    let first = match (0..n.len()).any(|i| (i == 0 || start(i) && !after_start(i)) && lead(i)) {
+    let first = match (0..n.len()).any(|i| (i == 0 || start(i) && !after_start(i)) && fits(i)) {
         true => 1000,
         false => 0,
     };
@@ -1429,7 +1442,7 @@ fn humps(query: &str, name: &str) -> u32 {
         };
         // a hump counts only on a walk that takes every letter of the query
         let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
-            return 0;
+            return first;
         };
         // each own capital counts, on a hump or not (IntelliJ `evaluateCaseMatching`: `XML`)
         if n[i] == q && q.is_ascii_uppercase() {
@@ -1623,8 +1636,12 @@ mod tests {
         // a match that can start a word later than the walk takes it counts too
         let all = found("onC", &["onViewStateChanged", "button_onClick"]);
         assert_eq!(all, ["button_onClick", "onViewStateChanged"]);
-        // the bonus needs the rest of the query after that word start
+        // the bonus needs a match from that word start, as the piece rule takes it
         assert_eq!(found("UI", &["GUI_update", "GUI"]), ["GUI", "GUI_update"]);
+        assert_eq!(found("UI", &["GUI_utility", "GUI"]), ["GUI", "GUI_utility"]);
+        // and stays when the walk for the hump score does not get through
+        let all = found("API", &["getCAPIVersion", "getAPIParser"]);
+        assert_eq!(all, ["getAPIParser", "getCAPIVersion"]);
         // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
         let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
