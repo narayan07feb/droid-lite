@@ -933,25 +933,23 @@ impl FileInfo {
 
     /// Whether the `{` at token `open` starts the body of a class or an `object : X { }`.
     fn is_class_body(&self, open: usize) -> bool {
-        self.class_keyword(open).is_some()
-    }
-
-    /// The `class`, `object` or `interface` token of the body that starts at the `{` at `open`.
-    fn class_keyword(&self, open: usize) -> Option<usize> {
         let mut k = open;
         while k > 0 {
             k -= 1;
             match self.t(k) {
-                ")" => k = self.pair(k)?,
-                "class" | "object" | "interface" => return Some(k),
+                ")" => match self.pair(k) {
+                    Some(o) => k = o,
+                    None => return false,
+                },
+                "class" | "object" | "interface" => return true,
                 ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
                 // a star type argument (`Base<List<*>>`), not a product
                 "*" if matches!(self.t(k + 1), ">" | ",") => {}
                 _ if self.ident(k) => {}
-                _ => return None,
+                _ => return false,
             }
         }
-        None
+        false
     }
 
     /// The `override fun`s of `object : X { }` values, at the top of the body: no index has
@@ -969,7 +967,7 @@ impl FileInfo {
                     _ => open + 1,
                 };
             }
-            let Some(close) = self.pair(open).filter(|_| self.class_keyword(open) == Some(k)) else {
+            let Some(close) = self.pair(open) else {
                 continue;
             };
             let mut j = open + 1;
