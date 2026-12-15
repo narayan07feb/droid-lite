@@ -676,7 +676,7 @@ impl Index {
         let items = files
             .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
             .filter(|(_, _, d)| !types_only || d.kind.is_type());
-        rank(query, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
+        rank(query, CaseMatching::Ignore, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
             .into_iter()
             .map(|(score, (p, f, d))| Hit {
                 name: d.name.clone(),
@@ -1092,29 +1092,32 @@ pub fn describe(f: &FileSyms, d: &Decl) -> String {
     s
 }
 
-/// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item.
-/// Exact matches and prefix matches score higher; shorter names win ties, then names written as
-/// the query is, then the input order. An empty query keeps the input order.
+/// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item, in any
+/// letter case (as Android Studio's Go to dialogs: `mAct` finds `MainActivity`). An exact match,
+/// then a prefix, scores higher, the one written as the query is first; shorter names win ties,
+/// then the input order. An empty query keeps the input order.
 pub fn rank_by<T>(
     query: &str,
     items: impl Iterator<Item = T>,
     key: impl Fn(&T) -> &str,
     limit: usize,
 ) -> Vec<(u32, T)> {
-    rank(query, items, key, limit, |_, _| std::cmp::Ordering::Equal)
+    rank(query, CaseMatching::Ignore, items, key, limit, |_, _| std::cmp::Ordering::Equal)
 }
 
 /// [`rank_by`] of names that come in no fixed order (the keys of a hash map): equal ones by name.
+/// For completion: a capital letter in the prefix must match a capital.
 pub fn rank_names<'a>(
     query: &str,
     names: impl Iterator<Item = &'a str>,
     limit: usize,
 ) -> Vec<(u32, &'a str)> {
-    rank(query, names, |n| n, limit, |a, b| a.cmp(b))
+    rank(query, CaseMatching::Smart, names, |n| n, limit, |a, b| a.cmp(b))
 }
 
 fn rank<T>(
     query: &str,
+    case: CaseMatching,
     items: impl Iterator<Item = T>,
     key: impl Fn(&T) -> &str,
     limit: usize,
@@ -1123,26 +1126,100 @@ fn rank<T>(
     if query.is_empty() {
         return items.take(limit).map(|t| (0, t)).collect();
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    // no typed query is that long; it keeps nucleo's u16 score of a word from overflowing
+    let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
+    // Go to dialogs only: completion keeps its own rule
+    let goto = matches!(case, CaseMatching::Ignore);
+    // the earlier search: for a name outside ASCII (Kotlin and Java names are ASCII), and the case
+    // rule of any query the piece rule does not check
+    let old = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
+    // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
+    // name in another case (`SA`: `ServiceAccessor` before `sache`)
+    let lower = !query.chars().any(char::is_uppercase);
+    // the query without the spaces around it (`grdebT `, ` Boo`)
+    let core = query.trim();
+    // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
+    // (an operator starts or ends a word; `User$ViewHolder` is a name)
+    let syntax = query.contains('\\')
+        || query.split(' ').any(|w| w.starts_with(['!', '^', '\'']) || w.ends_with('$'));
+    // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
+    // IntelliJ: no camel humps or end space rule past 100 letters
+    // (`MAX_CAMEL_HUMP_MATCHING_LENGTH`; its pattern has Go to's `*` and the spaces)
+    let short = query.len() < 100;
+    let plain = goto
+        && !lower
+        && short
+        && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    // any case only where the piece rule decides (one word, no space around it): another query
+    // with a capital (`Main Activity`, `File `, `User$VH`, past 100 letters) keeps the case rule
+    // of the earlier search, so it finds no name that search did not (a lowercase query: any case)
+    let pattern = match plain && core.len() == query.len() {
+        true => Pattern::parse(query, case, Normalization::Smart),
+        false => old.clone(),
+    };
+    // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
+    // comes before it (`Collections `: not `CollectionSplitter`).
+    // shortcut: only the last letter is checked, and any space in the name lets it through
+    let end = core
+        .chars()
+        .next_back()
+        .filter(|c| {
+            let digit = c.is_ascii_digit();
+            goto && !syntax && short && query.ends_with(' ') && !c.is_uppercase() && !digit
+        });
+    // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
+    // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
+    // `activity_main`, `nameContainsAllMeaningfulCharsInOrder`)
+    let ordered = goto && !syntax && short && query.contains(' ');
+    let mixed =
+        core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase);
+    let (mut ends, mut next) = (Vec::new(), Vec::new());
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
+            if goto && !(query.is_ascii() && k.is_ascii()) {
+                // as before this change, unchanged (a known limit: no Go to rule outside ASCII)
+                let s = old.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
+                let prefix = k.get(..query.len()).is_some_and(|p| p.eq_ignore_ascii_case(query));
+                let bonus = match (prefix, k.len() == query.len()) {
+                    (true, true) => 10_000,
+                    (true, false) => 1_000,
+                    _ => 0,
+                };
+                let score = (s + bonus).saturating_sub(k.len() as u32);
+                return Some((score, !k.starts_with(query), i, t));
+            }
+            if plain && !pieces(core.as_bytes(), k, mixed, &mut ends, &mut next) {
+                return None;
+            }
+            if let Some(l) = end
+                && !k.contains(' ')
+                && !k.chars().next_back().is_some_and(|c| c.to_lowercase().eq(l.to_lowercase()))
+            {
+                return None;
+            }
+            if ordered && !in_order(query, k) {
+                return None;
+            }
             let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
-            let prefix = k
-                .get(..query.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(query));
-            let bonus = if prefix && k.len() == query.len() {
-                10_000
-            } else if prefix {
-                1_000
-            } else {
-                0
+            let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
+            let exact = k.len() == core.len();
+            // written as the query is first, even before a full name in another case
+            // (`xfile`: `xfile_baton` before `XFile`)
+            // (completion: a prefix in any case, as before)
+            let bonus = match (goto && k.starts_with(core), prefix && (lower || !goto), exact) {
+                (true, _, true) => 40_000,
+                (true, _, false) => 20_000,
+                (_, true, true) => 10_000,
+                (_, true, false) => 1_000,
+                _ => 0,
             };
-            let score = (s + bonus).saturating_sub(k.len() as u32);
-            let other_case = !k.starts_with(query);
+            let hump = if plain { humps(core, k) } else { 0 };
+            let score = (s + bonus + hump).saturating_sub(k.len() as u32);
+            let other_case = !k.starts_with(core);
             Some((score, other_case, i, t))
         })
         .collect();
@@ -1162,10 +1239,259 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
+/// As IntelliJ's `isWordStart`: a digit, a capital after a non-capital, a capital after a capital
+/// when a lowercase letter follows (`SDKAdapter`: `A`), or a letter after no letter or digit.
+fn word_start(name: &str, i: usize) -> bool {
+    let n = name.as_bytes();
+    // ASCII around `i` (most names): the same rule on bytes, no decoding (search speed)
+    if let Some(&c) = n.get(i)
+        && c.is_ascii()
+        && (i == 0 || n[i - 1].is_ascii())
+        && n.get(i + 1).is_none_or(u8::is_ascii)
+    {
+        let prev = i.checked_sub(1).map(|j| n[j]);
+        return if c.is_ascii_uppercase() {
+            !prev.is_some_and(|p| p.is_ascii_uppercase())
+                || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)
+        } else {
+            let after_letter = prev.is_some_and(|p| p.is_ascii_alphanumeric());
+            c.is_ascii_digit() || (c.is_ascii_alphabetic() && !after_letter)
+        };
+    }
+    if !name.is_char_boundary(i) {
+        return false;
+    }
+    let mut next = name[i..].chars();
+    let (Some(c), prev) = (next.next(), name[..i].chars().next_back()) else {
+        return false;
+    };
+    if c.is_uppercase() {
+        let lower_next = next.next().is_some_and(char::is_lowercase);
+        return !prev.is_some_and(char::is_uppercase) || lower_next;
+    }
+    c.is_ascii_digit() || (c.is_alphabetic() && !prev.is_some_and(letter))
+}
+
+/// IntelliJ's `isLetterOrDigit`. shortcut: digits outside ASCII count as no letter.
+fn letter(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit()
+}
+
+/// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
+/// each written together in the name. The first piece starts at a word start, or inside a word
+/// with 3 letters (or the whole query); a later one at a word start or with a separator, and in a
+/// query with both cases (a capital after the first letter) a lowercase letter starts one only
+/// after a separator in the query. Inside a piece any case fits; in such a query a capital starts
+/// one inside a word only on a capital. After two query digits a piece does not jump over another
+/// digit (`V12`: not `v102`). `ends` and `next` are buffers.
+fn pieces(
+    query: &[u8],
+    name: &str,
+    mixed: bool,
+    ends: &mut Vec<bool>,
+    next: &mut Vec<bool>,
+) -> bool {
+    // most names lack a letter: out before any table (memchr: this runs on every name)
+    let (n, mut at) = (name.as_bytes(), 0);
+    for q in query {
+        match memchr::memchr2(q.to_ascii_lowercase(), q.to_ascii_uppercase(), &n[at..]) {
+            Some(i) => at += i + 1,
+            None => return false,
+        }
+    }
+    bits(query, name.as_bytes(), mixed).unwrap_or_else(|| table(query, name, mixed, ends, next))
+}
+
+/// `pieces` on bit masks, one bit for each byte: most names are ASCII and short, and this is the
+/// hot loop of a search. `None` for a longer or non-ASCII name, or a long query.
+fn bits(query: &[u8], n: &[u8], mixed: bool) -> Option<bool> {
+    if n.len() > 63 || query.len() > 32 || !n.is_ascii() {
+        return None;
+    }
+    let (mut up, mut low, mut dig, mut fit) = (0u64, 0u64, 0u64, [0u64; 32]);
+    for (i, &b) in n.iter().enumerate() {
+        let bit = 1 << i;
+        up |= u64::from(b.is_ascii_uppercase()) << i;
+        low |= u64::from(b.is_ascii_lowercase()) << i;
+        dig |= u64::from(b.is_ascii_digit()) << i;
+        for (k, q) in query.iter().enumerate() {
+            if b.eq_ignore_ascii_case(q) {
+                fit[k] |= bit;
+            }
+        }
+    }
+    let letter = up | low | dig;
+    // `word_start` for each byte: a digit, a lowercase letter after no letter, a capital after no
+    // capital or before a lowercase letter
+    let starts = dig | (low & !(letter << 1)) | (up & (!(up << 1) | (low >> 1)));
+    let m = query.len().min(3);
+    // a first piece inside a word: bit `s` when its first `m` letters fit from byte `s`
+    let first_cap = mixed && query[0].is_ascii_uppercase();
+    // (one at a word start is also an ordinary first piece)
+    let mid = (0..m).fold(!0u64, |a, j| a & (fit[j] >> j)) & if first_cap { up } else { !0 };
+    let mut ends = 0u64;
+    for (k, &q) in query.iter().enumerate() {
+        let may_start = !(mixed && q.is_ascii_lowercase())
+            || (k > 0 && !query[k - 1].is_ascii_alphanumeric());
+        let digits = k > 0 && q.is_ascii_digit() && query[k - 1].is_ascii_digit();
+        let open = ends & !if digits { dig & !fit[k] } else { 0 };
+        // every byte from the first open end on
+        let before = if open == 0 { 0 } else { !0u64 << open.trailing_zeros() };
+        let start = if q.is_ascii_alphanumeric() { starts } else { !0 };
+        let reach = match k {
+            0 => start,
+            _ => ends | if may_start { before & start } else { 0 },
+        };
+        let mut next = (fit[k] & reach) << 1;
+        if k + 1 == m {
+            next |= mid << m;
+        }
+        ends = next;
+        // (out early when no piece inside a word can come: speed only)
+        if ends == 0 && (k + 1 >= m || mid == 0) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// `pieces` on a table, for the names `bits` does not take.
+fn table(
+    query: &[u8],
+    name: &str,
+    mixed: bool,
+    ends: &mut Vec<bool>,
+    next: &mut Vec<bool>,
+) -> bool {
+    let n = name.as_bytes();
+    if n.len() < query.len() {
+        return false;
+    }
+    let fits = |k: usize, i: usize| n[i].eq_ignore_ascii_case(&query[k]);
+    let m = query.len().min(3);
+    // a first piece inside a word: its first `m` letters together from byte `s`
+    let mid = |s: usize| {
+        (0..m).all(|j| fits(j, s + j))
+            && !(mixed && query[0].is_ascii_uppercase() && !n[s].is_ascii_uppercase())
+            && !word_start(name, s)
+    };
+    // ends[j]: the query so far can end just before byte j
+    ends.clear();
+    ends.resize(n.len() + 1, false);
+    for (k, &q) in query.iter().enumerate() {
+        next.clear();
+        next.resize(n.len() + 1, false);
+        let may_start = !(mixed && q.is_ascii_lowercase())
+            || (k > 0 && !query[k - 1].is_ascii_alphanumeric());
+        let digits = k > 0 && q.is_ascii_digit() && query[k - 1].is_ascii_digit();
+        let mut before = false;
+        for i in 0..n.len() {
+            // shortcut: IntelliJ drops the whole piece start here, this drops only this path
+            before |= ends[i] && !(digits && n[i].is_ascii_digit() && n[i] != q);
+            if !fits(k, i) {
+                continue;
+            }
+            let start = word_start(name, i) || !q.is_ascii_alphanumeric();
+            next[i + 1] = if k == 0 { start } else { ends[i] || (before && start && may_start) };
+        }
+        if k + 1 == m {
+            for s in (0..=n.len() - m).filter(|&s| mid(s)) {
+                next[s + m] = true;
+            }
+        }
+        std::mem::swap(ends, next);
+        // before the first `m` letters a piece inside a word may still come
+        if !ends.contains(&true) && (k + 1 >= m || !(0..=n.len() - m).any(mid)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The letters of `query` (not its spaces) in `name` in the same order, in any case.
+fn in_order(query: &str, name: &str) -> bool {
+    let mut rest = name.chars().flat_map(char::to_lowercase);
+    query.chars().filter(|&c| c != ' ').flat_map(char::to_lowercase).all(|q| rest.any(|c| c == q))
+}
+
+/// Android Studio's camel humps: each capital of the query on the same capital at a word start,
+/// taken from left to right on a walk that takes the whole query, counts for the name (`SA`:
+/// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`). A word start the walk
+/// jumps over after its first letter counts against it (IntelliJ's `skippedHumps`).
+fn humps(query: &str, name: &str) -> u32 {
+    let n = name.as_bytes();
+    let start = |i: usize| word_start(name, i);
+    let (mut from, mut sum, mut skipped, mut lowered) = (0, 0u32, 0, 0);
+    for q in query.bytes() {
+        let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
+        let hump = match q.is_ascii_uppercase() {
+            // the query's own capital only (IntelliJ: a capital on a lowercase hump is -1)
+            true => (from..n.len()).find(|&i| n[i] == q && start(i)),
+            false => None,
+        };
+        // a hump counts only on a walk that takes every letter of the query
+        let Some(i) = hump.or_else(|| (from..n.len()).find(same)) else {
+            return 0;
+        };
+        // each own capital counts, on a hump or not (IntelliJ `evaluateCaseMatching`: `XML`)
+        if n[i] == q && q.is_ascii_uppercase() {
+            sum += 300;
+        }
+        // a lowercase query letter on a capital counts against (`ProVi`: `ProjectView` first)
+        lowered += u32::from(q.is_ascii_lowercase() && n[i].is_ascii_uppercase());
+        if from > 0 {
+            // a separator is a hump of its own (IntelliJ `nextWord`)
+            let sep = |j: usize| {
+                name.is_char_boundary(j) && name[j..].chars().next().is_some_and(|c| !letter(c))
+            };
+            skipped += (from..i).filter(|&j| start(j) || sep(j)).count() as u32;
+        }
+        from = i + 1;
+    }
+    sum.saturating_sub(skipped * 100 + lowered * 50)
+}
+
+#[cfg(test)]
+#[path = "index_intellij_cases.rs"]
+mod intellij_cases;
+
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn the_piece_rule_on_bit_masks_gives_the_table_s_answer() {
+        // every name of up to 5 bytes and every query of up to 3 bytes from a small alphabet
+        let abc = b"aAb12_";
+        let all = |len: usize| {
+            (0..abc.len().pow(len as u32)).map(move |mut x| {
+                (0..len).map(|_| (abc[x % abc.len()], x /= abc.len()).0).collect::<Vec<u8>>()
+            })
+        };
+        let (mut ends, mut next, mut checked) = (Vec::new(), Vec::new(), 0);
+        for q in (1..=3).flat_map(all) {
+            let qs = std::str::from_utf8(&q).unwrap();
+            let mixed = qs.chars().any(char::is_lowercase)
+                && qs.chars().skip(1).any(char::is_uppercase);
+            for name in (0..=5).flat_map(all) {
+                let ns = std::str::from_utf8(&name).unwrap();
+                let want = table(&q, ns, mixed, &mut ends, &mut next);
+                assert_eq!(bits(&q, &name, mixed), Some(want), "{qs:?} on {ns:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 100_000);
+    }
+
+    #[test]
+    fn a_word_start_next_to_a_letter_outside_ascii_follows_the_same_rule() {
+        // a capital in a run of capitals, a digit after a letter, a capital before a lowercase
+        assert!(!word_start("ÉAB", 2));
+        assert!(word_start("é1", 2));
+        assert!(word_start("ÉAé", 2));
+        assert!(!word_start("éa", 2));
+    }
 
     #[test]
     fn a_search_gives_the_same_list_each_time() {
@@ -1198,6 +1524,137 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn go_to_search_finds_any_letter_case_and_the_query_s_own_case_first() {
+        // as Android Studio's Go to Class and Go to File: a capital in the query hides no name
+        let names = ["TrackSwitch", "trackSwitchView", "TRACKSWITCH", "track_switch_panel.xml"];
+        let found = |q, names: &[&'static str]| -> Vec<&str> {
+            rank_by(q, names.iter(), |n| n, 10).into_iter().map(|f| *f.1).collect()
+        };
+        let all = found("TrackSwitch", &names);
+        assert_eq!((all[0], all.len()), (names[0], 4), "{all:?}");
+        let mut all = found("cDeck", &["cardDeckView", "CardDeck"]);
+        all.sort_unstable();
+        assert_eq!(all, ["CardDeck", "cardDeckView"]);
+        // written as the query is, before a full name in another case
+        assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
+        // a capital asks for a word start: camel humps before a name that only has the letters
+        assert_eq!(found("TS", &["tsmap.txt", "TileStack.kt"]), ["TileStack.kt", "tsmap.txt"]);
+        // the hump is looked for from the left, past a letter that is not a word start
+        assert_eq!(found("TS", &["tsTable", "TileStack"]), ["TileStack", "tsTable"]);
+        // inside a run of capitals a capital is no word start
+        assert_eq!(found("TS", &["TRACKSWITCH", "TileStack"]), ["TileStack"]);
+        // a capital after capitals starts a word when a lowercase letter follows
+        assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
+        // a hump the walk jumps over counts against the name
+        assert_eq!(found("UIB", &["UInAxBox", "UserIconBoxView"]), ["UserIconBoxView", "UInAxBox"]);
+        // a hump the rest of the query cannot follow does not count
+        assert_eq!(found("PAR", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
+        // a query with a capital keeps only names it can be cut into, pieces after the first on
+        // word starts; inside a piece any case fits, the humps come first
+        let all = found("mAct", &["Mact", "MainActivity", "macTable"]);
+        assert_eq!((all[0], all.len()), ("MainActivity", 3), "{all:?}");
+        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
+        // a capital starts a piece inside a word only on a capital
+        assert_eq!(found("MAl", &["Xmal", "MyAlpha"]), ["MyAlpha"]);
+        // a capital only at the start: a lowercase letter may start a piece
+        assert_eq!(found("Of", &["Open file"]), ["Open file"]);
+        // after two query digits a piece does not jump over another digit
+        assert_eq!(found("V12", &["v102", "View12"]), ["View12"]);
+        // a capital before a non-ASCII lowercase letter starts a word
+        assert_eq!(found("PB", &["PDFB\u{fc}cher"]), ["PDFB\u{fc}cher"]);
+        // a separator in the query: still pieces (`.kt` does not let `s` start one)
+        assert_eq!(found("PS.kt", &["Pass.kt", "PlayState.kt"]), ["PlayState.kt"]);
+        // a letter after punctuation outside ASCII starts a word
+        assert_eq!(found("Fb", &["Foo\u{2013}bar.kt"]), ["Foo\u{2013}bar.kt"]);
+        // a hump is the query's own capital (`my_app` has none for `MA`)
+        let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
+        assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
+        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (0, 600));
+        // every own capital counts, also inside a run of capitals
+        assert_eq!((humps("XML", "MyXMLParser"), humps("XML", "XmlView")), (900, 300));
+        assert_eq!(found("XML", &["XmlView", "MyXMLParser"]), ["MyXMLParser", "XmlView"]);
+        // words of a query keep their order
+        let all = found("main activity", &["activity_main.xml", "MainActivity.kt"]);
+        assert_eq!(all, ["MainActivity.kt"]);
+        // punctuation outside ASCII is a skipped hump; a number sign that is no digit is no letter
+        assert_eq!(humps("FB", "Foo\u{2014}Bar.kt"), 500);
+        assert_eq!(found("Fb", &["Foo\u{b2}bar.kt"]), ["Foo\u{b2}bar.kt"]);
+        // each separator the walk jumps over is a skipped hump
+        assert_eq!(humps("FB", "Foo__Bar"), 400);
+        assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
+        assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
+        // a lowercase letter starts no later piece in a query with both cases
+        assert!(found("cardDv", &["cardDeckview", "cardDeckView"]).is_empty());
+        // pieces after the first start at a word start
+        assert_eq!(found("PS", &["pass", "PlayState"]), ["PlayState"]);
+        // names with a non-ASCII letter keep the same rule
+        assert_eq!(found("NL", &["New Kotlin file\u{2026}", "NewLine"]), ["NewLine"]);
+        assert_eq!(found("PS", &["pass\u{e9}set.kt", "PlayState"]), ["PlayState"]);
+        // after a separator in the query a letter still needs a word start (IntelliJ
+        // `indexOfWordStart`)
+        assert_eq!(found("F_bar", &["Foo_toolbar", "Foo_bar"]), ["Foo_bar"]);
+        // a digit starts a word, a separator starts a piece
+        assert_eq!(found("V2", &["ViewPager2"]), ["ViewPager2"]);
+        assert_eq!(found("F_BAR", &["FOO_BAR"]), ["FOO_BAR"]);
+        // a first piece inside a word needs 3 letters, or the whole query
+        assert_eq!(found("MA", &["HomeActivity", "MyAlert"]), ["MyAlert"]);
+        assert_eq!(found("MAL", &["SmallAlert"]), ["SmallAlert"]);
+        // nucleo's own syntax keeps its meaning with a space at the end (`Foo$` with a capital:
+        // docs/known-search-issues.md)
+        assert_eq!(found("foo$ ", &["MyFoo"]), ["MyFoo"]);
+        assert_eq!(found("foo !test ", &["foobar"]), ["foobar"]);
+        assert_eq!(found("New\\ File", &["New File"]), ["New File"]);
+        // a query is cut at 1000 letters (no typed query is longer): nucleo's score cannot overflow
+        for c in ["A", "a"] {
+            let (q, n) = (c.repeat(2521), c.repeat(2521));
+            assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
+        }
+        // a query with a capital that is not one word keeps the earlier case rule: no name that
+        // search hid (`Main Activity`: not `MainInactivity`, `File `: not `fileName`, `User$VH`,
+        // nucleo's `'` and `!`, a query of 100 letters); one word still finds both
+        assert!(found("Main Activity", &["MainInactivity"]).is_empty());
+        assert!(found("File ", &["fileName"]).is_empty());
+        assert!(found("User$VH", &["User$Viewholder"]).is_empty());
+        assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
+        assert!(found("x !12A", &["x12A"]).is_empty());
+        let (q, n) = (format!("AbC{}", "d".repeat(97)), format!("xabc{}", "d".repeat(97)));
+        assert!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).is_empty());
+        let (q, n) = (format!("A{}", "b".repeat(99)), format!("xa{}", "b".repeat(99)));
+        assert!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).is_empty());
+        assert_eq!(found("File", &["fileName", "FileName"]).len(), 2);
+        // past 100 letters no word order either (IntelliJ), as the earlier search
+        let n = format!("a b{}.pdf", "c".repeat(100));
+        assert_eq!(rank_by(&format!("{n} f"), [n.as_str()].iter(), |n| n, 10).len(), 1);
+        // a `$` inside a word is a name (`User$ViewHolder`), not nucleo syntax: space rule kept
+        assert!(found("user$view ", &["User$ViewHolder.class"]).is_empty());
+        assert!(found("it's ", &["it'sMine"]).is_empty());
+        // a query or a name outside ASCII: the earlier search, unchanged (`Mf` finds the Hindi or
+        // kana name, `FB` and the Cyrillic `КТ` stay case sensitive; an ASCII name in any case)
+        let hindi = "My\u{939}\u{93f}\u{902}\u{926}\u{940}file.kt";
+        assert_eq!(found("Mf", &[hindi, "My\u{30ab}\u{30ca}file.kt"]).len(), 2);
+        assert!(found("FB", &["Foo\u{662}bar.kt"]).is_empty());
+        let contact = "\u{43a}\u{43e}\u{43d}\u{442}\u{430}\u{43a}\u{442}.kt";
+        assert!(found("\u{41a}\u{422}", &[contact]).is_empty());
+        assert_eq!(found("Mf", &[hindi, "xmf.kt"]).len(), 2);
+        // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
+        let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
+        assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
+        // the class list too
+        let mut i = Index::default();
+        i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
+        let hits = i.search("cDeck", true, 10).into_iter().map(|h| h.name);
+        assert_eq!(hits.collect::<Vec<_>>(), ["CardDeck"]);
+        // completion keeps its rule: a capital in the prefix matches a capital
+        let names = rank_names("Tr", ["Track", "train"].into_iter(), 10);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["Track"]);
+        let names = rank_names("ArrLst", ["ArrayList"].into_iter(), 10);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["ArrayList"]);
+        // and its order: an exact name in any case before a longer one
+        let names = rank_names("view", ["view01", "View"].into_iter(), 1);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["View"]);
     }
 
     #[test]
