@@ -928,23 +928,43 @@ impl FileInfo {
 
     /// Whether the `{` at token `open` starts the body of a class or an `object : X { }`.
     fn is_class_body(&self, open: usize) -> bool {
+        self.class_keyword(open).is_some()
+    }
+
+    /// The `class`, `object` or `interface` token of the body that starts at the `{` at `open`.
+    fn class_keyword(&self, open: usize) -> Option<usize> {
         let mut k = open;
         while k > 0 {
             k -= 1;
             match self.t(k) {
-                ")" => match self.pair(k) {
-                    Some(o) => k = o,
-                    None => return false,
-                },
-                "class" | "object" | "interface" => return true,
+                ")" => k = self.pair(k)?,
+                "class" | "object" | "interface" => return Some(k),
                 ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
                 // a star type argument (`Base<List<*>>`), not a product
                 "*" if matches!(self.t(k + 1), ">" | ",") => {}
                 _ if self.ident(k) => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
+    }
+
+    /// Token `i` names an `override fun`, `val` or `var` of an `object : X { }` value: no index
+    /// has it, and it is called through `X`, so it is its own declaration with no uses outside.
+    fn object_override(&self, i: usize) -> bool {
+        // no name after the keyword: only an `object` value (or a companion) has none
+        let object_value =
+            |k: usize| matches!(self.t(k + 1), ":" | "{") && (k == 0 || self.t(k - 1) != "companion");
+        i > 0
+            && matches!(self.t(i - 1), "fun" | "val" | "var")
+            && (0..i - 1)
+                .rev()
+                .take_while(|&k| self.kind(k) == Some(Tok::Keyword))
+                .any(|k| self.t(k) == "override")
+            && self
+                .block_around(i)
+                .and_then(|(o, _)| self.class_keyword(o))
+                .is_some_and(object_value)
     }
 
     /// Classes whose body holds `at`, innermost first.
@@ -3792,7 +3812,7 @@ impl<'a> Resolver<'a> {
         if f.syms.decls.iter().any(|d| d.offset == at) {
             return Res::Decls(vec![(f.path.clone(), at)]);
         }
-        if f.locals.iter().any(|l| l.at == at) {
+        if f.locals.iter().any(|l| l.at == at) || f.object_override(i) {
             return Res::Local(at);
         }
         // `import a.b.C` / `package a.b`
@@ -3937,9 +3957,12 @@ impl<'a> Resolver<'a> {
     /// The local name declared at `t` (a parameter, a local variable), not a project declaration.
     fn local_at(&self, t: &DeclRef) -> Option<String> {
         let f = self.file(&t.0)?;
-        let l = f.locals.iter().find(|l| l.at == t.1)?;
         let decl = f.syms.decls.iter().any(|d| d.offset == t.1);
-        (!decl).then(|| l.name.clone())
+        let name = match f.locals.iter().find(|l| l.at == t.1) {
+            Some(l) => l.name.clone(),
+            None => f.name(f.tok_at(t.1).filter(|&i| f.object_override(i))?).to_string(),
+        };
+        (!decl).then_some(name)
     }
 
     /// The function or class whose parameter is declared at `t`.
@@ -6683,6 +6706,35 @@ class Page(val n: Int)
         assert!(r.stays_in_file(&here));
         let uses = r.usages_in(&[here], Path::new("/p/A.kt"), &Arc::from(src));
         assert_eq!(uses.len(), 3, "{uses:?}");
+    }
+
+    #[test]
+    fn an_override_in_an_object_value_is_its_own_declaration() {
+        // called through its supertype, so Find usages lists nothing (as kotlin-lsp), not every
+        // `play` of the project; an `object Named`, a companion and a plain member stay as before
+        let text = "package a\ninterface Sounds {\n    fun play(n: Int)\n    val ready: Boolean\n}\nclass Holder(val d: Sounds) {\n    private val s = listOf(object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = true\n        fun extra() = 1\n    })\n    fun g() = object : Sounds by d {\n        override fun play(n: Int) {}\n    }\n    companion object : Sounds {\n        override fun play(n: Int) {}\n        override val ready = false\n    }\n}\nobject Named : Sounds {\n    override fun play(n: Int) {}\n    override val ready = false\n}\nfun use(x: Sounds) {\n    x.play(1)\n    println(x.ready)\n}\n";
+        let (i, t) = project(&[("/p/S.kt", text)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/S.kt")).unwrap();
+        let place = |name: &str, n: usize| crate::refactor::occurrences(text, name)[n - 1].start;
+        let at = |name: &str, n: usize| r.resolve(&f, place(name, n));
+        for (name, n) in [("play", 2), ("ready", 2), ("play", 3)] {
+            assert_eq!(at(name, n), Res::Local(place(name, n)), "{name} {n}");
+            let here: DeclRef = (PathBuf::from("/p/S.kt"), place(name, n));
+            assert!(r.stays_in_file(&here), "{name} {n}");
+            let uses = r.usages_in(&[here], Path::new("/p/S.kt"), &Arc::from(text));
+            assert!(uses.is_empty(), "{name} {n}: {uses:?}");
+        }
+        for (name, n, why) in [
+            ("extra", 1, "not an override"),
+            ("play", 4, "a companion"),
+            ("ready", 3, "a companion"),
+            ("play", 5, "an object declaration"),
+            ("ready", 4, "an object declaration"),
+            ("play", 6, "a call through the supertype"),
+        ] {
+            assert!(!matches!(at(name, n), Res::Local(_)), "{name} {n}: {why}");
+        }
     }
 
     #[test]
