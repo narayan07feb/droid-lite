@@ -1134,45 +1134,58 @@ fn rank<T>(
     let lower = !query.chars().any(char::is_uppercase);
     // Go to dialogs only: completion keeps its own rule
     let goto = matches!(case, CaseMatching::Ignore);
+    // the query without the spaces around it (`grdebT `, ` Boo`)
+    let core = query.trim();
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
     let plain = goto
         && !lower
-        && query.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
+    // comes before it (`Collections `: not `CollectionSplitter`).
+    // shortcut: only the last letter is checked, and any space in the name lets it through
+    let end = core
+        .chars()
+        .next_back()
+        .filter(|c| goto && query.ends_with(' ') && !c.is_uppercase() && !c.is_ascii_digit());
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
     // `activity_main`, `nameContainsAllMeaningfulCharsInOrder`)
     let ordered = goto && query.contains(' ') && !query.contains(['!', '^', '$', '\'']);
     let mixed =
-        query.chars().any(char::is_lowercase) && query.chars().skip(1).any(char::is_uppercase);
+        core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
-            if plain && !pieces(query.as_bytes(), k, mixed, &mut ends, &mut next) {
+            if plain && !pieces(core.as_bytes(), k, mixed, &mut ends, &mut next) {
+                return None;
+            }
+            if let Some(l) = end
+                && !k.contains(' ')
+                && !k.chars().next_back().is_some_and(|c| c.to_lowercase().eq(l.to_lowercase()))
+            {
                 return None;
             }
             if ordered && !in_order(query, k) {
                 return None;
             }
             let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
-            let prefix = k
-                .get(..query.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(query));
-            let exact = k.len() == query.len();
+            let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
+            let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
             // (`xfile`: `xfile_baton` before `XFile`)
             // (completion: a prefix in any case, as before)
-            let bonus = match (goto && k.starts_with(query), prefix && (lower || !goto), exact) {
+            let bonus = match (goto && k.starts_with(core), prefix && (lower || !goto), exact) {
                 (true, _, true) => 40_000,
                 (true, _, false) => 20_000,
                 (_, true, true) => 10_000,
                 (_, true, false) => 1_000,
                 _ => 0,
             };
-            let hump = if plain { humps(query, k) } else { 0 };
+            let hump = if plain { humps(core, k) } else { 0 };
             let score = (s + bonus + hump).saturating_sub(k.len() as u32);
-            let other_case = !k.starts_with(query);
+            let other_case = !k.starts_with(core);
             Some((score, other_case, i, t))
         })
         .collect();
@@ -1195,6 +1208,22 @@ fn rank<T>(
 /// As IntelliJ's `isWordStart`: a digit, a capital after a non-capital, a capital after a capital
 /// when a lowercase letter follows (`SDKAdapter`: `A`), or a letter after no letter or digit.
 fn word_start(name: &str, i: usize) -> bool {
+    let n = name.as_bytes();
+    // ASCII around `i` (most names): the same rule on bytes, no decoding (search speed)
+    if let Some(&c) = n.get(i)
+        && c.is_ascii()
+        && (i == 0 || n[i - 1].is_ascii())
+        && n.get(i + 1).is_none_or(u8::is_ascii)
+    {
+        let prev = i.checked_sub(1).map(|j| n[j]);
+        return if c.is_ascii_uppercase() {
+            !prev.is_some_and(|p| p.is_ascii_uppercase())
+                || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)
+        } else {
+            let after_letter = prev.is_some_and(|p| p.is_ascii_alphanumeric());
+            c.is_ascii_digit() || (c.is_ascii_alphabetic() && !after_letter)
+        };
+    }
     if !name.is_char_boundary(i) {
         return false;
     }
