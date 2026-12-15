@@ -1380,6 +1380,7 @@ mod tests {
         // a hump is the query's own capital (`my_app` has none for `MA`)
         let all = found("MA", &["my_app.xml", "MainActivity.kt"]);
         assert_eq!(all, ["MainActivity.kt", "my_app.xml"]);
+        assert_eq!((humps("MA", "my_app.xml"), humps("MA", "MainActivity.kt")), (0, 600));
         // each separator the walk jumps over is a skipped hump
         assert_eq!(humps("FB", "Foo__Bar"), 400);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
