@@ -1129,6 +1129,9 @@ fn rank<T>(
     let pattern = Pattern::parse(query, case, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
+    // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
+    // name in another case (`SA`: `ServiceAccessor` before `sache`)
+    let lower = !query.chars().any(char::is_uppercase);
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
@@ -1140,7 +1143,7 @@ fn rank<T>(
             let exact = k.len() == query.len();
             // written as the query is first, even before a full name in another case
             // (`xfile`: `xfile_baton` before `XFile`)
-            let bonus = match (prefix, k.starts_with(query), exact) {
+            let bonus = match (prefix && lower, k.starts_with(query), exact) {
                 (_, true, true) => 40_000,
                 (_, true, false) => 20_000,
                 (true, _, true) => 10_000,
