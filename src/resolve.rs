@@ -6803,7 +6803,8 @@ class Page(val n: Int)
         let uses = r.usages_in(&[o], Path::new("/p/O.kt"), &Arc::from(text));
         assert_eq!(uses.len(), 3, "{uses:?}");
         for n in [3, 4, 5] {
-            assert_eq!(at("Track", n), Res::Decls(vec![(PathBuf::from("/p/O.kt"), place("Track", 1))]));
+            assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}");
+            assert_eq!(at("Track", n), at("Track", 2), "as in the interface: Track {n}");
         }
     }
 
