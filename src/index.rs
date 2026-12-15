@@ -3,6 +3,7 @@
 use crate::kotlin::{Atom, Decl, FileSyms, Kind, scan_file};
 use crate::project::is_code;
 use nucleo_matcher::pattern::{Atom as Word, AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::chars::{normalize, to_lower_case};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1127,15 +1128,38 @@ fn rank<T>(
         return items.take(limit).map(|t| (0, t)).collect();
     }
     let mut pattern = Pattern::parse(query, case, Normalization::Smart);
-    // nucleo adds a word's score in u16 (at most 36 + 26 a letter): a parsed word over 2048
-    // letters can overflow it. Such a word asks only for its first 2048 letters, such a `!` word
-    // is dropped: each finds every name the whole word finds.
-    // shortcut: a word that long loses its `^ $ '` kind; no real name is that long
-    pattern.atoms.retain(|a| !a.negative || a.needle_text().len() <= 2048);
+    // nucleo 0.3 needs help with some words; each change below finds every name the word found:
+    // - one word's score is u16 (at most 36 + 26 a letter): a word over 2048 letters asks only for
+    //   its first 2048 (a `!` word that long is dropped), and the sum of 32 words stays in u32
+    // - each word scans the whole name: more than 32 words only add work
+    // - its ASCII `'` search in any case misses `x12A` for `'12a` (`exact.rs`): fuzzy instead,
+    //   and such a `!` word is dropped
+    // shortcut: a word cut that way loses its `^ $ '` kind; no real name is that long
+    let late = |a: &Word| {
+        let t: String = a.needle_text().chars().collect();
+        a.kind == AtomKind::Substring
+            && t.is_ascii()
+            && !t.bytes().any(|b| b.is_ascii_uppercase())
+            && t.bytes().position(|b| b.is_ascii_lowercase()).is_some_and(|i| i > 1)
+    };
+    pattern.atoms.retain(|a| !a.negative || a.needle_text().len() <= 2048 && !late(a));
+    pattern.atoms.truncate(32);
     for a in &mut pattern.atoms {
-        if a.needle_text().len() > 2048 {
-            let first: String = a.needle_text().chars().take(2048).collect();
-            *a = Word::new(&first, case, Normalization::Smart, AtomKind::Fuzzy, false);
+        let text: String = a.needle_text().chars().collect();
+        let (long, late) = (a.needle_text().len() > 2048, late(&*a));
+        // - a word of ASCII letters kept as Unicode finds no ASCII name (`a` + U+0301 each)
+        let wide = matches!(a.needle_text(), Utf32Str::Unicode(_)) && text.is_ascii();
+        if long || late || wide {
+            let kind = if long || late { AtomKind::Fuzzy } else { a.kind };
+            // the whole word's normalization (an accented letter turns it off)
+            let norm = match a.needle_text().chars().all(|c| normalize(c) == c) {
+                true => Normalization::Smart,
+                false => Normalization::Never,
+            };
+            let first: String = text.chars().take(2048).collect();
+            let negative = a.negative;
+            *a = Word::new(&first, case, norm, kind, false);
+            a.negative = negative;
         }
     }
     let mut matcher = Matcher::new(Config::DEFAULT);
@@ -1150,10 +1174,10 @@ fn rank<T>(
     // nucleo's own syntax (`^a`, `a$`, `!a`, `'a`, `a\ b`) keeps nucleo's meaning: no space rule
     let syntax = query.contains(['!', '^', '$', '\'', '\\']);
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
-    // (IntelliJ: no camel humps past 100 letters, `MAX_CAMEL_HUMP_MATCHING_LENGTH`)
+    // (IntelliJ: no camel humps past 100 letters, `MAX_CAMEL_HUMP_MATCHING_LENGTH`, `*` included)
     let plain = goto
         && !lower
-        && core.len() <= 100
+        && core.len() < 100
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
@@ -1188,7 +1212,17 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
+            // nucleo folds a lowercase letter such as a final sigma to find the first letter, but
+            // not in its table (a debug assert): fold those letters of the name first
+            let odd = |c: char| c.is_lowercase() && to_lower_case(c) != c;
+            let folded: String;
+            let hay = if k.is_ascii() || !k.chars().any(odd) {
+                k
+            } else {
+                folded = k.chars().map(|c| if odd(c) { to_lower_case(c) } else { c }).collect();
+                &folded
+            };
+            let s = pattern.score(Utf32Str::new(hay, &mut buf), &mut matcher)?;
             let prefix = k.get(..core.len()).is_some_and(|p| p.eq_ignore_ascii_case(core));
             let exact = k.len() == core.len();
             // written as the query is first, even before a full name in another case
@@ -1437,7 +1471,7 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         from = i + 1;
     }
-    sum.saturating_sub(skipped * 100 + lowered * 50) + first
+    sum.saturating_sub(skipped.saturating_mul(100).saturating_add(lowered * 50)) + first
 }
 
 #[cfg(test)]
@@ -1620,12 +1654,13 @@ mod tests {
         assert_eq!(long("A".repeat(100_000), &[n.clone()]), [n]);
         // a long query keeps nucleo's words and operators
         assert_eq!(long(format!("Foo${}", " ".repeat(2045)), &["MyFoo".into()]), ["MyFoo"]);
+        assert!(long(format!("Foo${}", " ".repeat(2045)), &["FooBar".into()]).is_empty());
         let n = format!("{}{}", "a".repeat(1024), "b".repeat(1024));
         let q = format!("{} {}", "a".repeat(1024), "b".repeat(1024));
         assert_eq!(long(q, &[n.clone()]), [n]);
         // and a letter's case by itself (a final sigma is still a sigma)
-        let n = format!("{}\u{3a3}x", "a".repeat(2048));
-        assert_eq!(long(format!("{}\u{3a3}", "a".repeat(2048)), &[n.clone()]), [n]);
+        let n = format!("{}\u{3a3}x", "a".repeat(2047));
+        assert_eq!(long(format!("{}\u{3a3}", "a".repeat(2047)), &[n.clone()]), [n]);
         // and the name that starts with it first
         let q = "a".repeat(2049);
         let names = [format!("x{q}"), format!("{}x", "A".repeat(2049))];
@@ -1633,6 +1668,26 @@ mod tests {
         // shortcut of `rank`: a `!` word over 2048 letters is dropped, it does not crash
         let q = format!("foo !{}", "b".repeat(2049));
         assert_eq!(long(q, &[format!("foo{}", "b".repeat(2049))]).len(), 1);
+        // only the first 32 words count (`zzz` is the 33rd)
+        assert_eq!(long(format!("!q {}zzz", "a ".repeat(31)), &["a".into()]), ["a"]);
+        // a lowercase letter with a fold (final sigma) does not trip nucleo
+        let n = "\u{3c2}\u{3c3}\u{e9}".to_string();
+        assert_eq!(long("\u{3a3}\u{e9}".into(), &[n.clone()]), [n]);
+        // a cut word keeps its normalization (an accent turned it off)
+        let n = format!("\u{23a}{}\u{e9}", "a".repeat(2047));
+        assert_eq!(long(format!("\u{2c65}{}\u{e9}", "a".repeat(2047)), &[n.clone()]), [n]);
+        // a word of ASCII letters with marks finds the same name
+        let n = "a\u{301}".repeat(1025);
+        assert_eq!(long(n.clone(), &[n.clone()]), [n]);
+        // Go to adds `*`: a query of 100 letters already has no camel humps
+        let n = format!("xabc{}", "d".repeat(97));
+        assert_eq!(long(format!("AbC{}", "d".repeat(97)), &[n.clone()]), [n]);
+        // nucleo's `'` word in any case with digits first
+        assert_eq!(long("'12A".into(), &["x12A".into()]), ["x12A"]);
+        // such a `!` word is dropped, a `!` word of letters with marks keeps its `!`
+        assert_eq!(long("foo !12a".into(), &["foo1x2a".into()]), ["foo1x2a"]);
+        let names = ["foo".to_string(), "fooa\u{301}".to_string()];
+        assert_eq!(long("foo !a\u{301}".into(), &names), ["foo"]);
         // the word start bonus looks at the letter before, not at the byte before
         assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
         // the class list too
