@@ -1285,8 +1285,8 @@ fn bits(query: &[u8], n: &[u8], mixed: bool) -> Option<bool> {
     let m = query.len().min(3);
     // a first piece inside a word: bit `s` when its first `m` letters fit from byte `s`
     let first_cap = mixed && query[0].is_ascii_uppercase();
-    let mid =
-        (0..m).fold(!0u64, |a, j| a & (fit[j] >> j)) & !starts & if first_cap { up } else { !0 };
+    // (one at a word start is also an ordinary first piece)
+    let mid = (0..m).fold(!0u64, |a, j| a & (fit[j] >> j)) & if first_cap { up } else { !0 };
     let mut ends = 0u64;
     for (k, &q) in query.iter().enumerate() {
         let may_start = !(mixed && q.is_ascii_lowercase())
@@ -1305,6 +1305,7 @@ fn bits(query: &[u8], n: &[u8], mixed: bool) -> Option<bool> {
             next |= mid << m;
         }
         ends = next;
+        // (out early when no piece inside a word can come: speed only)
         if ends == 0 && (k + 1 >= m || mid == 0) {
             return Some(false);
         }
