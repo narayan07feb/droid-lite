@@ -667,8 +667,8 @@ impl Index {
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
         // the map's own order changes with each start: equal hits go by path (an empty query takes
         // the first files by path; walking them all that way for each key typed is slower)
-        // (only stars: every name, as an empty query)
-        let all = query.bytes().all(|b| b == b'*');
+        // (only stars and spaces: every name, as an empty query)
+        let all = query.bytes().all(|b| b == b'*' || b == b' ');
         let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if all {
             let paths = self.shared.keys();
             Box::new(paths.filter_map(|p| self.files.get_key_value(p)))
