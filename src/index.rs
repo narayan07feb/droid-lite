@@ -1133,7 +1133,10 @@ fn rank<T>(
     // name in another case (`SA`: `ServiceAccessor` before `sache`)
     let lower = !query.chars().any(char::is_uppercase);
     // one word with a capital: its capitals on word starts count too (see `humps`)
-    let plain = !lower && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // (Go to dialogs only: completion keeps its own rule)
+    let plain = matches!(case, CaseMatching::Ignore)
+        && !lower
+        && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let mixed = query.chars().any(char::is_lowercase);
     let (mut ends, mut next) = (Vec::new(), Vec::new());
     let mut scored: Vec<(u32, bool, usize, T)> = items
@@ -1179,20 +1182,23 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
-/// As IntelliJ's `isWordStart`: the first letter, one after a non-letter, a capital after a
-/// lowercase letter, or a capital after a capital when a lowercase letter follows (`SDKAdapter`:
+/// As IntelliJ's `isWordStart`: the first letter, a digit, one after a non-letter, a capital after
+/// a lowercase letter, or a capital after a capital when a lowercase letter follows (`SDKAdapter`:
 /// `A`).
 fn word_start(n: &[u8], i: usize) -> bool {
     i == 0
+        || n[i].is_ascii_digit()
         || !n[i - 1].is_ascii_alphanumeric()
         || (n[i].is_ascii_uppercase()
             && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
-/// each written together in the name; the first piece may start anywhere, each later one at a word
-/// start; in a query with both cases a capital needs a capital or a word start (`mAct`:
-/// `MainActivity`, not `Mact`). `ends` and `next` are buffers.
+/// each written together in the name. The first piece starts at a word start, or inside a word
+/// with 3 letters (or the whole query); a later one at a word start or with a separator, and in a
+/// query with both cases a lowercase letter starts one only after a separator in the query. In
+/// such a query a capital needs a capital or a word start (`mAct`: `MainActivity`, not `Mact`).
+/// `ends` and `next` are buffers.
 fn pieces(
     query: &[u8],
     name: &str,
@@ -1209,22 +1215,34 @@ fn pieces(
     if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
         return false;
     }
+    let fits = |k: usize, i: usize| {
+        let q = query[k];
+        n[i].eq_ignore_ascii_case(&q)
+            && !(mixed && q.is_ascii_uppercase() && !word_start(n, i) && !n[i].is_ascii_uppercase())
+    };
+    let m = query.len().min(3);
     // ends[j]: the query so far can end just before byte j
     ends.clear();
     ends.resize(n.len() + 1, false);
     for (k, &q) in query.iter().enumerate() {
         next.clear();
         next.resize(n.len() + 1, false);
+        let may_start = !(mixed && q.is_ascii_lowercase())
+            || (k > 0 && !query[k - 1].is_ascii_alphanumeric());
         let mut before = false;
         for i in 0..n.len() {
             before |= ends[i];
-            let start = word_start(n, i);
-            if !n[i].eq_ignore_ascii_case(&q)
-                || (mixed && q.is_ascii_uppercase() && !start && !n[i].is_ascii_uppercase())
-            {
+            if !fits(k, i) {
                 continue;
             }
-            next[i + 1] = k == 0 || ends[i] || (before && start);
+            let start = word_start(n, i) || !q.is_ascii_alphanumeric();
+            next[i + 1] = if k == 0 { start } else { ends[i] || (before && start && may_start) };
+        }
+        // a first piece inside a word: its first `m` letters together
+        if k + 1 == m {
+            for s in (0..=n.len() - m).filter(|&s| !word_start(n, s)) {
+                next[s + m] |= (0..m).all(|j| fits(j, s + j));
+            }
         }
         std::mem::swap(ends, next);
         if !ends.contains(&true) {
@@ -1326,7 +1344,15 @@ mod tests {
         assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck"]);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
-        assert_eq!(found("cardDv", &["cardDeckview", "cardDeckView"]), ["cardDeckView"]);
+        // a lowercase letter starts no later piece in a query with both cases
+        assert!(found("cardDv", &["cardDeckview", "cardDeckView"]).is_empty());
+        // pieces after the first start at a word start
+        assert_eq!(found("PS", &["pass", "PlayState"]), ["PlayState"]);
+        // a digit starts a word, a separator starts a piece
+        assert_eq!(found("V2", &["ViewPager2"]), ["ViewPager2"]);
+        assert_eq!(found("F_BAR", &["FOO_BAR"]), ["FOO_BAR"]);
+        // a first piece inside a word needs 3 letters, or the whole query
+        assert_eq!(found("MA", &["HomeActivity", "SmallAlert"]), ["SmallAlert"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
@@ -1335,6 +1361,8 @@ mod tests {
         // completion keeps its rule: a capital in the prefix matches a capital
         let names = rank_names("Tr", ["Track", "train"].into_iter(), 10);
         assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["Track"]);
+        let names = rank_names("ArrLst", ["ArrayList"].into_iter(), 10);
+        assert_eq!(names.iter().map(|n| n.1).collect::<Vec<_>>(), ["ArrayList"]);
     }
 
     #[test]
