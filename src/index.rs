@@ -1133,11 +1133,16 @@ fn rank<T>(
     // name in another case (`SA`: `ServiceAccessor` before `sache`)
     let lower = !query.chars().any(char::is_uppercase);
     // one word with a capital: its capitals on word starts count too (see `humps`)
-    let plain = !lower && query.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let plain = !lower && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mixed = query.chars().any(char::is_lowercase);
+    let (mut ends, mut next) = (Vec::new(), Vec::new());
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
+            if plain && !pieces(query.as_bytes(), k, mixed, &mut ends, &mut next) {
+                return None;
+            }
             let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
             let prefix = k
                 .get(..query.len())
@@ -1174,6 +1179,61 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
+/// As IntelliJ's `isWordStart`: the first letter, one after a non-letter, a capital after a
+/// lowercase letter, or a capital after a capital when a lowercase letter follows (`SDKAdapter`:
+/// `A`).
+fn word_start(n: &[u8], i: usize) -> bool {
+    i == 0
+        || !n[i - 1].is_ascii_alphanumeric()
+        || (n[i].is_ascii_uppercase()
+            && (!n[i - 1].is_ascii_uppercase() || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
+}
+
+/// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
+/// each written together in the name; the first piece may start anywhere, each later one at a word
+/// start; in a query with both cases a capital needs a capital or a word start (`mAct`:
+/// `MainActivity`, not `Mact`). `ends` and `next` are buffers.
+fn pieces(
+    query: &[u8],
+    name: &str,
+    mixed: bool,
+    ends: &mut Vec<bool>,
+    next: &mut Vec<bool>,
+) -> bool {
+    let n = name.as_bytes();
+    if !name.is_ascii() {
+        return true;
+    }
+    // most names lack a letter: out before the table
+    let mut rest = n.iter();
+    if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
+        return false;
+    }
+    // ends[j]: the query so far can end just before byte j
+    ends.clear();
+    ends.resize(n.len() + 1, false);
+    for (k, &q) in query.iter().enumerate() {
+        next.clear();
+        next.resize(n.len() + 1, false);
+        let mut before = false;
+        for i in 0..n.len() {
+            before |= ends[i];
+            let start = word_start(n, i);
+            if !n[i].eq_ignore_ascii_case(&q)
+                || (mixed && q.is_ascii_uppercase() && !start && !n[i].is_ascii_uppercase())
+            {
+                continue;
+            }
+            next[i + 1] = k == 0 || ends[i] || (before && start);
+        }
+        std::mem::swap(ends, next);
+        if !ends.contains(&true) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Android Studio's camel humps: each capital of the query on a word start of the name, taken
 /// from left to right on a walk that takes the whole query, counts for the name (`SA`:
 /// `ServiceAccessor` before `sache`, `mAct`: `MainActivity` before `Mact`).
@@ -1182,15 +1242,7 @@ fn humps(query: &str, name: &str) -> u32 {
     if !name.is_ascii() {
         return 0;
     }
-    // as IntelliJ's `isWordStart`: a capital after a capital starts a word when a lowercase letter
-    // follows (`SDKAdapter`: `A`)
-    let start = |i: usize| {
-        i == 0
-            || !n[i - 1].is_ascii_alphanumeric()
-            || (n[i].is_ascii_uppercase()
-                && (!n[i - 1].is_ascii_uppercase()
-                    || n.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
-    };
+    let start = |i: usize| word_start(n, i);
     let (mut from, mut sum) = (0, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
@@ -1270,6 +1322,12 @@ mod tests {
         assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
         // a hump the rest of the query cannot follow does not count
         assert_eq!(found("pArt", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
+        // a query with a capital keeps only names it can be cut into: pieces after the first on
+        // word starts, a capital on a capital or a word start
+        assert_eq!(found("mAct", &["Mact", "MainActivity", "macTable"]), ["MainActivity"]);
+        assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
+        assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
+        assert_eq!(found("cardDv", &["cardDeckview", "cardDeckView"]), ["cardDeckView"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
