@@ -667,7 +667,9 @@ impl Index {
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
         // the map's own order changes with each start: equal hits go by path (an empty query takes
         // the first files by path; walking them all that way for each key typed is slower)
-        let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if query.is_empty() {
+        // (only stars: every name, as an empty query)
+        let all = query.bytes().all(|b| b == b'*');
+        let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if all {
             let paths = self.shared.keys();
             Box::new(paths.filter_map(|p| self.files.get_key_value(p)))
         } else {
@@ -1129,9 +1131,13 @@ fn rank<T>(
     let goto = matches!(case, CaseMatching::Ignore);
     // IntelliJ's wildcard `*`: any text. One at the start is the `*` Go to puts there itself, one
     // at the end (also before end spaces) asks for nothing more, one inside splits the query as a
-    // space does (`Collec*Util`; IntelliJ `isWildcard` is `*` or a space)
+    // space does (`Collec*Util`; IntelliJ `isWildcard` is `*` or a space). With nucleo's own
+    // syntax in it (`user$*holder`, `!test*`) a star query keeps its earlier meaning.
+    // IntelliJ's length limits count the stars (`short` below).
+    let typed = query.len();
+    let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
     let starred;
-    let query = if goto && query.contains('*') {
+    let query = if star {
         let q = query.trim_start_matches('*');
         let q = match q.trim_end_matches(' ').ends_with('*') {
             true => q.trim_end_matches(['*', ' ']),
@@ -1162,7 +1168,7 @@ fn rank<T>(
     // one word with a capital (IntelliJ's separators `_ . -` in it): pieces and humps (`PS.kt`)
     // IntelliJ: no camel humps or end space rule past 100 letters
     // (`MAX_CAMEL_HUMP_MATCHING_LENGTH`; its pattern has Go to's `*` and the spaces)
-    let short = query.len() < 100;
+    let short = typed < 100;
     let plain = goto
         && !lower
         && short
@@ -1196,6 +1202,10 @@ fn rank<T>(
         .filter_map(|(i, t)| {
             let k = key(&t);
             if goto && !(query.is_ascii() && k.is_ascii()) {
+                // (a star still asks for the query's letters in order)
+                if star && !in_order(query, k) {
+                    return None;
+                }
                 // as before this change, unchanged (a known limit: no Go to rule outside ASCII)
                 let s = old.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
                 let prefix = k.get(..query.len()).is_some_and(|p| p.eq_ignore_ascii_case(query));
@@ -1487,6 +1497,15 @@ mod tests {
         assert_eq!(found("**", &names).len(), 4);
         // a capital after a star still asks for that capital (IntelliJ: `*get*A` not `getClass`)
         assert!(found("*get*A", &["getClass"]).is_empty());
+        // with nucleo's own syntax a star query keeps its earlier meaning (`!test*`: no name with
+        // the letters `test*` together, so `test.kt` stays)
+        assert_eq!(found("!test*", &["test.kt"]), ["test.kt"]);
+        // IntelliJ's limit of 100 counts the stars: past it no end space rule
+        let long = format!("***{} ", "a".repeat(98));
+        let name = format!("{}.kt", "a".repeat(98));
+        assert_eq!(rank_by(&long, [name.as_str()].into_iter(), |n| n, 10).len(), 1);
+        // a name outside ASCII still needs the letters in order: one `foo` is not two
+        assert_eq!(found("foo*foo", &["fooé.kt", "fooéfoo.kt"]), ["fooéfoo.kt"]);
         // completion keeps the star as a letter
         assert!(rank_names("De*", ["DeckBuilder"].into_iter(), 10).is_empty());
     }
