@@ -1158,7 +1158,8 @@ fn rank<T>(
         .next_back()
         // (`is_numeric` takes more than Kotlin's `isDigit`: it only lets more names through)
         .filter(|c| {
-            goto && !syntax && query.ends_with(' ') && !c.is_uppercase() && !c.is_numeric()
+            let short = core.len() < 100;
+            goto && !syntax && short && query.ends_with(' ') && !c.is_uppercase() && !c.is_numeric()
         });
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
@@ -1403,7 +1404,16 @@ fn in_order(query: &str, name: &str) -> bool {
 fn humps(query: &str, name: &str) -> u32 {
     let n = name.as_bytes();
     let start = |i: usize| word_start(name, i);
-    let (mut from, mut sum, mut skipped, mut lowered, mut first) = (0, 0u32, 0, 0, 0);
+    // the query's first letter can start a word (IntelliJ `matchingDegree`: `UI`, `UserNavItem`
+    // before `GUI`), also later than the walk takes it (`onC`: `button_onClick`)
+    let after_start =
+        |i: usize| name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
+    let lead = |i: usize| query.bytes().next().is_some_and(|q| n[i].eq_ignore_ascii_case(&q));
+    let first = match (0..n.len()).any(|i| lead(i) && (i == 0 || start(i) && !after_start(i))) {
+        true => 1000,
+        false => 0,
+    };
+    let (mut from, mut sum, mut skipped, mut lowered) = (0, 0u32, 0, 0);
     for q in query.bytes() {
         let same = |i: &usize| n[*i].eq_ignore_ascii_case(&q);
         let hump = match q.is_ascii_uppercase() {
@@ -1421,11 +1431,6 @@ fn humps(query: &str, name: &str) -> u32 {
         }
         // a lowercase query letter on a capital counts against (`ProVi`: `ProjectView` first)
         lowered += u32::from(q.is_ascii_lowercase() && n[i].is_ascii_uppercase());
-        let after_start = || name[..i].chars().next_back().is_some_and(|c| start(i - c.len_utf8()));
-        if from == 0 && (i == 0 || start(i) && !after_start()) {
-            // the match starts a word (IntelliJ `matchingDegree`: `UI`, `UserNavItem` before `GUI`)
-            first = 1000;
-        }
         if from > 0 {
             // a separator is a hump of its own (IntelliJ `nextWord`)
             let sep = |j: usize| {
@@ -1609,6 +1614,12 @@ mod tests {
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         // a `'` word with a digit first finds what master finds (`'12a` alone: a tracked issue)
         assert_eq!(found("'12A", &["x12A"]), ["x12A"]);
+        // a match that can start a word later than the walk takes it counts too
+        let all = found("onC", &["onViewStateChanged", "button_onClick"]);
+        assert_eq!(all, ["button_onClick", "onViewStateChanged"]);
+        // a query of 100 letters and more has no space rule at the end either (IntelliJ)
+        let (q, n) = (format!("{}c ", "Ab".repeat(50)), format!("{}c.java", "Ab".repeat(50)));
+        assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
         // the word start bonus looks at the letter before, not at the byte before
         assert_eq!(humps("Ui", "\u{dc}Ui"), 300);
         // the class list too
