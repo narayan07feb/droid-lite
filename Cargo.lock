@@ -864,6 +864,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "memchr",
  "notify",
  "nucleo-matcher",
  "rfd",

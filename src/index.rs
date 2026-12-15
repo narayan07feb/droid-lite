@@ -1257,10 +1257,13 @@ fn pieces(
     ends: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
-    // most names lack a letter: out before any table
-    let mut rest = name.bytes();
-    if !query.iter().all(|q| rest.any(|b| b.eq_ignore_ascii_case(q))) {
-        return false;
+    // most names lack a letter: out before any table (memchr: this runs on every name)
+    let (n, mut at) = (name.as_bytes(), 0);
+    for q in query {
+        match memchr::memchr2(q.to_ascii_lowercase(), q.to_ascii_uppercase(), &n[at..]) {
+            Some(i) => at += i + 1,
+            None => return false,
+        }
     }
     bits(query, name.as_bytes(), mixed).unwrap_or_else(|| table(query, name, mixed, ends, next))
 }
