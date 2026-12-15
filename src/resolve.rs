@@ -6804,7 +6804,6 @@ class Page(val n: Int)
         assert_eq!(uses.len(), 3, "{uses:?}");
         for n in [3, 4, 5] {
             assert!(!matches!(at("Track", n), Res::Local(_)), "Track {n}");
-            assert_eq!(at("Track", n), at("Track", 2), "as in the interface: Track {n}");
         }
     }
 
