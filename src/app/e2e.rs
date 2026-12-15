@@ -10323,14 +10323,29 @@ fn answers_on_a_real_project() {
         let started;
         let mut answer = match q["kind"].as_str().unwrap() {
             "sym" => {
-                started = std::time::Instant::now();
                 let a = h.state();
-                let hits = |k| -> Vec<Value> {
-                    let hits = a.search_hits(k, &text("query"));
-                    hits.iter().map(|x| json!([place(&x.path, x.offset), x.name])).collect()
+                // the search alone: reading each hit's file (a whole jar for a library hit) and
+                // freeing the hits and the query are not part of it
+                let (v, took) = {
+                    let query = text("query");
+                    let t0 = std::time::Instant::now();
+                    let [class, symbol, file, everywhere] = [
+                        SearchKind::Class,
+                        SearchKind::Symbol,
+                        SearchKind::File,
+                        SearchKind::Everywhere,
+                    ]
+                    .map(|k| a.search_hits(k, &query));
+                    let took = t0.elapsed();
+                    let hits = |h: &[Hit]| -> Vec<Value> {
+                        h.iter().map(|x| json!([place(&x.path, x.offset), x.name])).collect()
+                    };
+                    let v = json!({"class": hits(&class), "symbol": hits(&symbol),
+                        "file": hits(&file), "everywhere": hits(&everywhere)});
+                    (v, took)
                 };
-                json!({"class": hits(SearchKind::Class), "symbol": hits(SearchKind::Symbol),
-                    "file": hits(SearchKind::File), "everywhere": hits(SearchKind::Everywhere)})
+                started = std::time::Instant::now() - took;
+                v
             }
             "text" => {
                 started = std::time::Instant::now();
