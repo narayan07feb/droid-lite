@@ -1132,11 +1132,19 @@ fn rank<T>(
     // a capital asks for that capital (a word start): only a lowercase query gets the bonus of a
     // name in another case (`SA`: `ServiceAccessor` before `sache`)
     let lower = !query.chars().any(char::is_uppercase);
+    // one word with a capital: where its letters land counts too (see `humps`)
+    let plain = !lower && query.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let mut at = Vec::new();
     let mut scored: Vec<(u32, bool, usize, T)> = items
         .enumerate()
         .filter_map(|(i, t)| {
             let k = key(&t);
-            let s = pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?;
+            let s = if plain {
+                at.clear();
+                pattern.indices(Utf32Str::new(k, &mut buf), &mut matcher, &mut at)?
+            } else {
+                pattern.score(Utf32Str::new(k, &mut buf), &mut matcher)?
+            };
             let prefix = k
                 .get(..query.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(query));
@@ -1150,7 +1158,8 @@ fn rank<T>(
                 (true, _, false) => 1_000,
                 _ => 0,
             };
-            let score = (s + bonus).saturating_sub(k.len() as u32);
+            let hump = if plain { humps(query, k, &at) } else { 0 };
+            let score = (i64::from(s + bonus) + hump - k.len() as i64).max(0) as u32;
             let other_case = !k.starts_with(query);
             Some((score, other_case, i, t))
         })
@@ -1169,6 +1178,23 @@ fn rank<T>(
     }
     scored.sort_unstable_by(order);
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
+}
+
+/// Android Studio's camel humps: each capital of the query on a word start of the name counts
+/// for the name, one inside a word against it (`SA`: `ServiceAccessor` before `sache`, `mAct`:
+/// `MainActivity` before `Mact`). `at`: where each query letter matched.
+fn humps(query: &str, name: &str, at: &[u32]) -> i64 {
+    let n = name.as_bytes();
+    if !name.is_ascii() || at.len() != query.len() {
+        return 0;
+    }
+    let start = |i: usize| {
+        i == 0
+            || !n[i - 1].is_ascii_alphanumeric()
+            || (n[i].is_ascii_uppercase() && !n[i - 1].is_ascii_uppercase())
+    };
+    let caps = query.bytes().zip(at).filter(|(q, _)| q.is_ascii_uppercase());
+    caps.map(|(_, &i)| if start(i as usize) { 300 } else { -300 }).sum()
 }
 
 #[cfg(test)]
@@ -1220,6 +1246,10 @@ mod tests {
         assert_eq!(found("cDeck", &["cardDeckView", "CardDeck"]), ["CardDeck", "cardDeckView"]);
         // written as the query is, before a full name in another case
         assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
+        // a capital asks for a word start: camel humps before a name that only has the letters
+        let files = ["trsync.txt", "TrackSwitch.kt"];
+        assert_eq!(found("TrS", &files), [files[1], files[0]]);
+        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
         // the class list too
         let mut i = Index::default();
         i.update(Path::new("/p/CardDeck.kt"), "package p\nclass CardDeck\n");
