@@ -1314,16 +1314,16 @@ mod tests {
         assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
         // a capital asks for a word start: camel humps before a name that only has the letters
         assert_eq!(found("TS", &["tsmap.txt", "TileStack.kt"]), ["TileStack.kt", "tsmap.txt"]);
-        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
-        // the hump is looked for from the left, past a lowercase letter of the same name
-        assert_eq!(found("tSwitch", &["Tswitchy", "trackSwitch"]), ["trackSwitch", "Tswitchy"]);
+        // the hump is looked for from the left, past a letter that is not a word start
+        assert_eq!(found("TS", &["tsTable", "TileStack"]), ["TileStack", "tsTable"]);
         // a capital after capitals starts a word when a lowercase letter follows
         assert_eq!(found("SA", &["sache.txt", "SDKAdapter.kt"]), ["SDKAdapter.kt", "sache.txt"]);
         // a hump the rest of the query cannot follow does not count
-        assert_eq!(found("pArt", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
+        assert_eq!(found("PAR", &["partApi", "parseArticle"]), ["parseArticle", "partApi"]);
         // a query with a capital keeps only names it can be cut into: pieces after the first on
         // word starts, a capital on a capital or a word start
         assert_eq!(found("mAct", &["Mact", "MainActivity", "macTable"]), ["MainActivity"]);
+        assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck"]);
         assert_eq!(found("PlA", &["pleasantDayStay", "plainArea"]), ["plainArea"]);
         assert_eq!(found("PDS", &["pleasantDayStay", "pdsx"]), ["pleasantDayStay", "pdsx"]);
         assert_eq!(found("cardDv", &["cardDeckview", "cardDeckView"]), ["cardDeckView"]);
