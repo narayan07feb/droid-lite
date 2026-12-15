@@ -682,6 +682,10 @@ impl FileInfo {
                         }
                         let end = match self.t(k) {
                             "{" => self.pair(k).map_or(self.text.len(), |e| self.end(e)),
+                            "=" => {
+                                let e = self.expr_end(k + 1, n);
+                                if e > k + 1 { self.end(e - 1) } else { self.scope_of(i).end }
+                            }
                             _ => self.scope_of(i).end,
                         };
                         // `fun Recv.name()` is called after a dot, a member of `object : X { }`
@@ -875,28 +879,17 @@ impl FileInfo {
     }
 
     /// The local declaration of `name` visible at byte `at`, innermost first. A local function
-    /// is one only for a `call` (or `::name`) whose `args` it takes, and then also when a
-    /// variable that cannot be called is nearer.
+    /// is one only for a `call` (or `::name`) whose `args` it takes, and only when no variable
+    /// of that name is visible: which of the two a call means needs types.
     fn local(&self, name: &str, at: usize, call: bool, args: Option<&Args>) -> Option<&Local> {
-        // the value of a variable that a call can mean: a lambda or a reference, or not known
-        let callable = |l: &Local| match &l.ty {
-            _ if l.fun => true,
-            Some(ty) => ty.contains("->"),
-            None => l.init.is_none_or(|i| matches!(self.t(i), "{" | ":" | "fun")),
-        };
-        let found = self
-            .locals
+        self.locals
             .iter()
             .filter(|l| l.name == name && l.scope.contains(&at) && l.at <= at)
             .filter(|l| match l.fun {
                 true => l.at == at || call && args.is_none_or(|a| self.takes(l, a.count)),
                 false => !self.in_own_value(l, at),
-            });
-        let last = found.clone().max_by_key(|l| l.at)?;
-        if !call || callable(last) {
-            return Some(last);
-        }
-        found.filter(|l| l.fun).max_by_key(|l| l.at).or(Some(last))
+            })
+            .max_by_key(|l| (!l.fun || l.at == at, l.at))
     }
 
     /// Whether the local function `l` can be called with `n` arguments.
@@ -904,9 +897,7 @@ impl FileInfo {
         let Some((open, close)) = self.tok_at(l.at).and_then(|i| Some((i + 1, self.pair(i + 1)?))) else {
             return true;
         };
-        if (open..close).any(|k| self.t(k) == "vararg") {
-            return true;
-        }
+        let vararg = (open..close).any(|k| self.t(k) == "vararg");
         let list = self.start(open)..self.start(close);
         let params: Vec<usize> = self
             .locals
@@ -918,7 +909,8 @@ impl FileInfo {
             let end = params.get(k + 1).copied().unwrap_or(close);
             !(p..end).any(|j| self.t(j) == "=")
         });
-        (needed.count()..=params.len()).contains(&n)
+        let needed = needed.count();
+        if vararg { n >= needed } else { (needed..=params.len()).contains(&n) }
     }
 
     /// Whether `at` is in the value of the Kotlin variable `l`, where its name is not known yet
@@ -945,7 +937,7 @@ impl FileInfo {
                     None => return false,
                 },
                 "class" | "object" | "interface" => return true,
-                ":" | "," | "." | "<" | ">" | "?" | "by" | "where" => {}
+                ":" | "," | "." | "<" | ">" | "?" | "*" | "by" | "where" => {}
                 _ if self.ident(k) => {}
                 _ => return false,
             }
@@ -6539,7 +6531,7 @@ fun twice(act: (Int) -> Int) {
         assert_eq!(line("twin", 3), 7, "a reference");
         assert_eq!(line("box", 6), 6, "a variable is not known in its own value");
         assert_eq!(line("box", 7), 11, "the variable");
-        assert_eq!(line("box", 8), 6, "a call means the function");
+        assert_eq!(line("box", 8), 11, "a visible variable is meant, as on master");
         assert_eq!(line("run", 2), 0, "a member of the object, not a local function");
         assert_eq!(line("step", 1), 0, "the same at its own name");
         assert_eq!(line("box", 10), 20, "a parameter that is a function");
@@ -6631,7 +6623,7 @@ class Page(val n: Int)
         assert_eq!(line("n", 5), 22, "the next line starts with ++");
         assert_eq!(line("tap", 3), 31, "the parameter, in the value of the new one");
         assert_eq!(line("tap", 4), 32, "the nearest variable, also when its type is not known");
-        assert_eq!(line("page", 4), 34, "a variable with a type that is no function");
+        assert_eq!(line("page", 4), 35, "also when its type is no function");
         assert_eq!(line("id", 2), 44, "its value ends at the ++");
         assert_eq!(line("low", 2), 46, "also before a `(`");
         assert_ne!(line("grab", 1), 41, "a member of a class with `where`");
@@ -6666,6 +6658,20 @@ class Page(val n: Int)
             assert_eq!(at("y", 4), Res::Local(text.find("val y").unwrap() + 4), "after `;`");
             assert_eq!(at("x", 4), Res::Local(text.find("val x").unwrap() + 4));
             assert_eq!(at("z", 2), Res::Local(text.find("z in").unwrap()));
+        }
+        {
+            // the parameters of a `= value` body, `vararg`, an object with `<*>`
+            let text = "package a\nfun outer(count: Int) {\n    fun apply(t: (Int) -> Int, count: Int) =\n        t(count)\n    println(count)\n    fun note(tag: Int, vararg m: Int) = tag\n    note()\n    note(1, 2)\n    val obj = object : Base<List<*>>() {\n        fun inspect() = 1\n    }\n}\nopen class Base<T>\n";
+            let (i, t) = project(&[("/p/X.kt", text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/X.kt")).unwrap();
+            let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
+            let decl = |s: &str| Res::Local(text.find(s).unwrap());
+            assert_eq!(at("count", 3), decl("count: Int) ="), "in the value");
+            assert_eq!(at("count", 4), decl("count: Int) {"), "after the value");
+            assert_ne!(at("note", 2), decl("note("), "the tag is needed");
+            assert_eq!(at("note", 3), decl("note("));
+            assert!(!matches!(at("inspect", 1), Res::Local(_)), "a member of the object");
         }
         // Find usages of the local function: the calls in its scope, not `far`
         let at = crate::refactor::occurrences(src, "log")[1].start;
