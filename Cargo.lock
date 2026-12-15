@@ -871,6 +871,7 @@ dependencies = [
  "roxmltree",
  "serde_json",
  "unicode-general-category",
+ "unicode-script",
  "zip",
 ]
 

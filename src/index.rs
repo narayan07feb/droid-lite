@@ -7,6 +7,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use unicode_script::{Script, UnicodeScript};
 
 #[derive(Default)]
 pub struct Index {
@@ -1128,7 +1129,11 @@ fn rank<T>(
     }
     // no typed query is that long; it keeps nucleo's u16 score of a word from overflowing
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
-    let mut pattern = Pattern::parse(query, case, Normalization::Smart);
+    // shortcut: the piece rule reads ASCII only, so a capital outside ASCII keeps the old case
+    // rule (`КТ`: not `контакт`); a Unicode piece rule would take it off
+    let unicode_capital = !query.is_ascii() && query.chars().any(char::is_uppercase);
+    let case_of_words = if unicode_capital { CaseMatching::Smart } else { case };
+    let mut pattern = Pattern::parse(query, case_of_words, Normalization::Smart);
     // nucleo's `'` search in any case misses `x12A` for `'12a` (docs/known-search-issues.md): a
     // name the old case rule finds stays found, and one a `!` word hid stays hidden (`x !12A`)
     let smart = (matches!(case, CaseMatching::Ignore) && query.contains(['\'', '!']))
@@ -1158,16 +1163,20 @@ fn rank<T>(
         && short
         && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     // past that IntelliJ asks for the query's letters together, in any case (`matchBySubstring`)
-    let together = (goto && !syntax && !short).then(|| core.replace(' ', "").to_lowercase());
+    // (each character on its own, as IntelliJ: a final `Σ` stays `σ`; spaces and `*` skipped)
+    let fold = |s: &str| {
+        let kept = s.chars().filter(|c| !matches!(c, ' ' | '*'));
+        kept.flat_map(char::to_lowercase).collect::<String>()
+    };
+    let together = (goto && !syntax && !short).then(|| fold(core));
     // IntelliJ: a space at the end asks the match to end the name, unless a capital or a digit
     // comes before it (`Collections `: not `CollectionSplitter`).
     // shortcut: only the last letter is checked, and any space in the name lets it through
     let end = core
         .chars()
         .next_back()
-        // (`is_numeric` takes more than Kotlin's `isDigit`: it only lets more names through)
-        .filter(|c| {
-            goto && !syntax && short && query.ends_with(' ') && !c.is_uppercase() && !c.is_numeric()
+        .filter(|&c| {
+            goto && !syntax && short && query.ends_with(' ') && !c.is_uppercase() && !digit(c)
         });
     // as IntelliJ: a capital only at the start does not make a query mixed (`Of`: `Open file`)
     // IntelliJ keeps the query's letters in order across spaces (`Main Activity`: not
@@ -1192,7 +1201,7 @@ fn rank<T>(
             if ordered && !in_order(query, k) {
                 return None;
             }
-            if together.as_ref().is_some_and(|q| !k.to_lowercase().contains(q.as_str())) {
+            if together.as_ref().is_some_and(|q| !fold(k).contains(q.as_str())) {
                 return None;
             }
             let s = match pattern.score(Utf32Str::new(k, &mut buf), &mut matcher) {
@@ -1263,14 +1272,34 @@ fn word_start(name: &str, i: usize) -> bool {
         let lower_next = next.next().is_some_and(char::is_lowercase);
         return !prev.is_some_and(char::is_uppercase) || lower_next;
     }
-    c.is_ascii_digit() || (letter(c) && !prev.is_some_and(letter))
+    if digit(c) {
+        return true;
+    }
+    if !is_letter(c) {
+        return false;
+    }
+    let Some(p) = prev else { return true };
+    let (a, b) = (c.script(), p.script());
+    let kana = |s| matches!(s, Script::Katakana | Script::Hiragana);
+    // IntelliJ `isKanaBreak`: kana next to another script starts a word (`カナfile`: `f`).
+    // (IntelliJ's ideograph rule is left out: the piece rule reads ASCII queries only)
+    !letter(p) || a != b && (kana(a) || kana(b)) && a != Script::Common && b != Script::Common
 }
 
-/// IntelliJ's `isLetterOrDigit`: a vowel sign or another mark is none (`हिंदीfile`: `f` starts
-/// a word). shortcut: digits outside ASCII count as no letter.
+/// IntelliJ's `isLetter` (Unicode letter categories: a vowel sign or another mark is none,
+/// `हिंदीfile`: `f` starts a word).
+fn is_letter(c: char) -> bool {
+    unicode_general_category::get_general_category(c).abbreviation().starts_with('L')
+}
+
+/// Kotlin's `isDigit` (decimal digits of any script, not `²`).
+fn digit(c: char) -> bool {
+    c.is_ascii_digit() || unicode_general_category::get_general_category(c).abbreviation() == "Nd"
+}
+
+/// IntelliJ's `isLetterOrDigit`.
 fn letter(c: char) -> bool {
-    let category = unicode_general_category::get_general_category(c);
-    c.is_ascii_digit() || category.abbreviation().starts_with('L')
+    is_letter(c) || digit(c)
 }
 
 /// Android Studio's piece rule (IntelliJ `MinusculeMatcherImpl`): the query is cut into pieces,
@@ -1623,6 +1652,21 @@ mod tests {
         assert_eq!(all.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [&names[0]]);
         // a vowel sign is no letter: the letter after it starts a word
         assert_eq!(found("Mf", &["My\u{939}\u{93f}\u{902}\u{926}\u{940}file.kt"]).len(), 1);
+        // past 100 spaces in the name are skipped, and each letter is folded on its own
+        let q = format!("A b{}", "c".repeat(100));
+        let names = [format!("a b{}.pdf", "c".repeat(100))];
+        assert_eq!(rank_by(&q, names.iter(), |n| n, 10).len(), 1);
+        let q = format!("{}\u{3a3}", "\u{391}".repeat(100));
+        let names = [format!("{q}\u{391}.pdf")];
+        assert_eq!(rank_by(&q, names.iter(), |n| n, 10).len(), 1);
+        // IntelliJ word starts: after kana, not after a digit of any script
+        assert_eq!(found("Mf", &["My\u{30ab}\u{30ca}file.kt"]).len(), 1);
+        assert!(found("FB", &["Foo\u{662}bar.kt"]).is_empty());
+        // only a decimal digit lets the name go on past a space at the end (`²` does not)
+        assert!(found("M\u{b2} ", &["m\u{b2}Calculator.kt"]).is_empty());
+        // a capital outside ASCII keeps the old case rule (the piece rule reads ASCII only)
+        let contact = "\u{43a}\u{43e}\u{43d}\u{442}\u{430}\u{43a}\u{442}.kt";
+        assert!(found("\u{41a}\u{422}", &[contact]).is_empty());
         // 99 letters and a space are past IntelliJ's 100 (with its `*`): no space rule at the end
         let (q, n) = (format!("{}c ", "Ab".repeat(49)), format!("{}c.java", "Ab".repeat(49)));
         assert_eq!(rank_by(&q, [n.as_str()].iter(), |n| n, 10).len(), 1);
