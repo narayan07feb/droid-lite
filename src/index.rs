@@ -1313,8 +1313,7 @@ mod tests {
         // written as the query is, before a full name in another case
         assert_eq!(found("deck", &["Deck", "deck_tray"]), ["deck_tray", "Deck"]);
         // a capital asks for a word start: camel humps before a name that only has the letters
-        let files = ["trsync.txt", "TrackSwitch.kt"];
-        assert_eq!(found("TrS", &files), [files[1], files[0]]);
+        assert_eq!(found("TS", &["tsmap.txt", "TileStack.kt"]), ["TileStack.kt", "tsmap.txt"]);
         assert_eq!(found("cDeck", &["Cdeck", "CardDeck"]), ["CardDeck", "Cdeck"]);
         // the hump is looked for from the left, past a lowercase letter of the same name
         assert_eq!(found("tSwitch", &["Tswitchy", "trackSwitch"]), ["trackSwitch", "Tswitchy"]);
