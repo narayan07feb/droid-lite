@@ -1490,9 +1490,8 @@ mod tests {
         // at the end, also before a space, it asks for nothing more (no end space rule)
         assert_eq!(found("Deck*", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
         assert_eq!(found("deck* ", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
-        // the star Go to puts first keeps the piece rule: a capital starts a word (not inside a run
-        // of capitals)
-        assert_eq!(found("*TS", &["TRACKSWITCH", "TileStack"]), ["TileStack"]);
+        // the star Go to puts first is no space: the query keeps the any case rule of one word
+        assert_eq!(found("*Deck", &names), ["Deck", "DeckBuilder", "deck_view.xml"]);
         // only stars: every name, as an empty query
         assert_eq!(found("**", &names).len(), 4);
         // a capital after a star still asks for that capital (IntelliJ: `*get*A` not `getClass`)
