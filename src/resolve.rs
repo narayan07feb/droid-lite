@@ -6661,18 +6661,20 @@ class Page(val n: Int)
                 assert_eq!(r.resolve(&f, o.start), Res::Local(decl), "after `{v}`");
             }
         }
-        // in the value: the brackets opened on its line, up to `;`
-        let text = "package a\nfun g(x: Int, y: Int) {\n    val x = listOf(\n        x,\n    ); val y = y; y.go()\n    for (z in listOf(x)) z.go()\n}\n";
-        let (i, t) = project(&[("/p/W.kt", text)]);
-        let r = Resolver::new(&i, &t);
-        let f = r.file(Path::new("/p/W.kt")).unwrap();
-        let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
-        let param = |name: &str| Res::Local(text.find(&format!("{name}: Int")).unwrap());
-        assert_eq!(at("x", 3), param("x"), "on the next line, in brackets of the value");
-        assert_eq!(at("y", 3), param("y"));
-        assert_eq!(at("y", 4), Res::Local(text.find("val y").unwrap() + 4), "after `;`");
-        assert_eq!(at("x", 4), Res::Local(text.find("val x").unwrap() + 4));
-        assert_eq!(at("z", 2), Res::Local(text.find("z in").unwrap()));
+        {
+            // in the value: the brackets opened on its line, up to `;`
+            let text = "package a\nfun g(x: Int, y: Int) {\n    val x = listOf(\n        x,\n    ); val y = y; y.go()\n    for (z in listOf(x)) z.go()\n}\n";
+            let (i, t) = project(&[("/p/W.kt", text)]);
+            let r = Resolver::new(&i, &t);
+            let f = r.file(Path::new("/p/W.kt")).unwrap();
+            let at = |name: &str, n: usize| r.resolve(&f, crate::refactor::occurrences(text, name)[n - 1].start);
+            let param = |name: &str| Res::Local(text.find(&format!("{name}: Int")).unwrap());
+            assert_eq!(at("x", 3), param("x"), "on the next line, in brackets of the value");
+            assert_eq!(at("y", 3), param("y"));
+            assert_eq!(at("y", 4), Res::Local(text.find("val y").unwrap() + 4), "after `;`");
+            assert_eq!(at("x", 4), Res::Local(text.find("val x").unwrap() + 4));
+            assert_eq!(at("z", 2), Res::Local(text.find("z in").unwrap()));
+        }
         // Find usages of the local function: the calls in its scope, not `far`
         let at = crate::refactor::occurrences(src, "log")[1].start;
         let here: DeclRef = (PathBuf::from("/p/A.kt"), at);
