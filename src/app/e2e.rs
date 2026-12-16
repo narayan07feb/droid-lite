@@ -2943,17 +2943,18 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
         repeat: false,
         physical_key: None,
     };
-    let frame = |h: &mut Harness<'static, App>, keys: [(Modifiers, Key); 2]| {
-        h.input_mut().events.extend(keys.map(|(m, k)| press(m, k)));
+    let frame = |h: &mut Harness<'static, App>, events: Vec<Event>| {
+        h.input_mut().events.extend(events);
         steps(h, 3);
     };
-    let back = (Modifiers::NONE, Key::Backspace);
-    let class = (Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    let back = press(Modifiers::NONE, Key::Backspace);
+    let class = press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    let symbol = press(Modifiers::COMMAND | Modifiers::ALT, Key::O);
     // Backspace, then the shortcut: Backspace ends the automatic switch, the shortcut turns it on
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
-    frame(&mut h, [back, class]);
+    frame(&mut h, vec![back.clone(), class.clone()]);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
@@ -2961,15 +2962,34 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
-    frame(&mut h, [class, back]);
+    frame(&mut h, vec![class.clone(), back.clone()]);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(!wide(&h), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a second press and a switch in one frame: the press counts, so nothing turns on by itself
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    frame(&mut h, [class, (Modifiers::COMMAND | Modifiers::ALT, Key::O)]);
+    frame(&mut h, vec![class.clone(), symbol.clone()]);
     type_text(&mut h, "CoreBu");
     assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // edits on both sides of a press: Backspace ends the automatic switch, the press turns it on,
+    // the text after it keeps it so
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "CoreBu");
+    assert!(wide(&h));
+    frame(&mut h, vec![back.clone(), symbol.clone(), Event::Text("ut".into())]);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "CoreBut");
+    assert!(wide(&h) && names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Backspace, a press and a switch in one frame: the press is kept for Class
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "ModifierX");
+    assert!(wide(&h));
+    frame(&mut h, vec![back, class, symbol]);
+    assert!(!wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Modifier");
+    assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a visit to Search Everywhere that changes nothing keeps the other windows' choices
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);

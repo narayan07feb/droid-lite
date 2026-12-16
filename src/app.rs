@@ -408,7 +408,7 @@ impl Search {
 /// Everywhere: off when the window opens, so only project items are listed. A query that finds
 /// nothing in the project turns it on by itself, until the query no longer holds that text; the
 /// same shortcut again turns it on or off by hand, and then it stays as set.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Wide {
     on: bool,
     /// The query that found nothing in the project: why it is on.
@@ -443,12 +443,13 @@ impl Wide {
         }
     }
 
-    /// Before a search of `q`: an automatic switch ends once the query no longer holds the text
-    /// that found nothing (more than one UTF-16 unit, as Java counts); then a second press of the
-    /// shortcut turns it on or off by hand.
-    fn settle(&mut self, kind: SearchKind, q: &str) {
-        if q != self.last
-            && !self.by_hand
+    /// Before a search of a changed `q`: an automatic switch ends once the query no longer holds
+    /// the text that found nothing (more than one UTF-16 unit, as Java counts).
+    fn text(&mut self, kind: SearchKind, q: &str) {
+        if q == self.last {
+            return;
+        }
+        if !self.by_hand
             && let Some(nf) = &self.not_found
             && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
         {
@@ -456,6 +457,10 @@ impl Wide {
             self.not_found = None;
         }
         self.last = q.to_string();
+    }
+
+    /// A second press of the shortcut, after the edits before it: on or off by hand.
+    fn press(&mut self, kind: SearchKind) {
         if std::mem::take(&mut self.toggle) {
             self.set(kind, !self.on);
             self.not_found = None;
@@ -719,8 +724,8 @@ pub struct App {
     selected_composable: Option<String>,
     textures: HashMap<PathBuf, (SystemTime, egui::TextureHandle)>,
     shift_down: bool,
-    /// The shortcut being run came after an edit of the search text in this frame.
-    edit_first: bool,
+    /// The input after a Go to press in its open window: it runs next frame, after the press.
+    carry: Vec<egui::Event>,
     /// A diff jump to another file, waiting for that file's compare.
     land_jump: Option<diff_view::Land>,
     /// The Next / Previous change shortcuts as text, for the keymap they were made for.
@@ -913,7 +918,7 @@ impl App {
             selected_composable: None,
             textures: HashMap::new(),
             shift_down: false,
-            edit_first: false,
+            carry: Vec::new(),
             land_jump: None,
             jump_keys: None,
             last_shift: None,
@@ -2553,28 +2558,37 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        for (action, chord) in keymap::bindings(self.keymap) {
-            let edit_first = ctx.input(|i| {
-                use egui::{Event, Key};
-                let edit = i.events.iter().position(|e| match e {
-                    Event::Text(_) | Event::Paste(_) | Event::Cut => true,
-                    Event::Key { key, pressed, .. } => {
-                        *pressed && matches!(key, Key::Backspace | Key::Delete)
-                    }
+        if !self.carry.is_empty() {
+            let c = std::mem::take(&mut self.carry);
+            ctx.input_mut(|i| i.events.splice(0..0, c));
+        }
+        // a Go to press in its open window ends this frame's input, as Android Studio takes the
+        // keys one by one: the edits before it are searched first, the keys after it next frame
+        if self.search.as_ref().is_some_and(|s| Wide::tab(s.kind).is_some()) {
+            let goto: Vec<_> = keymap::bindings(self.keymap)
+                .into_iter()
+                .filter(|(a, _)| {
+                    use Action::*;
+                    matches!(a, GotoClass | GotoFile | GotoSymbol | Everywhere)
+                })
+                .map(|(_, c)| c)
+                .collect();
+            self.carry = ctx.input_mut(|i| {
+                let at = i.events.iter().position(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => goto
+                        .iter()
+                        .any(|c| c.logical_key == *key && modifiers.matches_logically(c.modifiers)),
                     _ => false,
                 });
-                let key = i.events.iter().position(|e| match e {
-                    Event::Key { key, pressed: true, modifiers, .. } => {
-                        *key == chord.logical_key && modifiers.matches_logically(chord.modifiers)
-                    }
-                    _ => false,
-                });
-                matches!((edit, key), (Some(e), Some(k)) if e < k)
+                at.map(|at| i.events.split_off(at + 1)).unwrap_or_default()
             });
+            if !self.carry.is_empty() {
+                ctx.request_repaint();
+            }
+        }
+        for (action, chord) in keymap::bindings(self.keymap) {
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
-                self.edit_first = edit_first;
                 self.run(action, ctx);
-                self.edit_first = false;
             }
         }
         // Cmd+Shift+[ / ] may arrive as { / } (the shifted key): the same jumps
@@ -3113,11 +3127,6 @@ impl App {
     fn open_search(&mut self, kind: SearchKind) {
         if let Some(s) = self.search.as_mut().filter(|s| s.kind == kind && s.pinned.is_empty()) {
             s.wide.toggle = !s.wide.toggle;
-            // an edit before the press in this frame comes first; else the press counts now
-            if !self.edit_first {
-                s.wide.settle(kind, &s.query);
-                s.stale = true;
-            }
             return;
         }
         // as Android Studio's tabs of one window: each keeps its state once a choice was made by
@@ -3125,8 +3134,7 @@ impl App {
         let prev = self.search.as_ref().filter(|s| Wide::tab(s.kind).is_some());
         let wide = match (prev, Wide::tab(kind)) {
             (Some(s), Some(j)) => {
-                let mut w = s.wide.clone();
-                w.settle(s.kind, &s.query);
+                let w = &s.wide;
                 let mut wide = Wide {
                     on: w.tabs[j],
                     by_hand: w.by_hand,
@@ -3148,8 +3156,11 @@ impl App {
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
-        wide.settle(kind, q);
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
+        if libs {
+            wide.text(kind, q);
+        }
+        wide.press(kind);
         if !libs {
             return self.search_hits(kind, q, wide.on);
         }
