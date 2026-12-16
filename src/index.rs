@@ -1503,6 +1503,17 @@ mod tests {
         // with nucleo's own syntax a star query keeps its earlier meaning (`!test*`: no name with
         // the letters `test*` together, so `test.kt` stays)
         assert_eq!(found("!test*", &["test.kt"]), ["test.kt"]);
+        // each nucleo operator with a star keeps the earlier meaning: the star is a letter, so no
+        // name has it (and `!` hides none)
+        for q in ["^De*", "De*$", "'De*", "De\\*", "^Deck*Builder", "Deck*Builder$"] {
+            assert!(found(q, &names).is_empty(), "{q}");
+        }
+        assert_eq!(found("!De*", &names).len(), 4);
+        // a query past the 1000 letter cut with a star: no fault
+        let huge = format!("*{}*b", "a".repeat(2100));
+        assert!(rank_by(&huge, names.iter(), |n| n, 10).is_empty());
+        // outside ASCII: the earlier search, letters in order (a digit outside ASCII too)
+        assert_eq!(found("De*\u{662}", &["Deck\u{662}", "Deck"]), ["Deck\u{662}"]);
         // IntelliJ's limit of 100 counts the stars: past it no end space rule
         let long = format!("***{} ", "a".repeat(98));
         let name = format!("{}.kt", "a".repeat(98));
