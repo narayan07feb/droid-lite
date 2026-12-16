@@ -1217,7 +1217,8 @@ pub fn rank_qualified<'a, T>(
         let whole = query.replace('*', "");
         let full = |i: &usize| {
             let (p, c, n, _) = &items[*i];
-            [*p, c.unwrap_or(""), *n].join(".")
+            let parts = [*p, c.unwrap_or(""), *n].into_iter().filter(|s| !s.is_empty());
+            parts.collect::<Vec<_>>().join(".")
         };
         let fit: Vec<usize> = (0..items.len()).filter(|i| in_order(&whole, &full(i))).collect();
         let by = |a: &usize, b: &usize| tie(&items[*a].3, &items[*b].3);
@@ -1230,10 +1231,15 @@ pub fn rank_qualified<'a, T>(
             }
         }
     }
-    // a `#` may be part of a name in backticks (`issue#123`): those name hits as before, first
+    // a `#` may be part of a name in backticks (`issue#123`): master's own hits for it, as they
+    // were, first
     if raw.contains('#') {
-        let named = pass(None, raw).into_iter().map(|(s, i)| (s + 2 * EXACT, i)).collect();
-        merge(&mut hits, named);
+        let by = |a: &usize, b: &usize| tie(&items[*a].3, &items[*b].3);
+        let named = rank(raw, CaseMatching::Ignore, 0..items.len(), |i| items[*i].2, limit, by);
+        let seen: HashSet<usize> = named.iter().map(|x| x.1).collect();
+        let rest = hits.into_iter().filter(|x| !seen.contains(&x.1));
+        let named = named.into_iter().map(|(s, i)| (s + 2 * EXACT, i));
+        hits = named.chain(rest).take(limit).collect();
     }
     let mut items: Vec<Option<T>> = items.into_iter().map(|x| Some(x.3)).collect();
     Some(hits.into_iter().filter_map(|(s, i)| Some((s, items[i].take()?))).collect())
@@ -1696,6 +1702,11 @@ mod tests {
         let mut runs: Vec<D> = (0..60).map(goo).collect();
         runs.push(("demo", None, "Goo#run"));
         assert!(names("Goo#run", &runs).contains(&"demo.Goo#run".to_string()));
+        assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
+        let issue = |i| (&*format!("p{i}").leak(), None, "issue#123");
+        let mut issues: Vec<D> = vec![("a.very.long.package", None, "issue#123")];
+        issues.extend((0..60).map(issue));
+        assert_eq!(names("issue#123", &issues)[0], "a.very.long.package.issue#123");
         // every star is tried
         let deep = [("com.app.data.user.profile.image.cache.disk.entry.store", None, "Main")];
         let q = "com.app*data*user*profile*image*cache*disk*entry*store*Main";
