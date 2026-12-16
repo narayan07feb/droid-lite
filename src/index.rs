@@ -1135,14 +1135,17 @@ pub fn rank_paths<'a, T>(
     // as IntelliJ: a path ending in `/` names a folder, no file; `.` parts go and `..` takes
     // the part before it (`a/./b`, `a/../b`), empty parts go (`/a`, `a//b`)
     let folder = query.ends_with('/');
+    // (a last `.` is the name: `foo/.` lists foo's files with a dot)
+    let (folders, name) = query.rsplit_once('/').unwrap_or(("", query));
     let mut parts: Vec<&str> = Vec::new();
-    for s in query.split('/') {
+    for s in folders.split('/') {
         match s {
             "" | "." => {}
             ".." => _ = parts.pop(),
             s => parts.push(s),
         }
     }
+    parts.push(name);
     let q = parts.join("/");
     let q = q.as_str();
     if q.is_empty() || folder {
@@ -1575,6 +1578,7 @@ mod tests {
         assert_eq!(paths("./ui/Main", &ui), ["ui/MainActivity.kt"]);
         assert!(paths("/", &ui).is_empty() && paths("./", &ui).is_empty());
         assert_eq!(paths("ui/./Main", &ui), ["ui/MainActivity.kt"]);
+        assert_eq!(paths("ui/.", &ui), ["ui/MainActivity.kt"]);
         // a star or a space in the folder part, two slashes, past the 1000 letter cut: no fault
         assert_eq!(paths("u*/Main", &ui), ["ui/MainActivity.kt"]);
         assert_eq!(paths("ui /Main", &ui), ["ui/MainActivity.kt"]);
