@@ -1114,6 +1114,67 @@ pub fn describe(f: &FileSyms, d: &Decl) -> String {
     s
 }
 
+/// Splits a line and column off the end of a Go to query, as Android Studio's
+/// `(.+?)(?::|@|,| |#|#L|\?l=| on line | at line |:line |:?\(|:?\[)(\d+)?(?:\W(\d+)?)?[)\]]?`:
+/// `Main.kt:12`, `Main:12:5`, `Main(12)`, `Main#L12`. Gives the name and the two numbers (None
+/// when absent or over `i32`), or None when the whole query does not have that shape.
+fn line_split(q: &str) -> Option<(&str, Option<i32>, Option<i32>)> {
+    const SEPS: [&str; 14] = [
+        ":", "@", ",", " ", "#", "#L", "?l=", " on line ", " at line ", ":line ", ":(", "(", ":[",
+        "[",
+    ];
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let end = |s: &str| matches!(s, "" | ")" | "]");
+    for (i, ch) in q.char_indices() {
+        // the shortest name first, each separator in the pattern's order
+        for sep in SEPS.iter().filter(|_| i > 0) {
+            let Some(t) = q[i..].strip_prefix(sep) else {
+                continue;
+            };
+            let (line, t) = t.split_at(digits(t));
+            if end(t) {
+                return Some((&q[..i], line.parse().ok(), None));
+            }
+            // Java's `\W` is any character but an ASCII letter, digit or `_`
+            let Some(c) = t.chars().next().filter(|c| !c.is_ascii_alphanumeric() && *c != '_') else {
+                continue;
+            };
+            let (col, t) = t[c.len_utf8()..].split_at(digits(&t[c.len_utf8()..]));
+            if end(t) {
+                return Some((&q[..i], line.parse().ok(), col.parse().ok()));
+            }
+        }
+        // Java's `.` stops at a line break, so the name never holds one
+        if matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            return None;
+        }
+    }
+    None
+}
+
+/// The name Go to searches for, as Android Studio's `ChooseByNamePopup.getTransformedPattern`:
+/// the query without a line and column at its end, with its trailing space kept. `class` is
+/// Some(true) for classes, Some(false) for symbols and None for files; a class or symbol query
+/// with `#` or `$` keeps its text (Android Studio reads those as a member or an inner class).
+pub fn goto_name(q: &str, class: Option<bool>) -> String {
+    match line_split(q) {
+        Some((name, ..)) if class.is_none() || !q.contains(['#', '$']) => {
+            name.to_string() + if q.ends_with(' ') { " " } else { "" }
+        }
+        _ => q.to_string(),
+    }
+}
+
+/// The 1-based line and column the picked Go to hit opens at, from the same query, as Android
+/// Studio's `SearchEverywhereNavigationHandler`: a column alone opens line 1, a line alone column
+/// 1, and a 0 is no number. None when the query names neither.
+pub fn goto_line(q: &str) -> Option<(usize, usize)> {
+    let (_, line, col) = line_split(q)?;
+    let [line, col] = [line, col].map(|n| n.filter(|&n| n > 0).map(|n| n as usize));
+    line.or(col)?;
+    Some((line.unwrap_or(1), col.unwrap_or(1)))
+}
+
 /// Fuzzy-ranks `items` by `key` and keeps the best `limit`, without allocating per item, in any
 /// letter case (as Android Studio's Go to dialogs: `mAct` finds `MainActivity`). An exact match,
 /// then a prefix, scores higher, the one written as the query is first; shorter names win ties,
@@ -1628,6 +1689,137 @@ mod intellij_cases;
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn go_to_reads_a_line_after_the_name_as_android_studio() {
+        // each row: the query, then Android Studio's name, line and column (from its pattern run
+        // by Python's `re` in ASCII mode, as Java runs it)
+        type Split<'a> = Option<(&'a str, Option<i32>, Option<i32>)>;
+        let rows: &[(&str, Split)] = &[
+            ("Main:12", Some(("Main", Some(12), None))),
+            ("Main:12:5", Some(("Main", Some(12), Some(5)))),
+            ("Main:", Some(("Main", None, None))),
+            ("Main:0", Some(("Main", Some(0), None))),
+            ("Main::5", Some(("Main", None, Some(5)))),
+            ("Main:0:5", Some(("Main", Some(0), Some(5)))),
+            (":12", None),
+            ("Main:12a", None),
+            ("a:1:2:3", Some(("a:1", Some(2), Some(3)))),
+            ("Main.kt:3", Some(("Main.kt", Some(3), None))),
+            ("ui/Main.kt:3", Some(("ui/Main.kt", Some(3), None))),
+            ("foo.Bar:7", Some(("foo.Bar", Some(7), None))),
+            ("Main 12", Some(("Main", Some(12), None))),
+            ("Main,12", Some(("Main", Some(12), None))),
+            ("Main@12", Some(("Main", Some(12), None))),
+            ("Main#12", Some(("Main", Some(12), None))),
+            ("Main#L12", Some(("Main", Some(12), None))),
+            ("Main?l=12", Some(("Main", Some(12), None))),
+            ("Main on line 12", Some(("Main", Some(12), None))),
+            ("Main at line 12", Some(("Main", Some(12), None))),
+            ("Main:line 12", Some(("Main", Some(12), None))),
+            ("Main(12)", Some(("Main", Some(12), None))),
+            ("Main:(12)", Some(("Main", None, Some(12)))),
+            ("Main[12]", Some(("Main", Some(12), None))),
+            ("Main:[12:4]", Some(("Main", Some(12), Some(4)))),
+            ("Main(12", Some(("Main", Some(12), None))),
+            ("run(", Some(("run", None, None))),
+            ("run()", Some(("run", None, None))),
+            ("foo bar", None),
+            ("foo bar 12", Some(("foo bar", Some(12), None))),
+            ("Main ", Some(("Main", None, None))),
+            ("Main:12 ", Some(("Main", Some(12), None))),
+            ("Main:99999999999", Some(("Main", None, None))),
+            ("Main:99999999999:5", Some(("Main", None, Some(5)))),
+            ("Main:2147483647", Some(("Main", Some(2147483647), None))),
+            ("Main:2147483648", Some(("Main", None, None))),
+            ("Maîn:3", Some(("Maîn", Some(3), None))),
+            ("Main:é", Some(("Main", None, None))),
+            ("Main:3é4", Some(("Main", Some(3), Some(4)))),
+            ("Main:3:4)", Some(("Main", Some(3), Some(4)))),
+            ("Main:3))", Some(("Main", Some(3), None))),
+            ("Main:3)]", Some(("Main", Some(3), None))),
+            ("Main:12\n", Some(("Main", Some(12), None))),
+            ("a\nb:3", None),
+            ("Goo*zzz:4", Some(("Goo*zzz", Some(4), None))),
+            ("^Main:3", Some(("^Main", Some(3), None))),
+            ("Main$:3", Some(("Main$", Some(3), None))),
+            ("issue#123", Some(("issue", Some(123), None))),
+            ("Foo#bar", None),
+            ("Foo#bar:3", Some(("Foo#bar", Some(3), None))),
+            ("Main_:12", Some(("Main_", Some(12), None))),
+            ("Main:_12", None),
+            ("Main:12_", None),
+            ("x:1", Some(("x", Some(1), None))),
+        ];
+        for (q, want) in rows {
+            assert_eq!(line_split(q), *want, "{q:?}");
+        }
+        // a long query: no slow scan, the same answer
+        let long = "Ab".repeat(1500) + ":12:5";
+        assert_eq!(line_split(&long), Some((&long[..3000], Some(12), Some(5))));
+        let colons = ":".repeat(3000);
+        assert_eq!(line_split(&colons), Some((&colons[..2998], None, None)));
+        let spaced = "x ".repeat(1500);
+        assert_eq!(line_split(&spaced), Some((&spaced[..2999], None, None)));
+
+        // the name searched for keeps a trailing space; a class or symbol with `#` or `$` keeps
+        // its text, a file does not
+        for (q, class, want) in [
+            ("Main:12", None, "Main"),
+            ("Main:12", Some(true), "Main"),
+            ("Main:12:5", Some(false), "Main"),
+            ("Main:12 ", None, "Main "),
+            ("Main ", Some(true), "Main "),
+            ("foo bar", None, "foo bar"),
+            ("foo bar 12", Some(false), "foo bar"),
+            ("run(", Some(false), "run"),
+            ("ui/Main.kt:3", None, "ui/Main.kt"),
+            ("foo.Bar:7", Some(true), "foo.Bar"),
+            ("issue#123", Some(false), "issue#123"),
+            ("issue#123", Some(true), "issue#123"),
+            ("issue#123", None, "issue"),
+            ("Foo$1:3", Some(true), "Foo$1:3"),
+            ("Foo$1:3", None, "Foo$1"),
+            ("Main:12a", None, "Main:12a"),
+            ("", None, ""),
+            // a space, `,` or a symbol after the name fits the pattern too, as in Android Studio
+            ("Api 26", Some(false), "Api"),
+            ("Main,12", Some(true), "Main"),
+            ("foo !", None, "foo"),
+            ("foo.Goo* *", Some(true), "foo.Goo*"),
+            ("foo.Goo*  ", Some(true), "foo.Goo* "),
+            ("!foo:3", None, "!foo"),
+            ("'foo:3", Some(true), "'foo"),
+            ("foo 'bar", None, "foo 'bar"),
+            ("foo !bar", Some(false), "foo !bar"),
+            ("foo\\:3", None, "foo\\"),
+            ("foo \\x", None, "foo \\x"),
+            ("ab$ 3", None, "ab$"),
+            ("ab$ 3", Some(true), "ab$ 3"),
+            ("^ab$", Some(false), "^ab$"),
+        ] {
+            assert_eq!(goto_name(q, class), want, "{q:?} {class:?}");
+        }
+
+        // the 1-based line and column the hit opens at: a 0 or a number over `i32` is none
+        for (q, want) in [
+            ("Main:12", Some((12, 1))),
+            ("Main:12:5", Some((12, 5))),
+            ("Main::5", Some((1, 5))),
+            ("Main:0:5", Some((1, 5))),
+            ("Main:12:0", Some((12, 1))),
+            ("Main:0", None),
+            ("Main:", None),
+            ("Main", None),
+            ("foo bar", None),
+            ("Main:99999999999", None),
+            ("Main:99999999999:5", Some((1, 5))),
+            ("issue#123", Some((123, 1))),
+            ("Main(12)", Some((12, 1))),
+        ] {
+            assert_eq!(goto_line(q), want, "{q:?}");
+        }
+    }
 
     #[test]
     fn a_word_start_next_to_a_letter_outside_ascii_follows_the_same_rule() {

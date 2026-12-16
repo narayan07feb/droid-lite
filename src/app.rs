@@ -3013,6 +3013,15 @@ impl App {
                 }
             } else {
                 self.open_file(&p, Some(o));
+                // `Main.kt:12`: the hit opens at that line, as in Android Studio
+                if matches!(
+                    s.kind,
+                    SearchKind::Class | SearchKind::Symbol | SearchKind::File | SearchKind::Everywhere
+                ) && let Some((line, col)) = index::goto_line(&s.query)
+                    && let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.path == p)
+                {
+                    t.goto = edit::line_offset(&t.text, &format!("{line}:{col}"));
+                }
             }
             return;
         }
@@ -3074,6 +3083,7 @@ impl App {
         };
         match kind {
             SearchKind::Class => {
+                let q = &index::goto_name(q, Some(true));
                 let mut v = self.index.read().search_qualified(q, true, 60);
                 v.extend(self.lib_hits(q, true, true, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
@@ -3081,19 +3091,26 @@ impl App {
                 v
             }
             SearchKind::Symbol => {
+                let q = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search_qualified(q, false, 60);
                 v.extend(self.lib_hits(q, false, true, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
             }
-            SearchKind::File => files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), 60),
+            SearchKind::File => files(
+                &index::goto_name(q, None),
+                &mut self.project.iter().flat_map(|p| p.files.iter()),
+                60,
+            ),
             SearchKind::Recent => files(q, &mut self.recent.iter(), 60),
             SearchKind::Everywhere => {
-                let mut v = self.index.read().search(q, false, 30);
-                v.extend(self.lib_hits(q, false, false, 10));
+                // each part reads the query as its own Go to does
+                let sym = &index::goto_name(q, Some(false));
+                let mut v = self.index.read().search(sym, false, 30);
+                v.extend(self.lib_hits(sym, false, false, 10));
                 v.extend(files(
-                    q,
+                    &index::goto_name(q, None),
                     &mut self.project.iter().flat_map(|p| p.files.iter()),
                     15,
                 ));
