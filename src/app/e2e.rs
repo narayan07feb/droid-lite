@@ -2221,6 +2221,20 @@ fn e2e_go_to_with_a_line_opens_the_hit_at_that_line() {
         &tab(&h).text[tab(&h).cursor..tab(&h).cursor + 14],
         "UserRepository"
     );
+    // ⌥⌘O: a symbol, then ⌘3 search everywhere, each at a line in another file
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "load(7)");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(tab(&h).path, f.path("app/src/main/java/com/demo/data/User.kt"));
+    assert_eq!(edit::line_offset(&tab(&h).text, "7:1"), Some(tab(&h).cursor));
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "UserCard.kt:2");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(
+        tab(&h).path,
+        f.path("app/src/main/java/com/demo/ui/UserCard.kt")
+    );
+    assert_eq!(edit::line_offset(&tab(&h).text, "2:1"), Some(tab(&h).cursor));
 }
 
 #[test]
