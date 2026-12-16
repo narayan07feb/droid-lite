@@ -1182,17 +1182,17 @@ pub fn rank_qualified<'a, T>(
             qual.unwrap_or("").to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
         let exact = qual.map(|q| format!(".{q}."));
         let typed = name.trim_end();
-        // each package and container once: (gap, length, the typed qualifier ends it, the text)
+        // each package and container once: (gap, length, the typed qualifier ends it)
         let mut fit = HashMap::new();
         let kept = items.iter().enumerate().filter_map(|(i, &(package, container, n, _))| {
-            let (gap, len, end, hay) = fit.entry((package, container)).or_insert_with(|| {
+            let (gap, len, end) = fit.entry((package, container)).or_insert_with(|| {
                 let mut hay = String::new();
                 for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
                     hay = hay + s + ".";
                 }
                 let end = exact.as_ref().is_some_and(|e| format!(".{hay}").ends_with(e));
                 let gap = if qual.is_some() { letters_gap(&letters, '.', &hay) } else { Some(0) };
-                (gap, hay.len(), end, hay)
+                (gap, hay.len(), end)
             });
             Some((!(*end && n == typed), (*gap)?, *len, n, i))
         });
@@ -1221,24 +1221,26 @@ pub fn rank_qualified<'a, T>(
             parts.collect::<Vec<_>>().join(".")
         };
         let fit: Vec<usize> = (0..items.len()).filter(|i| in_order(&whole, &full(i))).collect();
-        let by = |a: &usize, b: &usize| tie(&items[*a].3, &items[*b].3);
+        let by = |a: &(usize, &str), b: &(usize, &str)| tie(&items[a.0].3, &items[b.0].3);
         // (a run of stars is one)
         for (i, _) in name.match_indices('*').filter(|&(i, _)| !name[..i].ends_with('*')) {
             if !name[i + 1..].trim().is_empty() {
                 let after = &name[i + 1..];
-                let at = fit.iter().copied();
-                merge(&mut hits, rank(after, CaseMatching::Ignore, at, |i| items[*i].2, limit, by));
+                let at = fit.iter().map(|&i| (i, items[i].2));
+                let more = rank(after, CaseMatching::Ignore, at, |x| x.1, limit, by);
+                merge(&mut hits, more.into_iter().map(|(s, x)| (s, x.0)).collect());
             }
         }
     }
     // a `#` may be part of a name in backticks (`issue#123`): master's own hits for it, as they
     // were, first
     if raw.contains('#') {
-        let by = |a: &usize, b: &usize| tie(&items[*a].3, &items[*b].3);
-        let named = rank(raw, CaseMatching::Ignore, 0..items.len(), |i| items[*i].2, limit, by);
-        let seen: HashSet<usize> = named.iter().map(|x| x.1).collect();
+        let by = |a: &(usize, &str), b: &(usize, &str)| tie(&items[a.0].3, &items[b.0].3);
+        let all = items.iter().enumerate().map(|(i, x)| (i, x.2));
+        let named = rank(raw, CaseMatching::Ignore, all, |x| x.1, limit, by);
+        let seen: HashSet<usize> = named.iter().map(|x| x.1 .0).collect();
         let rest = hits.into_iter().filter(|x| !seen.contains(&x.1));
-        let named = named.into_iter().map(|(s, i)| (s + 2 * EXACT, i));
+        let named = named.into_iter().map(|(s, x)| (s + 2 * EXACT, x.0));
         hits = named.chain(rest).take(limit).collect();
     }
     let mut items: Vec<Option<T>> = items.into_iter().map(|x| Some(x.3)).collect();
@@ -1698,8 +1700,8 @@ mod tests {
         assert_eq!(names("foo.goo get*name", &get), ["foo.Goo.getName"]);
         // a name in backticks with a `#` is found as before, also past many exact ones
         assert_eq!(names("issue#123", &[("demo", None, "issue#123")]), ["demo.issue#123"]);
-        let goo = |i| (&*format!("p{i}").leak(), Some("Goo"), "run");
-        let mut runs: Vec<D> = (0..60).map(goo).collect();
+        let in_goo = |i| (&*format!("p{i}").leak(), Some("Goo"), "run");
+        let mut runs: Vec<D> = (0..60).map(in_goo).collect();
         runs.push(("demo", None, "Goo#run"));
         assert!(names("Goo#run", &runs).contains(&"demo.Goo#run".to_string()));
         assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
