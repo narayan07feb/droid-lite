@@ -1237,11 +1237,11 @@ pub fn rank_qualified<'a, T>(
         return None;
     }
     let items: Vec<_> = items.collect();
-    // one pass: `name` ranked among the items whose package and container match `qual` (none: all)
-    let pass = |qual: Option<&str>, name: &str| -> Vec<(u32, usize)> {
+    // `name` ranked among the items whose package and container match `qual`
+    let mut hits: Vec<(u32, usize)> = {
         let letters: Vec<char> =
-            qual.unwrap_or("").to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
-        let exact = qual.map(|q| format!(".{q}."));
+            qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
+        let exact = format!(".{qual}.");
         let typed = name.trim_end();
         // each package and container once: (gap, length, the typed qualifier ends it)
         let mut fit = HashMap::new();
@@ -1251,8 +1251,8 @@ pub fn rank_qualified<'a, T>(
                 for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
                     hay = hay + s + ".";
                 }
-                let end = exact.as_ref().is_some_and(|e| format!(".{hay}").ends_with(e));
-                let gap = if qual.is_some() { letters_gap(&letters, '.', &hay) } else { Some(0) };
+                let end = format!(".{hay}").ends_with(&exact);
+                let gap = letters_gap(&letters, '.', &hay);
                 (gap, hay.len(), end)
             });
             Some((!(*end && n == typed), (*gap)?, *len, n, i))
@@ -1265,13 +1265,6 @@ pub fn rank_qualified<'a, T>(
         // as IntelliJ's EXACT_MATCH_BONUS: an exact one stays in a list that joins other lists
         ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect()
     };
-    let merge = |hits: &mut Vec<(u32, usize)>, more: Vec<(u32, usize)>| {
-        let seen: HashSet<usize> = hits.iter().map(|x| x.1).collect();
-        hits.extend(more.into_iter().filter(|x| !seen.contains(&x.1)));
-        hits.sort_by_key(|x| std::cmp::Reverse(x.0));
-        hits.truncate(limit);
-    };
-    let mut hits = pass(Some(qual), name);
     // as IntelliJ: the part after a `*` in the name is a name too, among the items whose whole
     // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`).
     // The part after the last `*` is in each longer one, so it alone finds all they find
@@ -1293,7 +1286,10 @@ pub fn rank_qualified<'a, T>(
         let fit = (0..items.len()).filter(|i| in_order(&whole, &full(i))).map(|i| (i, items[i].2));
         let by = |a: &(usize, &str), b: &(usize, &str)| tie(&items[a.0].3, &items[b.0].3);
         let more = rank(after, CaseMatching::Ignore, fit, |x| x.1, limit, by);
-        merge(&mut hits, more.into_iter().map(|(s, x)| (s, x.0)).collect());
+        let seen: HashSet<usize> = hits.iter().map(|x| x.1).collect();
+        hits.extend(more.into_iter().map(|(s, x)| (s, x.0)).filter(|x| !seen.contains(&x.1)));
+        hits.sort_by_key(|x| std::cmp::Reverse(x.0));
+        hits.truncate(limit);
     }
     // a `#` may be part of a name in backticks (`issue#123`): master's own hits for it, as they
     // were, first
