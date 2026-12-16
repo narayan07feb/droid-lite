@@ -386,6 +386,34 @@ struct Search {
     /// For a picker (implementations, several declarations): the fixed list to filter, and its title.
     pinned: Vec<Hit>,
     title: Option<String>,
+    wide: Wide,
+}
+
+impl Search {
+    fn new(kind: SearchKind) -> Search {
+        Search {
+            kind,
+            query: String::new(),
+            hits: Vec::new(),
+            selected: 0,
+            stale: true,
+            pinned: Vec::new(),
+            title: None,
+            wide: Wide::default(),
+        }
+    }
+}
+
+/// Android Studio's "include non-project items" in Go to Class, Go to Symbol and Search
+/// Everywhere: off when the window opens, so only project items are listed. A query that finds
+/// nothing in the project turns it on by itself, until the query no longer holds that text; the
+/// same shortcut again turns it on or off by hand, and then it stays as set.
+#[derive(Default)]
+struct Wide {
+    on: bool,
+    /// The query that found nothing in the project: why it is on.
+    not_found: Option<String>,
+    by_hand: bool,
 }
 
 /// The usages dropdown: the name, where it opens, the selected row and the declaration to leave out.
@@ -930,13 +958,8 @@ impl App {
         }
         if let Ok(q) = std::env::var("DROID_LITE_SEARCH") {
             app.search = Some(Search {
-                kind: SearchKind::Class,
                 query: q,
-                hits: Vec::new(),
-                selected: 0,
-                stale: true,
-                pinned: Vec::new(),
-                title: None,
+                ..Search::new(SearchKind::Class)
             });
         }
         app
@@ -2490,17 +2513,6 @@ impl App {
                 self.jump_change(fwd);
             }
         }
-        let open = |kind| {
-            Some(Search {
-                kind,
-                query: String::new(),
-                hits: Vec::new(),
-                selected: 0,
-                stale: true,
-                pinned: Vec::new(),
-                title: None,
-            })
-        };
         // double Shift: two Shift presses within 400 ms with no other key between
         let (shift, other_key) = ctx.input(|i| {
             (
@@ -2518,7 +2530,7 @@ impl App {
                 .last_shift
                 .is_some_and(|t| t.elapsed().as_millis() < 400)
             {
-                self.search = open(SearchKind::Everywhere);
+                self.open_search(SearchKind::Everywhere);
                 self.last_shift = None;
             } else {
                 self.last_shift = Some(Instant::now());
@@ -2678,22 +2690,12 @@ impl App {
             return;
         }
         self.settle(true);
-        let open = |kind| {
-            Some(Search {
-                kind,
-                query: String::new(),
-                hits: Vec::new(),
-                selected: 0,
-                stale: true,
-                pinned: Vec::new(),
-                title: None,
-            })
-        };
+        let open = |kind| Some(Search::new(kind));
         match action {
-            Action::GotoClass => self.search = open(SearchKind::Class),
+            Action::GotoClass => self.open_search(SearchKind::Class),
             Action::GotoFile => self.search = open(SearchKind::File),
-            Action::GotoSymbol => self.search = open(SearchKind::Symbol),
-            Action::Everywhere => self.search = open(SearchKind::Everywhere),
+            Action::GotoSymbol => self.open_search(SearchKind::Symbol),
+            Action::Everywhere => self.open_search(SearchKind::Everywhere),
             Action::Recent => self.search = open(SearchKind::Recent),
             Action::Structure => self.search = open(SearchKind::Structure),
             Action::GotoLine => self.search = open(SearchKind::GotoLine),
@@ -2938,7 +2940,7 @@ impl App {
                     .map(|(score, h)| Hit { score, ..h.clone() })
                     .collect()
             } else {
-                self.search_hits(s.kind, &s.query)
+                self.goto_hits(s.kind, &s.query, &mut s.wide)
             };
             s.selected = 0;
             s.stale = false;
@@ -3030,7 +3032,44 @@ impl App {
         }
     }
 
-    fn search_hits(&self, kind: SearchKind, q: &str) -> Vec<Hit> {
+    /// Opens a Go to window; the same one again includes or leaves out the library items, as
+    /// Android Studio's second press of the shortcut.
+    fn open_search(&mut self, kind: SearchKind) {
+        match &mut self.search {
+            Some(s) if s.kind == kind && s.pinned.is_empty() => {
+                s.wide = Wide {
+                    on: !s.wide.on,
+                    not_found: None,
+                    by_hand: true,
+                };
+                s.stale = true;
+            }
+            _ => self.search = Some(Search::new(kind)),
+        }
+    }
+
+    /// The hits of a Go to window with its "include non-project items" state, as Android Studio's
+    /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
+    /// the query no longer holds the text that found nothing.
+    fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
+        if !wide.by_hand
+            && let Some(nf) = &wide.not_found
+            && !(nf.chars().count() > 1 && q.contains(nf.as_str()))
+        {
+            *wide = Wide::default();
+        }
+        let hits = self.search_hits(kind, q, wide.on);
+        let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
+        if libs && hits.is_empty() && !wide.on && !wide.by_hand && !q.is_empty() {
+            wide.on = true;
+            wide.not_found = Some(q.to_string());
+            return self.search_hits(kind, q, true);
+        }
+        hits
+    }
+
+    /// `wide`: with the library items (Android Studio's "include non-project items").
+    fn search_hits(&self, kind: SearchKind, q: &str, wide: bool) -> Vec<Hit> {
         let root = self
             .project
             .as_ref()
@@ -3085,7 +3124,9 @@ impl App {
             SearchKind::Class => {
                 let q = &index::goto_name(q, Some(true));
                 let mut v = self.index.read().search_qualified(q, true, 60);
-                v.extend(self.lib_hits(q, true, true, 30));
+                if wide {
+                    v.extend(self.lib_hits(q, true, true, 30));
+                }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
@@ -3093,7 +3134,9 @@ impl App {
             SearchKind::Symbol => {
                 let q = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search_qualified(q, false, 60);
-                v.extend(self.lib_hits(q, false, true, 30));
+                if wide {
+                    v.extend(self.lib_hits(q, false, true, 30));
+                }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
@@ -3108,7 +3151,9 @@ impl App {
                 // each part reads the query as its own Go to does
                 let sym = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search(sym, false, 30);
-                v.extend(self.lib_hits(sym, false, false, 10));
+                if wide {
+                    v.extend(self.lib_hits(sym, false, false, 10));
+                }
                 v.extend(files(
                     &index::goto_name(q, None),
                     &mut self.project.iter().flat_map(|p| p.files.iter()),
@@ -3278,15 +3323,7 @@ impl App {
                     .on_hover_text("Go to class  ⌘O\nGo to file  ⇧⌘O\nSearch everywhere  ⇧⇧")
                     .clicked()
                 {
-                    self.search = Some(Search {
-                        kind: SearchKind::Everywhere,
-                        query: String::new(),
-                        hits: Vec::new(),
-                        selected: 0,
-                        stale: true,
-                        pinned: Vec::new(),
-                        title: None,
-                    });
+                    self.search = Some(Search::new(SearchKind::Everywhere));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

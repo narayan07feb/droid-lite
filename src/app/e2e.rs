@@ -2837,6 +2837,87 @@ fn e2e_android_resources_catalog_and_swatches() {
 }
 
 #[test]
+fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_press() {
+    let f = Fixture::new("libsfirst");
+    let home = f.config.join("gradle-home");
+    if !crate::libs::tests::fake_cache(&home) {
+        eprintln!("no javac: skipped");
+        return;
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-ui = { module = \"demo.lib:ui\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path("app/src/main/java/com/demo/ui/Chain.kt"),
+        "package com.demo.ui\n\nclass ModifierChain\n",
+    )
+    .unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    let names = |h: &Harness<'static, App>| -> Vec<String> {
+        let s = h.state().search.as_ref().unwrap();
+        s.hits.iter().map(|x| x.name.clone()).collect()
+    };
+    let wide = |h: &Harness<'static, App>| h.state().search.as_ref().unwrap().wide.on;
+    // ⇧⌘T: the project has a match, so the library's `Modifier` is not listed
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Modifier");
+    let project_only = |h: &Harness<'static, App>| {
+        let n = names(h);
+        let has = |x: &str| n.iter().any(|y| y == x);
+        assert!(has("ModifierChain") && !has("Modifier"), "{n:?}");
+    };
+    project_only(&h);
+    // the same shortcut again: library items too, the query kept; once more: project only
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
+    assert_eq!(names(&h)[0], "Modifier", "{:?}", names(&h));
+    assert!(names(&h).contains(&"ModifierChain".to_string()));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    project_only(&h);
+    // set by hand, it stays off: a class only the library has is not listed
+    h.state_mut().search.as_mut().unwrap().query.clear();
+    type_text(&mut h, "Text");
+    assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // ⌥⌘O: nothing in the project, so the library items come by themselves ...
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    assert!(!wide(&h));
+    type_text(&mut h, "Repo");
+    assert!(!wide(&h) && !names(&h).contains(&"Repo".to_string()), "{:?}", names(&h));
+    h.state_mut().search.as_mut().unwrap().query.clear();
+    type_text(&mut h, "CoreBu");
+    assert!(wide(&h));
+    assert!(names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
+    // ... and stay while the query holds that text ...
+    type_text(&mut h, "t");
+    let s = h.state().search.as_ref().unwrap();
+    assert!(s.wide.on && s.wide.not_found.as_deref() == Some("CoreBu"));
+    // ... and go when it does not
+    h.state_mut().search.as_mut().unwrap().query.clear();
+    type_text(&mut h, "User");
+    assert!(!wide(&h));
+    assert!(names(&h).iter().any(|n| n.starts_with("User")), "{:?}", names(&h));
+    // an empty query never turns them on
+    h.state_mut().search.as_mut().unwrap().query.clear();
+    h.state_mut().search.as_mut().unwrap().stale = true;
+    steps(&mut h, 3);
+    assert!(!wide(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // ⌘3 search everywhere: the same rule
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "Modifier");
+    assert!(!names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    assert!(names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+}
+
+#[test]
 fn e2e_library_classes_search_completion_and_sources() {
     let f = Fixture::new("libs");
     let home = f.config.join("gradle-home");
@@ -10389,7 +10470,7 @@ fn answers_on_a_real_project() {
                         SearchKind::File,
                         SearchKind::Everywhere,
                     ]
-                    .map(|k| a.search_hits(k, &query));
+                    .map(|k| a.goto_hits(k, &query, &mut super::Wide::default()));
                     let took = t0.elapsed();
                     let hits = |h: &[Hit]| -> Vec<Value> {
                         h.iter().map(|x| json!([place(&x.path, x.offset), x.name])).collect()
