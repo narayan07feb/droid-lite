@@ -1117,6 +1117,63 @@ pub fn rank_names<'a>(
     rank(query, CaseMatching::Smart, names, |n| n, limit, |a, b| a.cmp(b))
 }
 
+/// Go to File with a folder in the query (`foo/index`), as IntelliJ's `GotoFileItemProvider`: the
+/// part after the last `/` ranks the file name; the part before it must match the folder path from
+/// the project root as `*foo*/*`, in any case (`getQualifiedNameMatcher`). Of equal names the one
+/// whose matched folder is nearer the file comes first (its gap penalty). Items: the path from the
+/// project root with `/`, and the item. `None` for a query without `/`, or with nucleo's own syntax
+/// (`! ^ ' $` or a backslash): those keep the file name search.
+pub fn rank_paths<'a, T>(
+    query: &str,
+    items: impl Iterator<Item = (&'a str, T)>,
+    limit: usize,
+) -> Option<Vec<(u32, T)>> {
+    if !query.contains('/') || query.contains(['!', '^', '\'', '$', '\\']) {
+        return None;
+    }
+    // as IntelliJ: `./` goes, then the slashes at both ends
+    let q = query.strip_prefix('.').filter(|q| q.starts_with('/')).unwrap_or(query);
+    let q = q.trim_matches('/');
+    let name_of = |p: &'a str| p.rsplit('/').next().unwrap_or(p);
+    let Some((dir, name)) = q.rsplit_once('/') else {
+        return Some(rank_by(q, items.map(|(p, t)| (name_of(p), t)), |x| x.0, limit)
+            .into_iter()
+            .map(|(s, (_, t))| (s, t))
+            .collect());
+    };
+    let dir = dir.to_lowercase();
+    let items: Vec<_> = items
+        .map(|(p, t)| match p.rsplit_once('/') {
+            Some((parent, name)) => (format!("{parent}/"), name, t),
+            None => ("/".to_string(), p, t),
+        })
+        .collect();
+    // each folder path once: its score, and how much of it follows the match
+    let parents: std::collections::BTreeSet<&str> = items.iter().map(|x| x.0.as_str()).collect();
+    let pattern = format!("*{}*/*", dir.replace('/', "*/*"));
+    let gap = |p: &str| {
+        let p = p.to_lowercase();
+        let (mut rest, mut end) = (p.char_indices(), 0);
+        for q in dir.chars().filter(|&c| c != '*' && c != ' ').chain(['/']) {
+            if let Some((i, c)) = rest.find(|&(_, c)| c == q) {
+                end = i + c.len_utf8();
+            }
+        }
+        p.len() - end
+    };
+    let fit: HashMap<String, (u32, usize)> =
+        rank_by(&pattern, parents.into_iter(), |p| p, usize::MAX)
+            .into_iter()
+            .map(|(s, p)| (p.to_string(), (s, gap(p))))
+            .collect();
+    let kept = items.into_iter().filter_map(|(p, n, t)| fit.get(&p).map(|&(s, g)| (g, s, n, t)));
+    let tie = |a: &(usize, u32, &str, T), b: &(usize, u32, &str, T)| {
+        a.0.cmp(&b.0).then(b.1.cmp(&a.1))
+    };
+    let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.2, limit, tie);
+    Some(ranked.into_iter().map(|(s, x)| (s, x.3)).collect())
+}
+
 fn rank<T>(
     query: &str,
     case: CaseMatching,
@@ -1472,6 +1529,59 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn go_to_file_with_a_folder_matches_the_path_as_android_studio() {
+        let paths = |q: &str, ps: &[&'static str]| -> Vec<&'static str> {
+            let v = rank_paths(q, ps.iter().map(|p| (*p, *p)), 60).expect("a folder query");
+            v.into_iter().map(|x| x.1).collect()
+        };
+        // IntelliJ ChooseByNameTest: the nearer folder first, then the shorter folder path
+        let idx = ["foo/bar/index.html", "bar/foo/index.html", "foo/index.html"];
+        let want = ["foo/index.html", "bar/foo/index.html", "foo/bar/index.html"];
+        assert_eq!(paths("foo/index", &idx), want);
+        // folders may be left out, in order
+        let deep = ["foo/bar/goo/file.txt", "goo/foo/file.txt"];
+        for q in ["foo/goo/file.txt", "foo/bar/file.txt", "bar/goo/file.txt", deep[0]] {
+            assert_eq!(paths(q, &deep), [deep[0]], "{q}");
+        }
+        // the folder part runs over the slashes of the path (`somefb`: some/fb)
+        let fb = [
+            "foo/bar/index_fooBar.html",
+            "fb/index_fb.html",
+            "fb/some.dir/index_fbSome.html",
+            "some/fb/index_someFb.html",
+        ];
+        assert_eq!(paths("somefb/index.html", &fb), ["some/fb/index_someFb.html"]);
+        // any case in the folder; the name keeps the Go to rules
+        let ui = ["ui/MainActivity.kt", "other/Main.kt"];
+        assert_eq!(paths("Ui/Main", &ui), ["ui/MainActivity.kt"]);
+        assert_eq!(paths("ui/mainact", &ui), ["ui/MainActivity.kt"]);
+        // the slashes at both ends and `./` go, as IntelliJ: a name alone
+        assert_eq!(paths("/Main", &ui), ["other/Main.kt", "ui/MainActivity.kt"]);
+        assert!(paths("ui/", &ui).is_empty());
+        assert_eq!(paths("./ui/Main", &ui), ["ui/MainActivity.kt"]);
+        assert_eq!(paths("/", &ui).len(), 2);
+        // a star or a space in the folder part, two slashes, past the 1000 letter cut: no fault
+        assert_eq!(paths("u*/Main", &ui), ["ui/MainActivity.kt"]);
+        assert_eq!(paths("ui /Main", &ui), ["ui/MainActivity.kt"]);
+        paths("ui//Main", &ui);
+        let long = format!("{}/Main", "a".repeat(2100));
+        assert!(rank_paths(&long, ui.iter().map(|p| (*p, *p)), 60).is_some());
+        // a folder outside ASCII, a path outside the project (a recent file)
+        assert_eq!(paths("dé/Main", &["dé/Main.kt", "ui/Main.kt"]), ["dé/Main.kt"]);
+        assert_eq!(paths("pkg/Main", &["/abs/pkg/Main.kt"]), ["/abs/pkg/Main.kt"]);
+        // nucleo's own syntax and a backslash keep the file name search; no slash: no folder rule
+        for q in ["!ui/Main", "^ui/Main", "'ui/Main", "ui/Main$", "ui\\Main", "Main"] {
+            assert!(rank_paths(q, ui.iter().map(|p| (*p, *p)), 60).is_none(), "{q}");
+        }
+        // the folder is matched before the limit: many names alike do not hide the right one
+        let many: Vec<String> = (0..100).map(|i| format!("x{i}/index.html")).collect();
+        let mut all: Vec<&str> = many.iter().map(String::as_str).collect();
+        all.push("want/index.html");
+        let got = rank_paths("want/index", all.iter().map(|p| (*p, *p)), 5).unwrap();
+        assert_eq!(got.into_iter().map(|x| x.1).collect::<Vec<_>>(), ["want/index.html"]);
     }
 
     #[test]
