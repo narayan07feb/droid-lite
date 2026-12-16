@@ -2873,13 +2873,13 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     // ⇧⌘T: the project has a match, so the library's `Modifier` is not listed
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "Modifier");
-    assert!(!checked(&h));
     let project_only = |h: &Harness<'static, App>| {
         let n = names(h);
         let has = |x: &str| n.iter().any(|y| y == x);
         assert!(has("ModifierChain") && !has("Modifier"), "{n:?}");
     };
     project_only(&h);
+    assert!(!checked(&h));
     // the same shortcut again: library items too, the query kept; once more: project only
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
