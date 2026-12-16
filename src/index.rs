@@ -1176,9 +1176,8 @@ pub fn rank_qualified<'a, T>(
         return None;
     }
     let items: Vec<_> = items.collect();
-    // one pass: `name` ranked among the items whose package and container match `qual` (none: all);
-    // `whole`: the letters of the whole query in order in the whole name, too
-    let pass = |qual: Option<&str>, name: &str, whole: Option<&str>| -> Vec<(u32, usize)> {
+    // one pass: `name` ranked among the items whose package and container match `qual` (none: all)
+    let pass = |qual: Option<&str>, name: &str| -> Vec<(u32, usize)> {
         let letters: Vec<char> =
             qual.unwrap_or("").to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
         let exact = qual.map(|q| format!(".{q}."));
@@ -1195,9 +1194,6 @@ pub fn rank_qualified<'a, T>(
                 let gap = if qual.is_some() { letters_gap(&letters, '.', &hay) } else { Some(0) };
                 (gap, hay.len(), end, hay)
             });
-            if whole.is_some_and(|w| !in_order(w, &format!("{hay}{n}"))) {
-                return None;
-            }
             Some((!(*end && n == typed), (*gap)?, *len, n, i))
         });
         type Q<'b> = (bool, usize, usize, &'b str, usize);
@@ -1214,20 +1210,30 @@ pub fn rank_qualified<'a, T>(
         hits.sort_by_key(|x| std::cmp::Reverse(x.0));
         hits.truncate(limit);
     };
-    let mut hits = pass(Some(qual), name, None);
-    // as IntelliJ: the part after each `*` in the name is a name too, and then the letters of the
-    // whole query go over the whole name (`foo.Goo*method`, `foo.goo get*name`). A run of stars is
-    // one; shortcut: at most 8 of them, typed queries have few
-    let whole = query.replace('*', "");
-    let stars = name.match_indices('*').filter(|&(i, _)| !name[..i].ends_with('*'));
-    for (i, _) in stars.take(8).collect::<Vec<_>>() {
-        if !name[i + 1..].trim().is_empty() {
-            merge(&mut hits, pass(None, &name[i + 1..], Some(&whole)));
+    let mut hits = pass(Some(qual), name);
+    // as IntelliJ: the part after each `*` in the name is a name too, among the items whose whole
+    // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`)
+    if name.contains('*') {
+        let whole = query.replace('*', "");
+        let full = |i: &usize| {
+            let (p, c, n, _) = &items[*i];
+            [*p, c.unwrap_or(""), *n].join(".")
+        };
+        let fit: Vec<usize> = (0..items.len()).filter(|i| in_order(&whole, &full(i))).collect();
+        let by = |a: &usize, b: &usize| tie(&items[*a].3, &items[*b].3);
+        // (a run of stars is one)
+        for (i, _) in name.match_indices('*').filter(|&(i, _)| !name[..i].ends_with('*')) {
+            if !name[i + 1..].trim().is_empty() {
+                let after = &name[i + 1..];
+                let at = fit.iter().copied();
+                merge(&mut hits, rank(after, CaseMatching::Ignore, at, |i| items[*i].2, limit, by));
+            }
         }
     }
-    // a `#` may be part of a name in backticks (`issue#123`): the name search as before, too
+    // a `#` may be part of a name in backticks (`issue#123`): those name hits as before, first
     if raw.contains('#') {
-        merge(&mut hits, pass(None, raw, None));
+        let named = pass(None, raw).into_iter().map(|(s, i)| (s + 2 * EXACT, i)).collect();
+        merge(&mut hits, named);
     }
     let mut items: Vec<Option<T>> = items.into_iter().map(|x| Some(x.3)).collect();
     Some(hits.into_iter().filter_map(|(s, i)| Some((s, items[i].take()?))).collect())
@@ -1684,8 +1690,16 @@ mod tests {
         assert!(ask("foo.Goo*zzz", &[("foo", Some("Goo"), "zzz")], 60).unwrap()[0].0 < EXACT);
         assert!(names("foo.Goo*zzz", &[("bar", None, "zzz")]).is_empty());
         assert_eq!(names("foo.goo get*name", &get), ["foo.Goo.getName"]);
-        // a name in backticks with a `#` is found as before
+        // a name in backticks with a `#` is found as before, also past many exact ones
         assert_eq!(names("issue#123", &[("demo", None, "issue#123")]), ["demo.issue#123"]);
+        let goo = |i| (&*format!("p{i}").leak(), Some("Goo"), "run");
+        let mut runs: Vec<D> = (0..60).map(goo).collect();
+        runs.push(("demo", None, "Goo#run"));
+        assert!(names("Goo#run", &runs).contains(&"demo.Goo#run".to_string()));
+        // every star is tried
+        let deep = [("com.app.data.user.profile.image.cache.disk.entry.store", None, "Main")];
+        let q = "com.app*data*user*profile*image*cache*disk*entry*store*Main";
+        assert_eq!(names(q, &deep).len(), 1);
         for q in qs {
             assert_eq!(names(q, &goo), ["foo.bar.Goo.zzzZzz"], "{q}");
         }
