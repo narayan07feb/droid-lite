@@ -1694,7 +1694,8 @@ mod tests {
     fn go_to_reads_a_line_after_the_name_as_android_studio() {
         // each row: the query, then Android Studio's name, line and column (from its pattern run
         // by Python's `re` in ASCII mode, as Java runs it)
-        let rows: &[(&str, Option<(&str, Option<i32>, Option<i32>)>)] = &[
+        type Split<'a> = Option<(&'a str, Option<i32>, Option<i32>)>;
+        let rows: &[(&str, Split)] = &[
             ("Main:12", Some(("Main", Some(12), None))),
             ("Main:12:5", Some(("Main", Some(12), Some(5)))),
             ("Main:", Some(("Main", None, None))),
