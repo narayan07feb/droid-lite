@@ -2918,6 +2918,43 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(!names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::COMMAND, Key::Num3);
     assert!(names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    // that choice by hand holds for the next Go to window, as for Android Studio's tabs
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Modifier");
+    assert!(names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    assert!(h.state().search.as_ref().unwrap().wide.by_hand);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // the text that found nothing counts as Java counts it (UTF-16 units); one unit goes at the
+    // next change; the text must be in the query, not only at its start
+    let not_found = |h: &Harness<'static, App>| {
+        h.state().search.as_ref().unwrap().wide.not_found.clone()
+    };
+    let set = |h: &mut Harness<'static, App>, q: &str| {
+        let s = h.state_mut().search.as_mut().unwrap();
+        s.query = q.to_string();
+        s.stale = true;
+        steps(h, 3);
+    };
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "Z");
+    assert_eq!(not_found(&h).as_deref(), Some("Z"));
+    type_text(&mut h, "Z");
+    assert_eq!(not_found(&h).as_deref(), Some("ZZ"));
+    set(&mut h, "\u{1F600}");
+    set(&mut h, "\u{1F600}x");
+    assert_eq!(not_found(&h).as_deref(), Some("\u{1F600}"));
+    set(&mut h, "CoreBu");
+    set(&mut h, "xCoreBut");
+    assert_eq!(not_found(&h).as_deref(), Some("CoreBu"));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // ⌘3: a project with no hit turns it on here too; a `/command ` at the start is not the text
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "CoreBu");
+    assert!(wide(&h));
+    set(&mut h, "/zzzz");
+    assert!(!wide(&h));
+    set(&mut h, "/x CoreBu");
+    assert_eq!(not_found(&h).as_deref(), Some("CoreBu"));
 }
 
 #[test]

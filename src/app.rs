@@ -2693,7 +2693,7 @@ impl App {
         let open = |kind| Some(Search::new(kind));
         match action {
             Action::GotoClass => self.open_search(SearchKind::Class),
-            Action::GotoFile => self.search = open(SearchKind::File),
+            Action::GotoFile => self.open_search(SearchKind::File),
             Action::GotoSymbol => self.open_search(SearchKind::Symbol),
             Action::Everywhere => self.open_search(SearchKind::Everywhere),
             Action::Recent => self.search = open(SearchKind::Recent),
@@ -3035,17 +3035,33 @@ impl App {
     /// Opens a Go to window; the same one again includes or leaves out the library items, as
     /// Android Studio's second press of the shortcut.
     fn open_search(&mut self, kind: SearchKind) {
-        match &mut self.search {
-            Some(s) if s.kind == kind && s.pinned.is_empty() => {
-                s.wide = Wide {
-                    on: !s.wide.on,
-                    not_found: None,
-                    by_hand: true,
-                };
-                s.stale = true;
-            }
-            _ => self.search = Some(Search::new(kind)),
+        if let Some(s) = self.search.as_mut().filter(|s| s.kind == kind && s.pinned.is_empty()) {
+            s.wide = Wide {
+                on: !s.wide.on,
+                not_found: None,
+                by_hand: true,
+            };
+            s.stale = true;
+            return;
         }
+        // as Android Studio's tabs of one window: after a choice by hand nothing turns it on by
+        // itself, and the choice in Search Everywhere holds for every tab
+        let tab = |k| {
+            use SearchKind::*;
+            matches!(k, Class | File | Symbol | Everywhere)
+        };
+        let wide = match &self.search {
+            Some(s) if tab(s.kind) && tab(kind) && s.wide.by_hand => Wide {
+                on: s.kind == SearchKind::Everywhere && s.wide.on,
+                not_found: None,
+                by_hand: true,
+            },
+            _ => Wide::default(),
+        };
+        self.search = Some(Search {
+            wide,
+            ..Search::new(kind)
+        });
     }
 
     /// The hits of a Go to window with its "include non-project items" state, as Android Studio's
@@ -3054,18 +3070,41 @@ impl App {
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
         if !wide.by_hand
             && let Some(nf) = &wide.not_found
-            && !(nf.chars().count() > 1 && q.contains(nf.as_str()))
+            && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
         {
             *wide = Wide::default();
         }
         let hits = self.search_hits(kind, q, wide.on);
+        // a `/command ` at the start is not part of the pattern (Java's `^/\S+\s*`)
+        let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
+        let pattern = match q.strip_prefix('/') {
+            Some(r) if r.starts_with(|c| !space(c)) => {
+                r.trim_start_matches(|c| !space(c)).trim_start_matches(space)
+            }
+            _ => q,
+        };
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
-        if libs && hits.is_empty() && !wide.on && !wide.by_hand && !q.is_empty() {
+        if libs && hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() {
             wide.on = true;
-            wide.not_found = Some(q.to_string());
-            return self.search_hits(kind, q, true);
+            wide.not_found = Some(pattern.to_string());
+            // the project part is empty: the wide list is the library part alone
+            let mut v = self.lib_part(kind, q);
+            v.sort_by_key(|h| std::cmp::Reverse(h.score));
+            return v;
         }
         hits
+    }
+
+    /// The library items of a Go to window, for its "include non-project items".
+    fn lib_part(&self, kind: SearchKind, q: &str) -> Vec<Hit> {
+        match kind {
+            SearchKind::Class => self.lib_hits(&index::goto_name(q, Some(true)), true, true, 30),
+            SearchKind::Symbol => self.lib_hits(&index::goto_name(q, Some(false)), false, true, 30),
+            SearchKind::Everywhere => {
+                self.lib_hits(&index::goto_name(q, Some(false)), false, false, 10)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// `wide`: with the library items (Android Studio's "include non-project items").
@@ -3122,20 +3161,20 @@ impl App {
         };
         match kind {
             SearchKind::Class => {
-                let q = &index::goto_name(q, Some(true));
-                let mut v = self.index.read().search_qualified(q, true, 60);
+                let name = &index::goto_name(q, Some(true));
+                let mut v = self.index.read().search_qualified(name, true, 60);
                 if wide {
-                    v.extend(self.lib_hits(q, true, true, 30));
+                    v.extend(self.lib_part(kind, q));
                 }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
             }
             SearchKind::Symbol => {
-                let q = &index::goto_name(q, Some(false));
-                let mut v = self.index.read().search_qualified(q, false, 60);
+                let name = &index::goto_name(q, Some(false));
+                let mut v = self.index.read().search_qualified(name, false, 60);
                 if wide {
-                    v.extend(self.lib_hits(q, false, true, 30));
+                    v.extend(self.lib_part(kind, q));
                 }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
@@ -3152,7 +3191,7 @@ impl App {
                 let sym = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search(sym, false, 30);
                 if wide {
-                    v.extend(self.lib_hits(sym, false, false, 10));
+                    v.extend(self.lib_part(kind, q));
                 }
                 v.extend(files(
                     &index::goto_name(q, None),
