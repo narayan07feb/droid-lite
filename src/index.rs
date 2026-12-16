@@ -1121,7 +1121,8 @@ pub fn rank_names<'a>(
 /// part after the last `/` ranks the file name; the part before it must match the folder path from
 /// the project root as `*foo*/*`, in any case (`getQualifiedNameMatcher`). Of equal names the one
 /// whose matched folder is nearer the file comes first (its gap penalty). Items: the path from the
-/// project root with `/`, and the item. `None` for a query without `/`, or with nucleo's own syntax
+/// project root with `/`, from the root folder's name (IntelliJ reads a pasted path both ways),
+/// and the item. `None` for a query without `/`, or with nucleo's own syntax
 /// (`! ^ ' $` or a backslash): those keep the file name search.
 pub fn rank_paths<'a, T>(
     query: &str,
@@ -1131,9 +1132,12 @@ pub fn rank_paths<'a, T>(
     if !query.contains('/') || query.contains(['!', '^', '\'', '$', '\\']) {
         return None;
     }
-    // as IntelliJ: `./` goes, then the slashes at both ends
-    let q = query.strip_prefix('.').filter(|q| q.starts_with('/')).unwrap_or(query);
+    // as IntelliJ: `.` path parts go (`./a`, `a/./b`), then the slashes at both ends
+    let q = query.split('/').filter(|s| *s != ".").collect::<Vec<_>>().join("/");
     let q = q.trim_matches('/');
+    if q.is_empty() {
+        return Some(Vec::new());
+    }
     let name_of = |p: &'a str| p.rsplit('/').next().unwrap_or(p);
     let Some((dir, name)) = q.rsplit_once('/') else {
         return Some(rank_by(q, items.map(|(p, t)| (name_of(p), t)), |x| x.0, limit)
@@ -1141,34 +1145,30 @@ pub fn rank_paths<'a, T>(
             .map(|(s, (_, t))| (s, t))
             .collect());
     };
-    let dir = dir.to_lowercase();
-    let items: Vec<_> = items
-        .map(|(p, t)| match p.rsplit_once('/') {
-            Some((parent, name)) => (format!("{parent}/"), name, t),
-            None => ("/".to_string(), p, t),
-        })
-        .collect();
-    // each folder path once: its score, and how much of it follows the match
-    let parents: std::collections::BTreeSet<&str> = items.iter().map(|x| x.0.as_str()).collect();
-    let pattern = format!("*{}*/*", dir.replace('/', "*/*"));
-    let gap = |p: &str| {
+    // IntelliJ's `*dir*/*` in any case, as its getMandatorySubsequence: the folder letters in
+    // order, over the slashes. The gap: what follows the last one (a nearer folder first).
+    let dir: Vec<char> = dir.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
+    let gap = |p: &str| -> Option<usize> {
         let p = p.to_lowercase();
         let (mut rest, mut end) = (p.char_indices(), 0);
-        for q in dir.chars().filter(|&c| c != '*' && c != ' ').chain(['/']) {
-            if let Some((i, c)) = rest.find(|&(_, c)| c == q) {
-                end = i + c.len_utf8();
-            }
+        for &q in dir.iter().chain(&['/']) {
+            let (i, c) = rest.find(|&(_, c)| c == q)?;
+            end = i + c.len_utf8();
         }
-        p.len() - end
+        Some(p.len() - end)
     };
-    let fit: HashMap<String, (u32, usize)> =
-        rank_by(&pattern, parents.into_iter(), |p| p, usize::MAX)
-            .into_iter()
-            .map(|(s, p)| (p.to_string(), (s, gap(p))))
-            .collect();
-    let kept = items.into_iter().filter_map(|(p, n, t)| fit.get(&p).map(|&(s, g)| (g, s, n, t)));
-    let tie = |a: &(usize, u32, &str, T), b: &(usize, u32, &str, T)| {
-        a.0.cmp(&b.0).then(b.1.cmp(&a.1))
+    // each folder once
+    let mut fit = HashMap::new();
+    let kept = items.filter_map(|(p, t)| {
+        let (parent, name) = match p.rsplit_once('/') {
+            Some((d, n)) => (&p[..=d.len()], n),
+            None => ("/", p),
+        };
+        let g = (*fit.entry(parent).or_insert_with(|| gap(parent)))?;
+        Some((g, parent.len(), name, t))
+    });
+    let tie = |a: &(usize, usize, &str, T), b: &(usize, usize, &str, T)| {
+        (a.0, a.1).cmp(&(b.0, b.1))
     };
     let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.2, limit, tie);
     Some(ranked.into_iter().map(|(s, x)| (s, x.3)).collect())
@@ -1562,7 +1562,8 @@ mod tests {
         assert_eq!(paths("/Main", &ui), ["other/Main.kt", "ui/MainActivity.kt"]);
         assert!(paths("ui/", &ui).is_empty());
         assert_eq!(paths("./ui/Main", &ui), ["ui/MainActivity.kt"]);
-        assert_eq!(paths("/", &ui).len(), 2);
+        assert!(paths("/", &ui).is_empty() && paths("./", &ui).is_empty());
+        assert_eq!(paths("ui/./Main", &ui), ["ui/MainActivity.kt"]);
         // a star or a space in the folder part, two slashes, past the 1000 letter cut: no fault
         assert_eq!(paths("u*/Main", &ui), ["ui/MainActivity.kt"]);
         assert_eq!(paths("ui /Main", &ui), ["ui/MainActivity.kt"]);
@@ -1572,6 +1573,11 @@ mod tests {
         // a folder outside ASCII, a path outside the project (a recent file)
         assert_eq!(paths("dé/Main", &["dé/Main.kt", "ui/Main.kt"]), ["dé/Main.kt"]);
         assert_eq!(paths("pkg/Main", &["/abs/pkg/Main.kt"]), ["/abs/pkg/Main.kt"]);
+        // no fault where nucleo's own case folding would differ (a final sigma)
+        assert_eq!(paths("σé/Main", &["ςσé/Main.kt"]), ["ςσé/Main.kt"]);
+        // a long folder part keeps its order
+        let long = format!("{}bar/foo/Main", "*".repeat(95));
+        assert!(paths(&long, &["foo/bar/Main.kt"]).is_empty());
         // nucleo's own syntax and a backslash keep the file name search; no slash: no folder rule
         for q in ["!ui/Main", "^ui/Main", "'ui/Main", "ui/Main$", "ui\\Main", "Main"] {
             assert!(rank_paths(q, ui.iter().map(|p| (*p, *p)), 60).is_none(), "{q}");

@@ -3049,8 +3049,10 @@ impl App {
             let ranked = match q.contains('/') {
                 // a folder in the query: matched on the path from the project root
                 true => {
+                    // from the root folder's name: `proj/app/x` and `app/x` both match
+                    let base = root.parent().unwrap_or(&root);
                     let rel: Vec<_> = paths
-                        .map(|p| (p.strip_prefix(&root).unwrap_or(p).to_string_lossy(), p))
+                        .map(|p| (p.strip_prefix(base).unwrap_or(p).to_string_lossy(), p))
                         .collect();
                     index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_ref(), *p)), limit)
                         .unwrap_or_else(|| {
