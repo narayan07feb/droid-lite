@@ -313,25 +313,6 @@ pub(super) const ORDERS: &[(&str, &[&str])] = &[
 
 /// Cases Droid Lite does not follow yet, each with its reason (see the PR's known limits).
 const LIMITS: &[(char, &str, &str, &str)] = &[
-    // `*` inside the query: the next PR (G3); master misses these too (18)
-    ('M', "*foo.*bar", "foo.b.bar", ""),
-    ('M', "*Git*", "AtpGenerationItem", ""),
-    ('M', "*inspection*.pro", "InspectionsBundle.properties", ""),
-    ('M', "*TEST-* ", "TEST-001", ""),
-    ('M', "*TEST-0* ", "TEST-001", ""),
-    ('M', "*zz*", "ListConfigzzKey", ""),
-    ('M', "A*.html", "A.html", ""),
-    ('M', "A*.html", "Abc.html", ""),
-    ('M', "A*.html", "after.html", ""),
-    ('M', "Collec*Util*", "CollectionUtils", ""),
-    ('M', "Collec*Util*", "CollectionUtilsTest", ""),
-    ('M', "Google Test*.html", "Google Test Test.cc.html", ""),
-    ('M', "groovy*.jar", "groovy-1.7.jar", ""),
-    ('M', "h*:", "h:aaa", ""),
-    ('M', "SWU*H*7", "SWUpgradeHdlrFSPR7Test", ""),
-    ('M', "SWU*H*R", "SWUpgradeHdlrFSPR7Test", ""),
-    ('M', "SWU*H*R", "SWUPGRADEHDLRFSPR7TEST", ""),
-    ('M', "text*:sh", "textField:shouldChangeCharactersInRange:replacementString:", ""),
     // spaces: a space at the start or between words keeps nucleo's words; the end rule checks one letter (11)
     ('D', " b", "fbi", ""),
     ('D', " for", "performAction", ""),
@@ -344,7 +325,7 @@ const LIMITS: &[(char, &str, &str, &str)] = &[
     ('D', "na ti", "name_util_test", ""),
     ('P', " fb", "FooBar", "_fooBar"),
     ('P', " sto", "StackOverflowError", "ArrayStoreException"),
-    // a query with no capital keeps master's fuzzy match: an extra name, never a lost one (14)
+    // a query with no capital keeps master's fuzzy match: an extra name, never a lost one (13)
     ('D', "*.ico", "a.i.c.o", ""),
     ('D', "*.ico", "sm.th.iks.concierge", ""),
     ('D', "*012", "001122", ""),
@@ -358,11 +339,12 @@ const LIMITS: &[(char, &str, &str, &str)] = &[
     ('D', "ja.js", "jquery.autocomplete.js", ""),
     ('D', "nc", "unit_controller_test", ""),
     ('D', "utc", "unit_controller_test", ""),
-    ('M', "**_dark.png", "collapseAll_dark.png", ""),
     // a query with no capital gets no hump score, so the order can differ (2)
     ('P', "*icon", "isControlKeyDown", "getErrorIcon"),
     ('P', "*les", "configureByFiles", "getLookupElementStrings"),
-    // a query with a capital and a space keeps master's case rule (no piece rule for spaces) (2)
+    // a query with a capital and a space (or a `*` inside) keeps master's case rule (no piece rule
+    // for spaces) (3)
+    ('M', "A*.html", "after.html", ""),
     ('M', "Na Ut Te", "name util test", ""),
     ('M', "Na Ut Te", "name Util Test", ""),
     // IntelliJ also tries the query typed in a Russian keyboard layout (1)

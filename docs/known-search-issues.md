@@ -32,3 +32,9 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 - Repro: query `^Foo` on a name `FooBar`, or `Foo$` on `MyFoo`. Expected: found. Actual: not found. The same words in lowercase (`^foo`, `foo$`) find them.
 - Cause: nucleo 0.3.1 `lib.rs` `exact_match_impl`: with case respected, it compares the whole name with the word (`haystack == needle`), not the part from `start` to `end`.
+
+## 7. A capital query with other punctuation, or of 100 or more characters, keeps the case of each letter
+
+- Repro: query `C++` (or `C++*`) on a name `c++.kt`. Expected (Android Studio): found. Actual: not found. Also a query of 100 or more characters with a capital, with or without `*`.
+- Cause: the Go to letter-case rule ignores case only for one word of letters, digits and `_ . -` under 100 characters; other queries with a capital use nucleo's smart case, as before that rule.
+- Android Studio past 100 characters matches the letters in order as one piece and skips spaces in the name (`MinusculeMatcherImpl.matchBySubstring`), so it can find a name with fewer letters than the query (`new` + 96 `*` + `filex` on `New File`). Droid Lite does not copy that.
