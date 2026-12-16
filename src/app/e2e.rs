@@ -2935,15 +2935,41 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
     assert!(!wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // an edit in the frame of the shortcut comes first: Backspace ends the automatic switch, so
-    // the shortcut turns the library items on
+    // keys in one frame count in their order (kittest gives each queued event its own frame)
+    let press = |m: Modifiers, key: Key| Event::Key {
+        key,
+        pressed: true,
+        modifiers: m,
+        repeat: false,
+        physical_key: None,
+    };
+    let frame = |h: &mut Harness<'static, App>, keys: [(Modifiers, Key); 2]| {
+        h.input_mut().events.extend(keys.map(|(m, k)| press(m, k)));
+        steps(h, 3);
+    };
+    let back = (Modifiers::NONE, Key::Backspace);
+    let class = (Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    // Backspace, then the shortcut: Backspace ends the automatic switch, the shortcut turns it on
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
-    h.key_press_modifiers(Modifiers::NONE, Key::Backspace);
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    frame(&mut h, [back, class]);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // the shortcut, then Backspace: off by hand, and Backspace leaves it so
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "ModifierX");
+    assert!(wide(&h));
+    frame(&mut h, [class, back]);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
+    assert!(!wide(&h), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // a second press and a switch in one frame: the press counts, so nothing turns on by itself
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    frame(&mut h, [class, (Modifiers::COMMAND | Modifiers::ALT, Key::O)]);
+    type_text(&mut h, "CoreBu");
+    assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a visit to Search Everywhere that changes nothing keeps the other windows' choices
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);

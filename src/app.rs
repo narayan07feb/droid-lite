@@ -408,7 +408,7 @@ impl Search {
 /// Everywhere: off when the window opens, so only project items are listed. A query that finds
 /// nothing in the project turns it on by itself, until the query no longer holds that text; the
 /// same shortcut again turns it on or off by hand, and then it stays as set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Wide {
     on: bool,
     /// The query that found nothing in the project: why it is on.
@@ -719,6 +719,8 @@ pub struct App {
     selected_composable: Option<String>,
     textures: HashMap<PathBuf, (SystemTime, egui::TextureHandle)>,
     shift_down: bool,
+    /// The shortcut being run came after an edit of the search text in this frame.
+    edit_first: bool,
     /// A diff jump to another file, waiting for that file's compare.
     land_jump: Option<diff_view::Land>,
     /// The Next / Previous change shortcuts as text, for the keymap they were made for.
@@ -911,6 +913,7 @@ impl App {
             selected_composable: None,
             textures: HashMap::new(),
             shift_down: false,
+            edit_first: false,
             land_jump: None,
             jump_keys: None,
             last_shift: None,
@@ -2551,8 +2554,27 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         for (action, chord) in keymap::bindings(self.keymap) {
+            let edit_first = ctx.input(|i| {
+                use egui::{Event, Key};
+                let edit = i.events.iter().position(|e| match e {
+                    Event::Text(_) | Event::Paste(_) | Event::Cut => true,
+                    Event::Key { key, pressed, .. } => {
+                        *pressed && matches!(key, Key::Backspace | Key::Delete)
+                    }
+                    _ => false,
+                });
+                let key = i.events.iter().position(|e| match e {
+                    Event::Key { key, pressed: true, modifiers, .. } => {
+                        *key == chord.logical_key && modifiers.matches_logically(chord.modifiers)
+                    }
+                    _ => false,
+                });
+                matches!((edit, key), (Some(e), Some(k)) if e < k)
+            });
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
+                self.edit_first = edit_first;
                 self.run(action, ctx);
+                self.edit_first = false;
             }
         }
         // Cmd+Shift+[ / ] may arrive as { / } (the shifted key): the same jumps
@@ -3091,6 +3113,11 @@ impl App {
     fn open_search(&mut self, kind: SearchKind) {
         if let Some(s) = self.search.as_mut().filter(|s| s.kind == kind && s.pinned.is_empty()) {
             s.wide.toggle = !s.wide.toggle;
+            // an edit before the press in this frame comes first; else the press counts now
+            if !self.edit_first {
+                s.wide.settle(kind, &s.query);
+                s.stale = true;
+            }
             return;
         }
         // as Android Studio's tabs of one window: each keeps its state once a choice was made by
@@ -3098,7 +3125,8 @@ impl App {
         let prev = self.search.as_ref().filter(|s| Wide::tab(s.kind).is_some());
         let wide = match (prev, Wide::tab(kind)) {
             (Some(s), Some(j)) => {
-                let w = &s.wide;
+                let mut w = s.wide.clone();
+                w.settle(s.kind, &s.query);
                 let mut wide = Wide {
                     on: w.tabs[j],
                     by_hand: w.by_hand,
