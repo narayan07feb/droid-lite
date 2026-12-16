@@ -669,16 +669,25 @@ impl Index {
         // the first files by path; walking them all that way for each key typed is slower)
         // (only stars and spaces: every name, as an empty query)
         let all = query.bytes().all(|b| b == b'*' || b == b' ');
-        let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if all {
-            let paths = self.shared.keys();
-            Box::new(paths.filter_map(|p| self.files.get_key_value(p)))
-        } else {
-            Box::new(self.files.iter())
+        let items = || {
+            let files: Box<dyn Iterator<Item = (&PathBuf, &Arc<FileSyms>)>> = if all {
+                let paths = self.shared.keys();
+                Box::new(paths.filter_map(|p| self.files.get_key_value(p)))
+            } else {
+                Box::new(self.files.iter())
+            };
+            files
+                .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
+                .filter(move |(_, _, d)| !types_only || d.kind.is_type())
         };
-        let items = files
-            .flat_map(|(p, f)| f.decls.iter().map(move |d| (p, &**f, d)))
-            .filter(|(_, _, d)| !types_only || d.kind.is_type());
-        rank(query, CaseMatching::Ignore, items, |(_, _, d)| &d.name, limit, |a, b| a.0.cmp(b.0))
+        type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
+        let by_path = |a: &Item, b: &Item| a.0.cmp(b.0);
+        // a qualifier (`ui.Main`): the package and container too
+        let qualified = items().map(|x| (&*x.1.package, x.2.container.as_deref(), &*x.2.name, x));
+        rank_qualified(query, qualified, limit, by_path)
+            .unwrap_or_else(|| {
+                rank(query, CaseMatching::Ignore, items(), |x| &x.2.name, limit, by_path)
+            })
             .into_iter()
             .map(|(score, (p, f, d))| Hit {
                 name: d.name.clone(),
@@ -1117,6 +1126,63 @@ pub fn rank_names<'a>(
     rank(query, CaseMatching::Smart, names, |n| n, limit, |a, b| a.cmp(b))
 }
 
+/// `letters` then `sep` found in order in `hay`, in any case: how much of `hay` follows them.
+fn letters_gap(letters: &[char], sep: char, hay: &str) -> Option<usize> {
+    let hay = hay.to_lowercase();
+    let (mut rest, mut end) = (hay.char_indices(), 0);
+    for &q in letters.iter().chain(&[sep]) {
+        let (i, c) = rest.find(|&(_, c)| c == q)?;
+        end = i + c.len_utf8();
+    }
+    Some(hay.len() - end)
+}
+
+/// Go to Class and Symbol with a qualifier (`ui.Main`, `Outer.Inner`), as IntelliJ's
+/// `DefaultChooseByNameItemProvider`: the part after the last `.` ranks the name; the part before
+/// it must match the package and container in any case, as its `*qual*.*` full matcher (the
+/// letters in order, as its getMandatorySubsequence). Of equal names an exact qualified end comes
+/// first (`isExactQualifiedMatch`), then the nearer qualifier. Items: package, container, name,
+/// item. `None` for a query without `.`, a name outside ASCII, or with nucleo's own syntax: those
+/// keep the name search.
+pub fn rank_qualified<'a, T>(
+    query: &str,
+    items: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str, T)>,
+    limit: usize,
+    tie: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Option<Vec<(u32, T)>> {
+    if query.contains(['!', '^', '\'', '$', '\\']) {
+        return None;
+    }
+    // `#` names a member as `.` does (`pkg.Cls#method` from Copy Reference)
+    let query = query.replace('#', ".");
+    let (qual, name) = query.rsplit_once('.')?;
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    let letters: Vec<char> =
+        qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
+    let exact = format!(".{qual}.");
+    // each package and container once: (gap, length, the typed qualifier ends it)
+    let mut fit = HashMap::new();
+    let kept = items.filter_map(|(package, container, n, t)| {
+        let &mut (gap, len, end) = fit.entry((package, container)).or_insert_with(|| {
+            let mut hay = String::new();
+            for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
+                hay = hay + s + ".";
+            }
+            let end = format!(".{hay}").ends_with(&exact);
+            (letters_gap(&letters, '.', &hay), hay.len(), end)
+        });
+        Some((!(end && n == name), gap?, len, n, t))
+    });
+    type Q<'b, T> = (bool, usize, usize, &'b str, T);
+    let order = |a: &Q<T>, b: &Q<T>| {
+        (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| tie(&a.4, &b.4))
+    };
+    let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.3, limit, order);
+    Some(ranked.into_iter().map(|(s, x)| (s, x.4)).collect())
+}
+
 /// Go to File with a folder in the query (`foo/index`), as IntelliJ's `GotoFileItemProvider`: the
 /// part after the last `/` ranks the file name; the part before it must match the folder path from
 /// the project root as `*foo*/*`, in any case (`getQualifiedNameMatcher`). Of equal names the one
@@ -1164,15 +1230,7 @@ pub fn rank_paths<'a, T>(
     // IntelliJ's `*dir*/*` in any case, as its getMandatorySubsequence: the folder letters in
     // order, over the slashes. The gap: what follows the last one (a nearer folder first).
     let dir: Vec<char> = dir.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
-    let gap = |p: &str| -> Option<usize> {
-        let p = p.to_lowercase();
-        let (mut rest, mut end) = (p.char_indices(), 0);
-        for &q in dir.iter().chain(&['/']) {
-            let (i, c) = rest.find(|&(_, c)| c == q)?;
-            end = i + c.len_utf8();
-        }
-        Some(p.len() - end)
-    };
+    let gap = |p: &str| letters_gap(&dir, '/', p);
     // each folder once
     let mut fit = HashMap::new();
     let kept = items.filter_map(|(p, t)| {
@@ -1545,6 +1603,55 @@ mod tests {
                 assert_eq!(*found[0].1, first, "{query}, {limit} at most");
             }
         }
+    }
+
+    #[test]
+    fn go_to_class_with_a_qualifier_matches_the_package_as_android_studio() {
+        type D = (&'static str, Option<&'static str>, &'static str);
+        let ask = |q: &str, ds: &[D], limit| {
+            let items = ds.iter().map(|&(p, c, n)| (p, c, n, (p, c, n)));
+            rank_qualified(q, items, limit, |_, _| std::cmp::Ordering::Equal)
+        };
+        let names = |q: &str, ds: &[D]| -> Vec<String> {
+            let v = ask(q, ds, 60).expect("a qualified query");
+            let full = |(p, c, n): D| [p, c.unwrap_or(""), n].into_iter().filter(|s| !s.is_empty());
+            v.into_iter().map(|x| full(x.1).collect::<Vec<_>>().join(".")).collect()
+        };
+        // IntelliJ ChooseByNameTest: test_qualified_name_matching
+        let bars = [("foo.bar", None, "Bar"), ("goo.baz", None, "Bar")];
+        assert_eq!(names("foo.Bar", &bars), ["foo.bar.Bar"]);
+        assert_eq!(names("foo.bar.Bar", &bars), ["foo.bar.Bar"]);
+        assert_eq!(names("goo.Bar", &bars), ["goo.baz.Bar"]);
+        assert_eq!(names("goo.baz.Bar", &bars), ["goo.baz.Bar"]);
+        // test_find_method_by_qualified_name: the class counts, parts may be left out, `#` too
+        let goo = [("foo.bar", Some("Goo"), "zzzZzz")];
+        let qs = ["goo.zzzZzz", "foo.bar.goo.zzzZzz", "foo.zzzZzz", "bar.goo.zzzZzz", "Goo#zzzZzz"];
+        for q in qs {
+            assert_eq!(names(q, &goo), ["foo.bar.Goo.zzzZzz"], "{q}");
+        }
+        // the name keeps the Go to rules; of equal names the exact qualified end first
+        let ui = [("com.app.ui", None, "MainActivity"), ("com.other", None, "Main")];
+        assert_eq!(names("ui.mainact", &ui), ["com.app.ui.MainActivity"]);
+        let two = [("x.ab", None, "Main"), ("x", Some("Ab"), "Main"), ("x.cab", None, "Main")];
+        assert_eq!(names("x.Ab.Main", &two)[0], "x.Ab.Main");
+        assert_eq!(names("Ab.Main", &two).len(), 3);
+        // a leading dot asks for some qualifier; a star, a space, two dots in the qualifier
+        assert_eq!(names(".Main", &[("", None, "Main"), ("a", None, "Main")]), ["a.Main"]);
+        assert_eq!(names("c*ui.Main", &ui), ["com.app.ui.MainActivity"]);
+        assert_eq!(names("app ui.Main", &ui), ["com.app.ui.MainActivity"]);
+        assert_eq!(names("app..Main", &ui), ["com.app.ui.MainActivity"]);
+        // a file name finds no class; a long query: no fault
+        assert!(names("Main.kt", &ui).is_empty() && names("build.gradle.kts", &ui).is_empty());
+        names(&format!("{}.Main", "a".repeat(2100)), &ui);
+        // no dot, a dot at the end, nucleo's own syntax, a name outside ASCII: the name search
+        let qs = ["Main", "ui.", "!ui.Main", "^ui.Main", "'ui.Main", "ui.Main$", "ui\\.Main"];
+        for q in qs.into_iter().chain(["ui.Mé"]) {
+            assert!(ask(q, &ui, 60).is_none(), "{q}");
+        }
+        // the qualifier is matched before the limit
+        let mut all: Vec<D> = (0..100).map(|i| (&*format!("p{i}").leak(), None, "Main")).collect();
+        all.push(("want", None, "Main"));
+        assert_eq!(ask("want.Main", &all, 5).unwrap().len(), 1);
     }
 
     #[test]

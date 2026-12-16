@@ -52,7 +52,9 @@ impl App {
             .syms
             .iter()
             .filter(|s| !types_only || s.kind.is_type());
-        index::rank_by(q, items, |s| &s.name, limit)
+        let qualified = items.clone().map(|s| (&*s.package, None, &*s.name, s));
+        index::rank_qualified(q, qualified, limit, |_, _| std::cmp::Ordering::Equal)
+            .unwrap_or_else(|| index::rank_by(q, items, |s| &s.name, limit))
             .into_iter()
             .map(|(score, s)| lib_hit(s, score))
             .collect()
