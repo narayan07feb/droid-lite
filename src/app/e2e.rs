@@ -2945,6 +2945,22 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
+    // a visit to Search Everywhere that changes nothing keeps the other windows' choices
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h));
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    assert!(!wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // a second press counts in its own frame, before a switch in the next one
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num3);
+    steps(&mut h, 1);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
     // a window turned on by itself keeps that state after a choice by hand in another one
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");

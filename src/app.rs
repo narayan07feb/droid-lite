@@ -429,15 +429,33 @@ impl Wide {
             .position(|&k| k == kind)
     }
 
-    /// The query changed: an automatic switch ends once the query no longer holds the text that
-    /// found nothing (more than one UTF-16 unit, as Java counts).
-    fn text_changed(&mut self, q: &str) {
+    /// Sets the state of `kind`'s tab; a change in Search Everywhere holds for every tab (its
+    /// `setEverywhere`).
+    fn set(&mut self, kind: SearchKind, on: bool) {
+        if kind == SearchKind::Everywhere && on != self.on {
+            self.tabs = [on; 4];
+        }
+        self.on = on;
+        if let Some(i) = Wide::tab(kind) {
+            self.tabs[i] = on;
+        }
+    }
+
+    /// Before a search of `q`: an automatic switch ends once the query no longer holds the text
+    /// that found nothing (more than one UTF-16 unit, as Java counts); then a second press of the
+    /// shortcut turns it on or off by hand.
+    fn settle(&mut self, kind: SearchKind, q: &str) {
         if !self.by_hand
             && let Some(nf) = &self.not_found
             && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
         {
-            self.on = false;
+            self.set(kind, false);
             self.not_found = None;
+        }
+        if std::mem::take(&mut self.toggle) {
+            self.set(kind, !self.on);
+            self.not_found = None;
+            self.by_hand = true;
         }
     }
 }
@@ -2944,6 +2962,19 @@ impl App {
 
     // ---------- search popup ----------
 
+    fn refresh(&self, s: &mut Search) {
+        s.hits = if s.kind == SearchKind::Pick {
+            index::rank_by(&s.query, s.pinned.iter(), |h| &h.name, 200)
+                .into_iter()
+                .map(|(score, h)| Hit { score, ..h.clone() })
+                .collect()
+        } else {
+            self.goto_hits(s.kind, &s.query, &mut s.wide)
+        };
+        s.selected = 0;
+        s.stale = false;
+    }
+
     fn search_window(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.search.take() else {
             return;
@@ -2959,17 +2990,9 @@ impl App {
         if up {
             s.selected = s.selected.saturating_sub(1);
         }
-        if s.stale {
-            s.hits = if s.kind == SearchKind::Pick {
-                index::rank_by(&s.query, s.pinned.iter(), |h| &h.name, 200)
-                    .into_iter()
-                    .map(|(score, h)| Hit { score, ..h.clone() })
-                    .collect()
-            } else {
-                self.goto_hits(s.kind, &s.query, &mut s.wide)
-            };
-            s.selected = 0;
-            s.stale = false;
+        // a second press waits for this frame's edits, after the text field
+        if s.stale && !s.wide.toggle {
+            self.refresh(&mut s);
         }
         if enter {
             if s.kind == SearchKind::GotoLine {
@@ -3010,8 +3033,7 @@ impl App {
                 );
                 r.request_focus();
                 if r.changed() || s.wide.toggle {
-                    s.stale = true;
-                    ui.ctx().request_repaint();
+                    self.refresh(&mut s);
                 }
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
@@ -3071,17 +3093,15 @@ impl App {
         let prev = self.search.as_ref().filter(|s| Wide::tab(s.kind).is_some());
         let wide = match (prev, Wide::tab(kind)) {
             (Some(s), Some(j)) => {
-                let mut tabs = s.wide.tabs;
-                match s.kind {
-                    SearchKind::Everywhere => tabs = [s.wide.on; 4],
-                    k => tabs[Wide::tab(k).unwrap()] = s.wide.on,
-                }
-                Wide {
-                    on: s.wide.by_hand && tabs[j],
-                    by_hand: s.wide.by_hand,
-                    tabs,
+                let w = &s.wide;
+                let mut wide = Wide {
+                    on: w.tabs[j],
+                    by_hand: w.by_hand,
+                    tabs: w.tabs,
                     ..Wide::default()
-                }
+                };
+                wide.set(kind, w.by_hand && w.tabs[j]);
+                wide
             }
             _ => Wide::default(),
         };
@@ -3095,12 +3115,7 @@ impl App {
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
-        wide.text_changed(q);
-        if std::mem::take(&mut wide.toggle) {
-            wide.on = !wide.on;
-            wide.not_found = None;
-            wide.by_hand = true;
-        }
+        wide.settle(kind, q);
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
         if !libs {
             return self.search_hits(kind, q, wide.on);
@@ -3115,7 +3130,7 @@ impl App {
             _ => q,
         };
         if hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() {
-            wide.on = true;
+            wide.set(kind, true);
             wide.not_found = Some(pattern.to_string());
             // the project part is empty: the wide list is the library part alone
             let mut v = self.lib_part(kind, q);
