@@ -3074,15 +3074,15 @@ impl App {
         };
         match kind {
             SearchKind::Class => {
-                let mut v = self.index.read().search(q, true, 60);
-                v.extend(self.lib_hits(q, true, 30));
+                let mut v = self.index.read().search_qualified(q, true, 60);
+                v.extend(self.lib_hits(q, true, true, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
             }
             SearchKind::Symbol => {
-                let mut v = self.index.read().search(q, false, 60);
-                v.extend(self.lib_hits(q, false, 30));
+                let mut v = self.index.read().search_qualified(q, false, 60);
+                v.extend(self.lib_hits(q, false, true, 30));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
                 v
@@ -3091,7 +3091,7 @@ impl App {
             SearchKind::Recent => files(q, &mut self.recent.iter(), 60),
             SearchKind::Everywhere => {
                 let mut v = self.index.read().search(q, false, 30);
-                v.extend(self.lib_hits(q, false, 10));
+                v.extend(self.lib_hits(q, false, false, 10));
                 v.extend(files(
                     q,
                     &mut self.project.iter().flat_map(|p| p.files.iter()),

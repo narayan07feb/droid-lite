@@ -43,7 +43,14 @@ impl App {
     }
 
     /// Library hits for Go to class / symbol, ranked like project hits.
-    pub(super) fn lib_hits(&self, q: &str, types_only: bool, limit: usize) -> Vec<Hit> {
+    /// `qualified`: a qualifier (`ui.Main`) also matches the package ([`index::rank_qualified`]).
+    pub(super) fn lib_hits(
+        &self,
+        q: &str,
+        types_only: bool,
+        qualified: bool,
+        limit: usize,
+    ) -> Vec<Hit> {
         if q.is_empty() {
             return Vec::new();
         }
@@ -52,7 +59,12 @@ impl App {
             .syms
             .iter()
             .filter(|s| !types_only || s.kind.is_type());
-        index::rank_by(q, items, |s| &s.name, limit)
+        let equal = |_: &&LibSym, _: &&LibSym| std::cmp::Ordering::Equal;
+        let named = items.clone().map(|s| (&*s.package, None, &*s.name, s));
+        qualified
+            .then(|| index::rank_qualified(q, named, limit, equal))
+            .flatten()
+            .unwrap_or_else(|| index::rank_by(q, items, |s| &s.name, limit))
             .into_iter()
             .map(|(score, s)| lib_hit(s, score))
             .collect()
