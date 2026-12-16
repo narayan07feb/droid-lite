@@ -2935,60 +2935,14 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
     assert!(!wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // keys in one frame count in their order (kittest gives each queued event its own frame)
-    let press = |m: Modifiers, key: Key| Event::Key {
-        key,
-        pressed: true,
-        modifiers: m,
-        repeat: false,
-        physical_key: None,
-    };
-    let frame = |h: &mut Harness<'static, App>, events: Vec<Event>| {
-        h.input_mut().events.extend(events);
-        steps(h, 3);
-    };
-    let back = press(Modifiers::NONE, Key::Backspace);
-    let class = press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    let symbol = press(Modifiers::COMMAND | Modifiers::ALT, Key::O);
-    // Backspace, then the shortcut: Backspace ends the automatic switch, the shortcut turns it on
+    // an edit in the frame of the shortcut comes first: Backspace ends the automatic switch, so
+    // the shortcut turns the library items on
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
-    frame(&mut h, vec![back.clone(), class.clone()]);
+    h.key_press_modifiers(Modifiers::NONE, Key::Backspace);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
-    assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // the shortcut, then Backspace: off by hand, and Backspace leaves it so
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    type_text(&mut h, "ModifierX");
-    assert!(wide(&h));
-    frame(&mut h, vec![class.clone(), back.clone()]);
-    assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
-    assert!(!wide(&h), "{:?}", names(&h));
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // a second press and a switch in one frame: the press counts, so nothing turns on by itself
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    frame(&mut h, vec![class.clone(), symbol.clone()]);
-    type_text(&mut h, "CoreBu");
-    assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // edits on both sides of a press: Backspace ends the automatic switch, the press turns it on,
-    // the text after it keeps it so
-    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
-    type_text(&mut h, "CoreBu");
-    assert!(wide(&h));
-    frame(&mut h, vec![back.clone(), symbol.clone(), Event::Text("ut".into())]);
-    assert_eq!(h.state().search.as_ref().unwrap().query, "CoreBut");
-    assert!(wide(&h) && names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // Backspace, a press and a switch in one frame: the press is kept for Class
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    type_text(&mut h, "ModifierX");
-    assert!(wide(&h));
-    frame(&mut h, vec![back, class, symbol]);
-    assert!(!wide(&h));
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    type_text(&mut h, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a visit to Search Everywhere that changes nothing keeps the other windows' choices
@@ -3014,7 +2968,9 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
     assert!(!wide(&h));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert!(wide(&h));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert!(!wide(&h));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert!(wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
@@ -3059,37 +3015,22 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     set(&mut h, "/x CoreBu");
     assert_eq!(not_found(&h).as_deref(), Some("CoreBu"));
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // edits before a press count one by one: Backspace ends what one letter turned on, the
-    // letter typed again does not, the press turns it on by hand
-    let symbol = press(Modifiers::COMMAND | Modifiers::ALT, Key::O);
-    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
-    type_text(&mut h, "Z");
-    assert!(wide(&h));
-    frame(&mut h, vec![press(Modifiers::NONE, Key::Backspace), Event::Text("Z".into()), symbol]);
-    assert_eq!(h.state().search.as_ref().unwrap().query, "Z");
-    assert!(wide(&h));
-    set(&mut h, "CoreBu");
-    assert!(names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // the keys of a press are not lost for double Shift: Shift, then ⇧⌘T in one frame with
-    // Command let go, keeps Class open
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    type_text(&mut h, "Modifier");
-    let mods = |m| Event::ModifiersChanged(m);
-    frame(&mut h, vec![mods(Modifiers::SHIFT)]);
-    frame(&mut h, vec![mods(Modifiers::NONE)]);
-    let t = |pressed| Event::Key {
-        key: Key::T,
-        pressed,
-        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
-        repeat: false,
-        physical_key: None,
+    // double Shift opens Search Everywhere; double Shift again turns the library items on
+    let shift = |h: &mut Harness<'static, App>| {
+        for m in [Modifiers::SHIFT, Modifiers::NONE] {
+            h.event(Event::ModifiersChanged(m));
+            steps(h, 1);
+        }
     };
-    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-    frame(&mut h, vec![mods(cmd_shift), t(true), t(false), mods(Modifiers::SHIFT)]);
-    let s = h.state().search.as_ref().unwrap();
-    assert_eq!((s.kind, s.query.as_str()), (SearchKind::Class, "Modifier"));
-    frame(&mut h, vec![mods(Modifiers::NONE)]);
+    shift(&mut h);
+    shift(&mut h);
+    assert_eq!(h.state().search.as_ref().unwrap().kind, SearchKind::Everywhere);
+    type_text(&mut h, "Modifier");
+    assert!(!wide(&h) && !names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    shift(&mut h);
+    shift(&mut h);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
+    assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
 }
 
 #[test]

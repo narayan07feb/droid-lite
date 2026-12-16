@@ -724,8 +724,6 @@ pub struct App {
     selected_composable: Option<String>,
     textures: HashMap<PathBuf, (SystemTime, egui::TextureHandle)>,
     shift_down: bool,
-    /// The input after a Go to press in its open window: it runs next frame, after the press.
-    carry: Vec<egui::Event>,
     /// A diff jump to another file, waiting for that file's compare.
     land_jump: Option<diff_view::Land>,
     /// The Next / Previous change shortcuts as text, for the keymap they were made for.
@@ -918,7 +916,6 @@ impl App {
             selected_composable: None,
             textures: HashMap::new(),
             shift_down: false,
-            carry: Vec::new(),
             land_jump: None,
             jump_keys: None,
             last_shift: None,
@@ -2558,44 +2555,6 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.carry.is_empty() {
-            let c = std::mem::take(&mut self.carry);
-            ctx.input_mut(|i| {
-                i.events.splice(0..0, c);
-            });
-        }
-        // with a Go to press in the frame and its window open, take the keys one by one, as Android
-        // Studio does: each edit is searched before the next key, the rest comes next frame (with
-        // its modifier changes, so double Shift sees the keys in order)
-        if self.search.as_ref().is_some_and(|s| Wide::tab(s.kind).is_some()) {
-            let goto: Vec<_> = keymap::bindings(self.keymap)
-                .into_iter()
-                .filter(|(a, _)| {
-                    use Action::*;
-                    matches!(a, GotoClass | GotoFile | GotoSymbol | Everywhere)
-                })
-                .map(|(_, c)| c)
-                .collect();
-            self.carry = ctx.input_mut(|i| {
-                use egui::Event::*;
-                let press = i.events.iter().any(|e| match e {
-                    Key { key, pressed: true, modifiers, .. } => goto
-                        .iter()
-                        .any(|c| c.logical_key == *key && modifiers.matches_logically(c.modifiers)),
-                    _ => false,
-                });
-                let first = i.events.iter().position(|e| {
-                    matches!(e, Text(_) | Paste(_) | Cut | Key { pressed: true, .. })
-                });
-                let Some(at) = first.filter(|_| press) else {
-                    return Vec::new();
-                };
-                i.events.split_off(at + 1)
-            });
-            if !self.carry.is_empty() {
-                ctx.request_repaint();
-            }
-        }
         for (action, chord) in keymap::bindings(self.keymap) {
             if ctx.input_mut(|i| i.consume_shortcut(&chord)) {
                 self.run(action, ctx);
