@@ -2190,6 +2190,40 @@ fn e2e_cmd_hover_shows_declaration_and_usages() {
 }
 
 #[test]
+fn e2e_go_to_with_a_line_opens_the_hit_at_that_line() {
+    let f = Fixture::new("gotoline");
+    let mut h = f.harness();
+    // ⇧⌘O: go to file at line 7, as Android Studio's `UserCard.kt:7`
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R); // Eclipse: Open Resource
+    type_text(&mut h, "UserCard.kt:7");
+    assert_eq!(h.state().search.as_ref().unwrap().hits[0].name, "UserCard.kt");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(
+        tab(&h).path,
+        f.path("app/src/main/java/com/demo/ui/UserCard.kt")
+    );
+    assert_eq!(edit::line_offset(&tab(&h).text, "7:1"), Some(tab(&h).cursor));
+    // ⌘O: a class at a line and column, past the class's own place
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T); // Eclipse: Open Type
+    type_text(&mut h, "UsRe:3:40");
+    assert_eq!(
+        h.state().search.as_ref().unwrap().hits[0].name,
+        "UserRepository"
+    );
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(tab(&h).path, f.path("app/src/main/java/com/demo/data/User.kt"));
+    assert_eq!(edit::line_offset(&tab(&h).text, "3:40"), Some(tab(&h).cursor));
+    // a 0 is no line: the class opens at its own place
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "UsRe:0");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(
+        &tab(&h).text[tab(&h).cursor..tab(&h).cursor + 14],
+        "UserRepository"
+    );
+}
+
+#[test]
 fn e2e_build_shows_compile_errors_in_editor_and_problems() {
     let f = Fixture::new("build");
     let mut h = f.harness();
