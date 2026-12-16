@@ -2923,6 +2923,30 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     type_text(&mut h, "Modifier");
     assert!(names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     assert!(h.state().search.as_ref().unwrap().wide.by_hand);
+    // ... and for the one after it; each window then keeps its own choice, the query kept
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "CoreBu");
+    assert!(names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "CoreBu");
+    assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    assert!(!wide(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // an edit not searched yet comes before the shortcut: the automatic switch has ended, so the
+    // shortcut turns the library items on
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "ModifierX");
+    assert!(wide(&h));
+    {
+        let s = h.state_mut().search.as_mut().unwrap();
+        s.query = "Modifier".into();
+        s.stale = true;
+    }
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // the text that found nothing counts as Java counts it (UTF-16 units); one unit goes at the
     // next change; the text must be in the query, not only at its start

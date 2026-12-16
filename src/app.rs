@@ -414,6 +414,28 @@ struct Wide {
     /// The query that found nothing in the project: why it is on.
     not_found: Option<String>,
     by_hand: bool,
+    /// The choice by hand of each Go to kind of this window (Class, File, Symbol, Everywhere), as
+    /// Android Studio's tabs keep theirs.
+    tabs: [bool; 4],
+}
+
+impl Wide {
+    fn tab(kind: SearchKind) -> Option<usize> {
+        [SearchKind::Class, SearchKind::File, SearchKind::Symbol, SearchKind::Everywhere]
+            .iter()
+            .position(|&k| k == kind)
+    }
+
+    /// The query changed: an automatic switch ends once the query no longer holds the text that
+    /// found nothing (more than one UTF-16 unit, as Java counts).
+    fn text_changed(&mut self, q: &str) {
+        if !self.by_hand
+            && let Some(nf) = &self.not_found
+            && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
+        {
+            *self = Wide::default();
+        }
+    }
 }
 
 /// The usages dropdown: the name, where it opens, the selected row and the declaration to leave out.
@@ -3036,26 +3058,36 @@ impl App {
     /// Android Studio's second press of the shortcut.
     fn open_search(&mut self, kind: SearchKind) {
         if let Some(s) = self.search.as_mut().filter(|s| s.kind == kind && s.pinned.is_empty()) {
+            // an edit not searched yet comes first, as Android Studio's text listener
+            s.wide.text_changed(&s.query);
+            let on = !s.wide.on;
+            let mut tabs = s.wide.tabs;
+            match Wide::tab(kind) {
+                // the choice in Search Everywhere holds for every tab
+                _ if kind == SearchKind::Everywhere => tabs = [on; 4],
+                Some(i) => tabs[i] = on,
+                None => {}
+            }
             s.wide = Wide {
-                on: !s.wide.on,
+                on,
                 not_found: None,
                 by_hand: true,
+                tabs,
             };
             s.stale = true;
             return;
         }
         // as Android Studio's tabs of one window: after a choice by hand nothing turns it on by
-        // itself, and the choice in Search Everywhere holds for every tab
-        let tab = |k| {
-            use SearchKind::*;
-            matches!(k, Class | File | Symbol | Everywhere)
-        };
+        // itself, and each tab keeps its own choice
         let wide = match &self.search {
-            Some(s) if tab(s.kind) && tab(kind) && s.wide.by_hand => Wide {
-                on: s.kind == SearchKind::Everywhere && s.wide.on,
-                not_found: None,
-                by_hand: true,
-            },
+            Some(s) if s.wide.by_hand && Wide::tab(s.kind).is_some() => Wide::tab(kind)
+                .map(|i| Wide {
+                    on: s.wide.tabs[i],
+                    by_hand: true,
+                    tabs: s.wide.tabs,
+                    ..Wide::default()
+                })
+                .unwrap_or_default(),
             _ => Wide::default(),
         };
         self.search = Some(Search {
@@ -3068,12 +3100,11 @@ impl App {
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
-        if !wide.by_hand
-            && let Some(nf) = &wide.not_found
-            && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
-        {
-            *wide = Wide::default();
+        let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
+        if !libs {
+            return self.search_hits(kind, q, wide.on);
         }
+        wide.text_changed(q);
         let hits = self.search_hits(kind, q, wide.on);
         // a `/command ` at the start is not part of the pattern (Java's `^/\S+\s*`)
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
@@ -3083,8 +3114,7 @@ impl App {
             }
             _ => q,
         };
-        let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
-        if libs && hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() {
+        if hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() {
             wide.on = true;
             wide.not_found = Some(pattern.to_string());
             // the project part is empty: the wide list is the library part alone
