@@ -1782,6 +1782,21 @@ mod tests {
             ("Foo$1:3", None, "Foo$1"),
             ("Main:12a", None, "Main:12a"),
             ("", None, ""),
+            // a space, `,` or a symbol after the name fits the pattern too, as in Android Studio
+            ("Api 26", Some(false), "Api"),
+            ("Main,12", Some(true), "Main"),
+            ("foo !", None, "foo"),
+            ("foo.Goo* *", Some(true), "foo.Goo*"),
+            ("foo.Goo*  ", Some(true), "foo.Goo* "),
+            ("!foo:3", None, "!foo"),
+            ("'foo:3", Some(true), "'foo"),
+            ("foo 'bar", None, "foo 'bar"),
+            ("foo !bar", Some(false), "foo !bar"),
+            ("foo\\:3", None, "foo\\"),
+            ("foo \\x", None, "foo \\x"),
+            ("ab$ 3", None, "ab$"),
+            ("ab$ 3", Some(true), "ab$ 3"),
+            ("^ab$", Some(false), "^ab$"),
         ] {
             assert_eq!(goto_name(q, class), want, "{q:?} {class:?}");
         }
