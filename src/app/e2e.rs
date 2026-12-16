@@ -2880,9 +2880,12 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(names(&h).contains(&"ModifierChain".to_string()));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     project_only(&h);
-    // set by hand, it stays off: a class only the library has is not listed
-    h.state_mut().search.as_mut().unwrap().query.clear();
-    type_text(&mut h, "Text");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // ⌥⌘O turned on and off by hand stays off: a name only the library has is not listed
+    for _ in 0..3 {
+        key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    }
+    type_text(&mut h, "CoreBu");
     assert!(!wide(&h) && names(&h).is_empty(), "{:?}", names(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // ⌥⌘O: nothing in the project, so the library items come by themselves ...
