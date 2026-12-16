@@ -2891,7 +2891,10 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(!checked(&h));
     // a click on the checkbox is the same choice by hand
     h.get_by_label("Include non-project items").click();
-    steps(&mut h, 3);
+    h.step();
+    // the rows of the click's own frame already list the library item
+    assert!(h.query_by_label("Modifier").is_some());
+    steps(&mut h, 2);
     assert!(wide(&h) && checked(&h) && names(&h)[0] == "Modifier", "{:?}", names(&h));
     // Escape: the next window starts with project items only, and says so
     key(&mut h, Modifiers::NONE, Key::Escape);
