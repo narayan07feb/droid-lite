@@ -1133,18 +1133,19 @@ pub fn rank_paths<'a, T>(
         return None;
     }
     // as IntelliJ: a path ending in `/` names a folder, no file; `.` parts go and `..` takes
-    // the part before it (`a/./b`, `a/../b`), then the slashes at the start go
+    // the part before it (`a/./b`, `a/../b`), empty parts go (`/a`, `a//b`)
+    let folder = query.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for s in query.split('/') {
         match s {
-            "." => {}
+            "" | "." => {}
             ".." => _ = parts.pop(),
             s => parts.push(s),
         }
     }
     let q = parts.join("/");
-    let q = q.trim_start_matches('/');
-    if q.is_empty() || q.ends_with('/') {
+    let q = q.as_str();
+    if q.is_empty() || folder {
         return Some(Vec::new());
     }
     let name_of = |p: &'a str| p.rsplit('/').next().unwrap_or(p);
@@ -1577,7 +1578,7 @@ mod tests {
         // a star or a space in the folder part, two slashes, past the 1000 letter cut: no fault
         assert_eq!(paths("u*/Main", &ui), ["ui/MainActivity.kt"]);
         assert_eq!(paths("ui /Main", &ui), ["ui/MainActivity.kt"]);
-        paths("ui//Main", &ui);
+        assert_eq!(paths("ui//Main", &ui), ["ui/MainActivity.kt"]);
         let long = format!("{}/Main", "a".repeat(2100));
         assert!(rank_paths(&long, ui.iter().map(|p| (*p, *p)), 60).is_some());
         // a folder outside ASCII, a path outside the project (a recent file)
