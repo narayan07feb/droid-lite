@@ -2935,8 +2935,8 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
     assert!(!wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // an edit in the frame of the shortcut comes first: Backspace ends the automatic switch, so
-    // the shortcut turns the library items on
+    // Backspace, then the shortcut (kittest runs each in its own frame): Backspace ends the
+    // automatic switch, so the shortcut turns the library items on
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
