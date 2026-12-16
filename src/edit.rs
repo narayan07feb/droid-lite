@@ -127,7 +127,7 @@ pub fn move_lines(text: &str, sel: Range<usize>, up: bool) -> Option<(String, us
     Some((out, cursor))
 }
 
-/// Byte offset of "line" or "line:column" (1-based), clamped to the text.
+/// Byte offset of "line" or "line:column" (1-based, the column in characters), clamped to the text.
 pub fn line_offset(text: &str, spec: &str) -> Option<usize> {
     let mut parts = spec.trim().split(':');
     let line: usize = parts.next()?.trim().parse().ok()?;
@@ -140,10 +140,10 @@ pub fn line_offset(text: &str, spec: &str) -> Option<usize> {
         .take(line.max(1) - 1)
         .map(str::len)
         .sum();
-    let line_len = text[start.min(text.len())..]
-        .find('\n')
-        .unwrap_or(text.len() - start.min(text.len()));
-    Some(start.min(text.len()) + (col.max(1) - 1).min(line_len))
+    let rest = &text[start.min(text.len())..];
+    let row = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let at = row.char_indices().nth(col.max(1) - 1);
+    Some(start.min(text.len()) + at.map_or(row.len(), |(i, _)| i))
 }
 
 /// Every match of `query`, optionally case-sensitive and whole-word only.
@@ -349,6 +349,9 @@ mod tests {
         assert_eq!(line_offset(T, "3:5"), Some(12));
         assert_eq!(line_offset(T, "99"), Some(T.len()));
         assert_eq!(line_offset(T, "x"), None);
+        // the column counts characters: never inside a letter of more than one byte
+        assert_eq!(line_offset("// éabc\nx", "1:5"), Some(5));
+        assert_eq!(line_offset("// éabc\nx", "1:99"), Some(8));
     }
 
     #[test]
