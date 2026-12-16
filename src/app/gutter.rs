@@ -572,13 +572,9 @@ impl App {
     /// A popup to choose one of several targets (implementations, declarations).
     pub(super) fn pick(&mut self, title: String, hits: Vec<Hit>) {
         self.search = Some(Search {
-            kind: SearchKind::Pick,
-            query: String::new(),
-            hits: Vec::new(),
-            selected: 0,
-            stale: true,
             pinned: hits,
             title: Some(title),
+            ..Search::new(SearchKind::Pick)
         });
     }
 

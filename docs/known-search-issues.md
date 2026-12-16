@@ -43,3 +43,23 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 
 - Repro: query `Main*xml` on a name `main_activity.xml`, or `A*.html` on `after.html`. Expected (Android Studio): found. Actual: not found. `Main` alone finds `main_activity.xml`.
 - Cause, by design (project lead's call on the `*` change): a `*` inside works as a space, and a query with a capital and a space keeps nucleo's smart case. It also keeps Android Studio's rule that a capital after a `*` starts a word: `*get*A` does not find `getClass`.
+
+## 9. Go to: keys in one frame and Android Studio's search delay
+
+Droid Lite runs one search of a Go to window per frame. Android Studio takes the keys one by one and searches 100 ms after the last change. So some fast key sequences give a different "include non-project items" state than Android Studio. Master has the same kind of difference for other keys (Enter before the frame's typing, two shortcuts in one frame run in binding order).
+
+Found by review rounds 6 to 9 of the "project items first" change. Each case needs two or more input events in one frame (about 16 ms), or a press before the 100 ms search ends.
+
+### Cases (fixture of the e2e test `e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_press`)
+
+1. Class `ModifierX` (on by itself), then in one frame: the Class shortcut, then Backspace. Android Studio: off by hand. Droid Lite: the edit is searched first, then the press: on.
+2. Class open, then in one frame: the Class shortcut, then the Symbol shortcut. The shortcuts run in binding order. A press that waits is lost at the switch.
+3. Symbol `CoreBu` (on by itself), then in one frame: Backspace, the Symbol shortcut, text `ut`. Android Studio: on by hand. Droid Lite: all edits first, then the press: off.
+4. Class `ModifierX` (on by itself), then in one frame: Backspace, the Class shortcut, the Symbol shortcut. Back in Class, Android Studio has it on; Droid Lite may not.
+5. Symbol `Z` (on by itself), then in one frame: Backspace, `Z`, the Symbol shortcut. Android Studio sees the empty text and turns it off before the press turns it on. Droid Lite sees only the final `Z`.
+6. Symbol, type `CoreBu` and press the Symbol shortcut within 100 ms. Android Studio: the press comes before the delayed search, so it turns it on by hand. Droid Lite: the search runs first (on by itself), then the press turns it off.
+7. Symbol `CoreBu` (on), select all, then in one frame: Backspace and a paste of `/CoreBu`. Android Studio sees the empty text (off), then a command only. Droid Lite sees `/CoreBu`, which contains `CoreBu`: stays on.
+
+### What a fix needs
+
+Process the input events of a frame one at a time for the search window (each edit, then a search, then the next key), and model the 100 ms delay of the search. A tried fix (move the events after a Go to press to the next frame) changed the input of every window and kept making new cases, so it was removed.
