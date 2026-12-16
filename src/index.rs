@@ -665,6 +665,16 @@ impl Index {
 
     /// Fuzzy "Go to class" (types only) or "Go to symbol" (everything).
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
+        self.find(query, types_only, limit, false)
+    }
+
+    /// [`Index::search`] where a qualifier (`ui.Main`) also matches the package and container: Go
+    /// to Class and Symbol. Search Everywhere keeps the name search, so its files keep their place.
+    pub fn search_qualified(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
+        self.find(query, types_only, limit, true)
+    }
+
+    fn find(&self, query: &str, types_only: bool, limit: usize, qualified: bool) -> Vec<Hit> {
         // the map's own order changes with each start: equal hits go by path (an empty query takes
         // the first files by path; walking them all that way for each key typed is slower)
         // (only stars and spaces: every name, as an empty query)
@@ -682,9 +692,10 @@ impl Index {
         };
         type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
         let by_path = |a: &Item, b: &Item| a.0.cmp(b.0);
-        // a qualifier (`ui.Main`): the package and container too
-        let qualified = items().map(|x| (&*x.1.package, x.2.container.as_deref(), &*x.2.name, x));
-        rank_qualified(query, qualified, limit, by_path)
+        let named = items().map(|x| (&*x.1.package, x.2.container.as_deref(), &*x.2.name, x));
+        qualified
+            .then(|| rank_qualified(query, named, limit, by_path))
+            .flatten()
             .unwrap_or_else(|| {
                 rank(query, CaseMatching::Ignore, items(), |x| &x.2.name, limit, by_path)
             })
@@ -1126,6 +1137,9 @@ pub fn rank_names<'a>(
     rank(query, CaseMatching::Smart, names, |n| n, limit, |a, b| a.cmp(b))
 }
 
+/// The score added to an exact qualified match (`foo.Bar` for foo.Bar).
+const EXACT: u32 = 1_000_000;
+
 /// `letters` then `sep` found in order in `hay`, in any case: how much of `hay` follows them.
 fn letters_gap(letters: &[char], sep: char, hay: &str) -> Option<usize> {
     let hay = hay.to_lowercase();
@@ -1153,8 +1167,9 @@ pub fn rank_qualified<'a, T>(
     if query.contains(['!', '^', '\'', '$', '\\']) {
         return None;
     }
-    // `#` names a member as `.` does (`pkg.Cls#method` from Copy Reference)
-    let query = query.replace('#', ".");
+    // as IntelliJ: an `@` before an annotation goes; `#` names a member as `.` does
+    // (`pkg.Cls#method` from Copy Reference)
+    let query = query.strip_prefix('@').unwrap_or(query).replace('#', ".");
     let (qual, name) = query.rsplit_once('.')?;
     if name.is_empty() || !name.is_ascii() {
         return None;
@@ -1162,6 +1177,7 @@ pub fn rank_qualified<'a, T>(
     let letters: Vec<char> =
         qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
     let exact = format!(".{qual}.");
+    let typed = name.trim_end();
     // each package and container once: (gap, length, the typed qualifier ends it)
     let mut fit = HashMap::new();
     let kept = items.filter_map(|(package, container, n, t)| {
@@ -1173,14 +1189,15 @@ pub fn rank_qualified<'a, T>(
             let end = format!(".{hay}").ends_with(&exact);
             (letters_gap(&letters, '.', &hay), hay.len(), end)
         });
-        Some((!(end && n == name), gap?, len, n, t))
+        Some((!(end && n == typed), gap?, len, n, t))
     });
     type Q<'b, T> = (bool, usize, usize, &'b str, T);
     let order = |a: &Q<T>, b: &Q<T>| {
         (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| tie(&a.4, &b.4))
     };
     let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.3, limit, order);
-    Some(ranked.into_iter().map(|(s, x)| (s, x.4)).collect())
+    // as IntelliJ's EXACT_MATCH_BONUS: an exact one stays in a list that joins other lists
+    Some(ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect())
 }
 
 /// Go to File with a folder in the query (`foo/index`), as IntelliJ's `GotoFileItemProvider`: the
@@ -1648,6 +1665,16 @@ mod tests {
         for q in qs.into_iter().chain(["ui.Mé"]) {
             assert!(ask(q, &ui, 60).is_none(), "{q}");
         }
+        // an exact qualified end gets IntelliJ's bonus, also with a space at the end; `@` goes
+        let bars = [("foo.p", None, "Bar"), ("foo", None, "Bar")];
+        let v = ask("foo.Bar ", &bars, 60).unwrap();
+        assert!(v[0].1 .0 == "foo" && v[0].0 >= EXACT && v[1].0 < EXACT);
+        assert_eq!(names("@foo.Bar", &bars).len(), 2);
+        // a project search: Go to Class and Symbol take the qualifier, Everywhere keeps the names
+        let i = index();
+        let user = |h: Vec<Hit>| h.into_iter().map(|h| h.detail).collect::<Vec<_>>();
+        assert_eq!(user(i.search_qualified("data.User", true, 10)).len(), 2);
+        assert!(i.search("data.User", true, 10).is_empty());
         // the qualifier is matched before the limit
         let mut all: Vec<D> = (0..100).map(|i| (&*format!("p{i}").leak(), None, "Main")).collect();
         all.push(("want", None, "Main"));
