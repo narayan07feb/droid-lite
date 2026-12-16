@@ -1174,30 +1174,47 @@ pub fn rank_qualified<'a, T>(
     if name.is_empty() || !name.is_ascii() {
         return None;
     }
-    let letters: Vec<char> =
-        qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
-    let exact = format!(".{qual}.");
-    let typed = name.trim_end();
-    // each package and container once: (gap, length, the typed qualifier ends it)
-    let mut fit = HashMap::new();
-    let kept = items.filter_map(|(package, container, n, t)| {
-        let &mut (gap, len, end) = fit.entry((package, container)).or_insert_with(|| {
-            let mut hay = String::new();
-            for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
-                hay = hay + s + ".";
-            }
-            let end = format!(".{hay}").ends_with(&exact);
-            (letters_gap(&letters, '.', &hay), hay.len(), end)
+    let items: Vec<_> = items.collect();
+    // one pass: the name ranked among the items whose package and container match `qual`
+    let pass = |qual: &str, name: &str| -> Vec<(u32, usize)> {
+        let letters: Vec<char> =
+            qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
+        // as IntelliJ: a query with a `*` names nothing exactly
+        let exact = (!query.contains('*')).then(|| format!(".{qual}."));
+        let typed = name.trim_end();
+        // each package and container once: (gap, length, the typed qualifier ends it)
+        let mut fit = HashMap::new();
+        let kept = items.iter().enumerate().filter_map(|(i, &(package, container, n, _))| {
+            let &mut (gap, len, end) = fit.entry((package, container)).or_insert_with(|| {
+                let mut hay = String::new();
+                for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
+                    hay = hay + s + ".";
+                }
+                let end = exact.as_ref().is_some_and(|e| format!(".{hay}").ends_with(e));
+                (letters_gap(&letters, '.', &hay), hay.len(), end)
+            });
+            Some((!(end && n == typed), gap?, len, n, i))
         });
-        Some((!(end && n == typed), gap?, len, n, t))
-    });
-    type Q<'b, T> = (bool, usize, usize, &'b str, T);
-    let order = |a: &Q<T>, b: &Q<T>| {
-        (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| tie(&a.4, &b.4))
+        type Q<'b> = (bool, usize, usize, &'b str, usize);
+        let order = |a: &Q, b: &Q| {
+            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| tie(&items[a.4].3, &items[b.4].3))
+        };
+        let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.3, limit, order);
+        // as IntelliJ's EXACT_MATCH_BONUS: an exact one stays in a list that joins other lists
+        ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect()
     };
-    let ranked = rank(name, CaseMatching::Ignore, kept, |x| x.3, limit, order);
-    // as IntelliJ's EXACT_MATCH_BONUS: an exact one stays in a list that joins other lists
-    Some(ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect())
+    let mut hits = pass(qual, name);
+    // as IntelliJ: the part after a `*` in the name is a name too, so the `*` may take dots
+    // (`foo.Goo*method` finds foo.Goo.method)
+    if let Some((before, after)) = name.rsplit_once('*').filter(|x| !x.1.trim().is_empty()) {
+        let seen: HashSet<usize> = hits.iter().map(|x| x.1).collect();
+        let more = pass(&format!("{qual}.{before}"), after);
+        hits.extend(more.into_iter().filter(|x| !seen.contains(&x.1)));
+        hits.sort_by_key(|x| std::cmp::Reverse(x.0));
+        hits.truncate(limit);
+    }
+    let mut items: Vec<Option<T>> = items.into_iter().map(|x| Some(x.3)).collect();
+    Some(hits.into_iter().filter_map(|(s, i)| Some((s, items[i].take()?))).collect())
 }
 
 /// Go to File with a folder in the query (`foo/index`), as IntelliJ's `GotoFileItemProvider`: the
@@ -1643,6 +1660,10 @@ mod tests {
         // test_find_method_by_qualified_name: the class counts, parts may be left out, `#` too
         let goo = [("foo.bar", Some("Goo"), "zzzZzz")];
         let qs = ["goo.zzzZzz", "foo.bar.goo.zzzZzz", "foo.zzzZzz", "bar.goo.zzzZzz", "Goo#zzzZzz"];
+        // test_allow_name_separators_inside_wildcard: a `*` may take the dots
+        assert_eq!(names("foo.Goo*zzz", &goo), ["foo.bar.Goo.zzzZzz"]);
+        assert_eq!(names("foo.bar*Goo", &[("foo.bar", None, "Goo")]), ["foo.bar.Goo"]);
+        assert!(ask("foo.Goo*zzz", &[("foo", Some("Goo"), "zzz")], 60).unwrap()[0].0 < EXACT);
         for q in qs {
             assert_eq!(names(q, &goo), ["foo.bar.Goo.zzzZzz"], "{q}");
         }
