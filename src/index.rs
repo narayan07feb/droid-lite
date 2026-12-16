@@ -1211,26 +1211,21 @@ pub fn rank_qualified<'a, T>(
         hits.truncate(limit);
     };
     let mut hits = pass(Some(qual), name);
-    // as IntelliJ: the part after each `*` in the name is a name too, among the items whose whole
-    // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`)
-    if name.contains('*') {
+    // as IntelliJ: the part after a `*` in the name is a name too, among the items whose whole
+    // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`).
+    // The part after the last `*` is in each longer one, so it alone finds all they find
+    let after = name.rsplit_once('*').map_or("", |x| x.1);
+    if !after.trim().is_empty() {
         let whole = query.replace('*', "");
         let full = |i: &usize| {
             let (p, c, n, _) = &items[*i];
             let parts = [*p, c.unwrap_or(""), *n].into_iter().filter(|s| !s.is_empty());
             parts.collect::<Vec<_>>().join(".")
         };
-        let fit: Vec<usize> = (0..items.len()).filter(|i| in_order(&whole, &full(i))).collect();
+        let fit = (0..items.len()).filter(|i| in_order(&whole, &full(i))).map(|i| (i, items[i].2));
         let by = |a: &(usize, &str), b: &(usize, &str)| tie(&items[a.0].3, &items[b.0].3);
-        // (a run of stars is one)
-        for (i, _) in name.match_indices('*').filter(|&(i, _)| !name[..i].ends_with('*')) {
-            if !name[i + 1..].trim().is_empty() {
-                let after = &name[i + 1..];
-                let at = fit.iter().map(|&i| (i, items[i].2));
-                let more = rank(after, CaseMatching::Ignore, at, |x| x.1, limit, by);
-                merge(&mut hits, more.into_iter().map(|(s, x)| (s, x.0)).collect());
-            }
-        }
+        let more = rank(after, CaseMatching::Ignore, fit, |x| x.1, limit, by);
+        merge(&mut hits, more.into_iter().map(|(s, x)| (s, x.0)).collect());
     }
     // a `#` may be part of a name in backticks (`issue#123`): master's own hits for it, as they
     // were, first
@@ -1704,6 +1699,10 @@ mod tests {
         let mut runs: Vec<D> = (0..60).map(in_goo).collect();
         runs.push(("demo", None, "Goo#run"));
         assert!(names("Goo#run", &runs).contains(&"demo.Goo#run".to_string()));
+        // its score keeps it first when the lists join
+        assert!(ask("Goo#run", &runs, 60).unwrap()[0].0 >= 2 * EXACT);
+        let long = format!("ui.{}MAIN", "*".repeat(97));
+        assert_eq!(names(&long, &[("ui", None, "Main")]).len(), 1);
         assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
         let issue = |i| (&*format!("p{i}").leak(), None, "issue#123");
         let mut issues: Vec<D> = vec![("a.very.long.package", None, "issue#123")];
