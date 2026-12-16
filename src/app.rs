@@ -3046,7 +3046,9 @@ impl App {
                 if Wide::tab(s.kind).is_some() {
                     let mut on = s.wide.on;
                     if ui.checkbox(&mut on, "Include non-project items").clicked() {
+                        // searched now, so the rows below show the state the box shows
                         s.wide.toggle = !s.wide.toggle;
+                        self.refresh(&mut s);
                     }
                 }
                 egui::ScrollArea::vertical()

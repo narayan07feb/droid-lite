@@ -6,7 +6,7 @@ use super::*;
 use crate::icons as ic;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::Queryable;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -2867,7 +2867,8 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     // the sign of the state, as Android Studio's checkbox in the window
     let checked = |h: &Harness<'static, App>| {
         let node = h.get_by_label("Include non-project items");
-        node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        let toggled = egui_kittest::kittest::NodeT::accesskit_node(&node).toggled();
+        toggled == Some(egui::accesskit::Toggled::True)
     };
     // ⇧⌘T: the project has a match, so the library's `Modifier` is not listed
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
@@ -2894,6 +2895,7 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(wide(&h) && checked(&h) && names(&h)[0] == "Modifier", "{:?}", names(&h));
     // Escape: the next window starts with project items only, and says so
     key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().search.is_none());
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert!(!checked(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
