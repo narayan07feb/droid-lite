@@ -2995,6 +2995,15 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     set(&mut h, "xCoreBut");
     assert_eq!(not_found(&h).as_deref(), Some("CoreBu"));
     key(&mut h, Modifiers::NONE, Key::Escape);
+    // a second press with the text unchanged turns off what one letter turned on
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "Z");
+    assert!(wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    assert!(!wide(&h));
+    set(&mut h, "CoreBu");
+    assert!(names(&h).is_empty(), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
     // ⌘3: a project with no hit turns it on here too; a `/command ` at the start is not the text
     key(&mut h, Modifiers::COMMAND, Key::Num3);
     type_text(&mut h, "CoreBu");

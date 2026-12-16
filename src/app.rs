@@ -420,6 +420,8 @@ struct Wide {
     /// The shortcut was pressed again: turn it on or off at the next search, after the edits of
     /// that frame.
     toggle: bool,
+    /// The query of the last search: the text rule runs only when it changed.
+    last: String,
 }
 
 impl Wide {
@@ -445,13 +447,15 @@ impl Wide {
     /// that found nothing (more than one UTF-16 unit, as Java counts); then a second press of the
     /// shortcut turns it on or off by hand.
     fn settle(&mut self, kind: SearchKind, q: &str) {
-        if !self.by_hand
+        if q != self.last
+            && !self.by_hand
             && let Some(nf) = &self.not_found
             && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
         {
             self.set(kind, false);
             self.not_found = None;
         }
+        self.last = q.to_string();
         if std::mem::take(&mut self.toggle) {
             self.set(kind, !self.on);
             self.not_found = None;
@@ -3032,9 +3036,6 @@ impl App {
                         .hint_text(hint),
                 );
                 r.request_focus();
-                if r.changed() || s.wide.toggle {
-                    self.refresh(&mut s);
-                }
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
@@ -3056,6 +3057,10 @@ impl App {
                             }
                         }
                     });
+                // after the rows, so a click acts on the list it was made on
+                if r.changed() || s.wide.toggle {
+                    self.refresh(&mut s);
+                }
             });
         if let Some((p, o)) = chosen {
             if s.kind == SearchKind::Actions {
