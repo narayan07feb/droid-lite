@@ -1713,6 +1713,10 @@ mod tests {
         assert_eq!(names("foo.Goo*zzz* ", &[("foo", Some("Goo"), "zzz")]).len(), 1);
         assert_eq!(names("foo.Goo* *", &[("foo", Some("Goo"), "zzz")]).len(), 1);
         assert_eq!(names("foo.bar*Goo* *", &[("foo.bar", Some("Goo"), "zzz")]).len(), 1);
+        // the last part still picks: `foo.Gooz.zz` has the letters, not `zzz` in its name
+        let near = [("foo", Some("Gooz"), "zz")];
+        assert!(names("foo.Goo*zzz", &near).is_empty());
+        assert!(names("foo.Goo*zzz*", &near).is_empty());
         assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
         let issue = |i| (&*format!("p{i}").leak(), None, "issue#123");
         let mut issues: Vec<D> = vec![("a.very.long.package", None, "issue#123")];
