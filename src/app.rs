@@ -3130,10 +3130,18 @@ impl App {
             wide.text(kind, q);
         }
         wide.press(kind);
+        // Search Everywhere asks each part with that part's own choice (Symbol lists classes too)
+        let chose = |k| Wide::tab(k).is_some_and(|i| wide.tabs[i]);
+        let every = kind == SearchKind::Everywhere;
+        let lib = if wide.on || every && chose(SearchKind::Symbol) {
+            Some(false)
+        } else {
+            (every && chose(SearchKind::Class)).then_some(true)
+        };
         if !libs {
-            return self.search_hits(kind, q, wide.on);
+            return self.search_hits(kind, q, lib);
         }
-        let hits = self.search_hits(kind, q, wide.on);
+        let hits = self.search_hits(kind, q, lib);
         // a `/command ` at the start is not part of the pattern (Java's `^/\S+\s*`)
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
         let pattern = match q.strip_prefix('/') {
@@ -3146,27 +3154,29 @@ impl App {
             wide.set(kind, true);
             wide.not_found = Some(pattern.to_string());
             // the project part is empty: the wide list is the library part alone
-            let mut v = self.lib_part(kind, q);
+            let mut v = self.lib_part(kind, q, false);
             v.sort_by_key(|h| std::cmp::Reverse(h.score));
             return v;
         }
         hits
     }
 
-    /// The library items of a Go to window, for its "include non-project items".
-    fn lib_part(&self, kind: SearchKind, q: &str) -> Vec<Hit> {
+    /// The library items of a Go to window, for its "include non-project items"; `types`: in
+    /// Search Everywhere, only the classes.
+    fn lib_part(&self, kind: SearchKind, q: &str, types: bool) -> Vec<Hit> {
         match kind {
             SearchKind::Class => self.lib_hits(&index::goto_name(q, Some(true)), true, true, 30),
             SearchKind::Symbol => self.lib_hits(&index::goto_name(q, Some(false)), false, true, 30),
             SearchKind::Everywhere => {
-                self.lib_hits(&index::goto_name(q, Some(false)), false, false, 10)
+                self.lib_hits(&index::goto_name(q, Some(false)), types, false, 10)
             }
             _ => Vec::new(),
         }
     }
 
-    /// `wide`: with the library items (Android Studio's "include non-project items").
-    fn search_hits(&self, kind: SearchKind, q: &str, wide: bool) -> Vec<Hit> {
+    /// `lib`: with the library items (Android Studio's "include non-project items"), in Search
+    /// Everywhere only the classes when `Some(true)`.
+    fn search_hits(&self, kind: SearchKind, q: &str, lib: Option<bool>) -> Vec<Hit> {
         let root = self
             .project
             .as_ref()
@@ -3221,8 +3231,8 @@ impl App {
             SearchKind::Class => {
                 let name = &index::goto_name(q, Some(true));
                 let mut v = self.index.read().search_qualified(name, true, 60);
-                if wide {
-                    v.extend(self.lib_part(kind, q));
+                if let Some(types) = lib {
+                    v.extend(self.lib_part(kind, q, types));
                 }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
@@ -3231,8 +3241,8 @@ impl App {
             SearchKind::Symbol => {
                 let name = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search_qualified(name, false, 60);
-                if wide {
-                    v.extend(self.lib_part(kind, q));
+                if let Some(types) = lib {
+                    v.extend(self.lib_part(kind, q, types));
                 }
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v.truncate(60);
@@ -3248,8 +3258,8 @@ impl App {
                 // each part reads the query as its own Go to does
                 let sym = &index::goto_name(q, Some(false));
                 let mut v = self.index.read().search(sym, false, 30);
-                if wide {
-                    v.extend(self.lib_part(kind, q));
+                if let Some(types) = lib {
+                    v.extend(self.lib_part(kind, q, types));
                 }
                 v.extend(files(
                     &index::goto_name(q, None),

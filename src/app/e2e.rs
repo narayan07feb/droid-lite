@@ -2951,6 +2951,16 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(wide(&h));
     key(&mut h, Modifiers::COMMAND, Key::Num3);
     assert!(!wide(&h));
+    // ... and Search Everywhere asks the class part with Class's choice: library classes only
+    type_text(&mut h, "Modifier");
+    assert!(names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    {
+        let s = h.state_mut().search.as_mut().unwrap();
+        s.query = "CoreBu".into();
+        s.stale = true;
+    }
+    steps(&mut h, 3);
+    assert!(!names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert!(wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
