@@ -3041,6 +3041,14 @@ impl App {
                         .hint_text(hint),
                 );
                 r.request_focus();
+                // Android Studio's sign of the state; a click is a choice by hand, as the shortcut
+                // again
+                if Wide::tab(s.kind).is_some() {
+                    let mut on = s.wide.on;
+                    if ui.checkbox(&mut on, "Include non-project items").clicked() {
+                        s.wide.toggle = !s.wide.toggle;
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {

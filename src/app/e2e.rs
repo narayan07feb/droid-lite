@@ -6,7 +6,7 @@ use super::*;
 use crate::icons as ic;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -2864,9 +2864,15 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
         s.hits.iter().map(|x| x.name.clone()).collect()
     };
     let wide = |h: &Harness<'static, App>| h.state().search.as_ref().unwrap().wide.on;
+    // the sign of the state, as Android Studio's checkbox in the window
+    let checked = |h: &Harness<'static, App>| {
+        let node = h.get_by_label("Include non-project items");
+        node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
     // ⇧⌘T: the project has a match, so the library's `Modifier` is not listed
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "Modifier");
+    assert!(!checked(&h));
     let project_only = |h: &Harness<'static, App>| {
         let n = names(h);
         let has = |x: &str| n.iter().any(|y| y == x);
@@ -2878,8 +2884,18 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert_eq!(names(&h)[0], "Modifier", "{:?}", names(&h));
     assert!(names(&h).contains(&"ModifierChain".to_string()));
+    assert!(checked(&h));
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     project_only(&h);
+    assert!(!checked(&h));
+    // a click on the checkbox is the same choice by hand
+    h.get_by_label("Include non-project items").click();
+    steps(&mut h, 3);
+    assert!(wide(&h) && checked(&h) && names(&h)[0] == "Modifier", "{:?}", names(&h));
+    // Escape: the next window starts with project items only, and says so
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(!checked(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // ⌥⌘O turned on and off by hand stays off: a name only the library has is not listed
     for _ in 0..3 {
@@ -2895,7 +2911,7 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(!wide(&h) && !names(&h).contains(&"Repo".to_string()), "{:?}", names(&h));
     h.state_mut().search.as_mut().unwrap().query.clear();
     type_text(&mut h, "CoreBu");
-    assert!(wide(&h));
+    assert!(wide(&h) && checked(&h));
     assert!(names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
     // ... and stay while the query holds that text ...
     type_text(&mut h, "t");
