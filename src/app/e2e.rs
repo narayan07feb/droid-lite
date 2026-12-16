@@ -2901,6 +2901,10 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(h.state().search.is_none());
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     assert!(!checked(&h));
+    // a click in a fresh window is itself a choice by hand: nothing switches by itself after it
+    h.get_by_label("Include non-project items").click();
+    steps(&mut h, 3);
+    assert!(checked(&h) && h.state().search.as_ref().unwrap().wide.by_hand);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // ⌥⌘O turned on and off by hand stays off: a name only the library has is not listed
     for _ in 0..3 {
