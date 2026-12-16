@@ -38,3 +38,8 @@ Faults in name search that the earlier search had too. Each one has a repro. The
 - Repro: query `C++` (or `C++*`) on a name `c++.kt`. Expected (Android Studio): found. Actual: not found. Also a query of 100 or more characters with a capital, with or without `*`.
 - Cause: the Go to letter-case rule ignores case only for one word of letters, digits and `_ . -` under 100 characters; other queries with a capital use nucleo's smart case, as before that rule.
 - Android Studio past 100 characters matches the letters in order as one piece and skips spaces in the name (`MinusculeMatcherImpl.matchBySubstring`), so it can find a name with fewer letters than the query (`new` + 96 `*` + `filex` on `New File`). Droid Lite does not copy that.
+
+## 8. A capital query with a `*` inside keeps the case of each letter
+
+- Repro: query `Main*xml` on a name `main_activity.xml`, or `A*.html` on `after.html`. Expected (Android Studio): found. Actual: not found. `Main` alone finds `main_activity.xml`.
+- Cause, by design (project lead's call on the `*` change): a `*` inside works as a space, and a query with a capital and a space keeps nucleo's smart case. It also keeps Android Studio's rule that a capital after a `*` starts a word: `*get*A` does not find `getClass`.

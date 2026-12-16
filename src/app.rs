@@ -3046,7 +3046,25 @@ impl App {
             p.file_name().and_then(|n| n.to_str()).unwrap_or("")
         }
         let files = |q: &str, paths: &mut dyn Iterator<Item = &PathBuf>, limit| -> Vec<Hit> {
-            index::rank_by(q, paths, file_name, limit)
+            let ranked = match q.contains('/') {
+                // a folder in the query: matched on the path from the project root
+                true => {
+                    // from the root folder's name: `proj/app/x` and `app/x` both match
+                    let base = root.parent().unwrap_or(&root);
+                    let rel: Vec<_> = paths
+                        .map(|p| {
+                            let s = p.strip_prefix(base).unwrap_or(p).to_string_lossy();
+                            (s.replace(std::path::MAIN_SEPARATOR, "/"), p)
+                        })
+                        .collect();
+                    index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_str(), *p)), limit)
+                        .unwrap_or_else(|| {
+                            index::rank_by(q, rel.iter().map(|x| x.1), file_name, limit)
+                        })
+                }
+                false => index::rank_by(q, paths, file_name, limit),
+            };
+            ranked
                 .into_iter()
                 .map(|(score, p)| Hit {
                     score,
