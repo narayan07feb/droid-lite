@@ -1169,31 +1169,36 @@ pub fn rank_qualified<'a, T>(
     }
     // as IntelliJ: an `@` before an annotation goes; `#` names a member as `.` does
     // (`pkg.Cls#method` from Copy Reference)
+    let raw = query;
     let query = query.strip_prefix('@').unwrap_or(query).replace('#', ".");
     let (qual, name) = query.rsplit_once('.')?;
     if name.is_empty() || !name.is_ascii() {
         return None;
     }
     let items: Vec<_> = items.collect();
-    // one pass: the name ranked among the items whose package and container match `qual`
-    let pass = |qual: &str, name: &str| -> Vec<(u32, usize)> {
+    // one pass: `name` ranked among the items whose package and container match `qual` (none: all);
+    // `whole`: the letters of the whole query in order in the whole name, too
+    let pass = |qual: Option<&str>, name: &str, whole: Option<&str>| -> Vec<(u32, usize)> {
         let letters: Vec<char> =
-            qual.to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
-        // as IntelliJ: a query with a `*` names nothing exactly
-        let exact = (!query.contains('*')).then(|| format!(".{qual}."));
+            qual.unwrap_or("").to_lowercase().chars().filter(|&c| c != '*' && c != ' ').collect();
+        let exact = qual.map(|q| format!(".{q}."));
         let typed = name.trim_end();
-        // each package and container once: (gap, length, the typed qualifier ends it)
+        // each package and container once: (gap, length, the typed qualifier ends it, the text)
         let mut fit = HashMap::new();
         let kept = items.iter().enumerate().filter_map(|(i, &(package, container, n, _))| {
-            let &mut (gap, len, end) = fit.entry((package, container)).or_insert_with(|| {
+            let (gap, len, end, hay) = fit.entry((package, container)).or_insert_with(|| {
                 let mut hay = String::new();
                 for s in [package, container.unwrap_or("")].into_iter().filter(|s| !s.is_empty()) {
                     hay = hay + s + ".";
                 }
                 let end = exact.as_ref().is_some_and(|e| format!(".{hay}").ends_with(e));
-                (letters_gap(&letters, '.', &hay), hay.len(), end)
+                let gap = if qual.is_some() { letters_gap(&letters, '.', &hay) } else { Some(0) };
+                (gap, hay.len(), end, hay)
             });
-            Some((!(end && n == typed), gap?, len, n, i))
+            if whole.is_some_and(|w| !in_order(w, &format!("{hay}{n}"))) {
+                return None;
+            }
+            Some((!(*end && n == typed), (*gap)?, *len, n, i))
         });
         type Q<'b> = (bool, usize, usize, &'b str, usize);
         let order = |a: &Q, b: &Q| {
@@ -1203,19 +1208,26 @@ pub fn rank_qualified<'a, T>(
         // as IntelliJ's EXACT_MATCH_BONUS: an exact one stays in a list that joins other lists
         ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect()
     };
-    let mut hits = pass(qual, name);
-    // as IntelliJ: the part after each `*` in the name is a name too, so a `*` may take dots
-    // (`foo.Goo*method` finds foo.Goo.method)
-    for (i, _) in name.match_indices('*') {
-        let (before, after) = (&name[..i], &name[i + 1..]);
-        if after.trim().is_empty() {
-            continue;
-        }
+    let merge = |hits: &mut Vec<(u32, usize)>, more: Vec<(u32, usize)>| {
         let seen: HashSet<usize> = hits.iter().map(|x| x.1).collect();
-        let more = pass(&format!("{qual}.{before}"), after);
         hits.extend(more.into_iter().filter(|x| !seen.contains(&x.1)));
         hits.sort_by_key(|x| std::cmp::Reverse(x.0));
         hits.truncate(limit);
+    };
+    let mut hits = pass(Some(qual), name, None);
+    // as IntelliJ: the part after each `*` in the name is a name too, and then the letters of the
+    // whole query go over the whole name (`foo.Goo*method`, `foo.goo get*name`). A run of stars is
+    // one; shortcut: at most 8 of them, typed queries have few
+    let whole = query.replace('*', "");
+    let stars = name.match_indices('*').filter(|&(i, _)| !name[..i].ends_with('*'));
+    for (i, _) in stars.take(8).collect::<Vec<_>>() {
+        if !name[i + 1..].trim().is_empty() {
+            merge(&mut hits, pass(None, &name[i + 1..], Some(&whole)));
+        }
+    }
+    // a `#` may be part of a name in backticks (`issue#123`): the name search as before, too
+    if raw.contains('#') {
+        merge(&mut hits, pass(None, raw, None));
     }
     let mut items: Vec<Option<T>> = items.into_iter().map(|x| Some(x.3)).collect();
     Some(hits.into_iter().filter_map(|(s, i)| Some((s, items[i].take()?))).collect())
@@ -1670,6 +1682,10 @@ mod tests {
         assert_eq!(names("foo.Goo*get*Name", &get), ["foo.Goo.getName"]);
         assert_eq!(names("foo.bar*Goo", &[("foo.bar", None, "Goo")]), ["foo.bar.Goo"]);
         assert!(ask("foo.Goo*zzz", &[("foo", Some("Goo"), "zzz")], 60).unwrap()[0].0 < EXACT);
+        assert!(names("foo.Goo*zzz", &[("bar", None, "zzz")]).is_empty());
+        assert_eq!(names("foo.goo get*name", &get), ["foo.Goo.getName"]);
+        // a name in backticks with a `#` is found as before
+        assert_eq!(names("issue#123", &[("demo", None, "issue#123")]), ["demo.issue#123"]);
         for q in qs {
             assert_eq!(names(q, &goo), ["foo.bar.Goo.zzzZzz"], "{q}");
         }
