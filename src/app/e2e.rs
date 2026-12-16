@@ -2235,6 +2235,12 @@ fn e2e_go_to_with_a_line_opens_the_hit_at_that_line() {
         f.path("app/src/main/java/com/demo/ui/UserCard.kt")
     );
     assert_eq!(edit::line_offset(&tab(&h).text, "2:1"), Some(tab(&h).cursor));
+    // only a symbol has these letters: the symbols get the name without the line too
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "UsRe:6:5");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(tab(&h).path, f.path("app/src/main/java/com/demo/data/User.kt"));
+    assert_eq!(edit::line_offset(&tab(&h).text, "6:5"), Some(tab(&h).cursor));
 }
 
 #[test]
