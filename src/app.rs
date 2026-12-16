@@ -2560,10 +2560,13 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !self.carry.is_empty() {
             let c = std::mem::take(&mut self.carry);
-            ctx.input_mut(|i| i.events.splice(0..0, c));
+            ctx.input_mut(|i| {
+                i.events.splice(0..0, c);
+            });
         }
-        // a Go to press in its open window ends this frame's input, as Android Studio takes the
-        // keys one by one: the edits before it are searched first, the keys after it next frame
+        // with a Go to press in the frame and its window open, take the keys one by one, as Android
+        // Studio does: each edit is searched before the next key, the rest comes next frame (with
+        // its modifier changes, so double Shift sees the keys in order)
         if self.search.as_ref().is_some_and(|s| Wide::tab(s.kind).is_some()) {
             let goto: Vec<_> = keymap::bindings(self.keymap)
                 .into_iter()
@@ -2574,13 +2577,20 @@ impl App {
                 .map(|(_, c)| c)
                 .collect();
             self.carry = ctx.input_mut(|i| {
-                let at = i.events.iter().position(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => goto
+                use egui::Event::*;
+                let press = i.events.iter().any(|e| match e {
+                    Key { key, pressed: true, modifiers, .. } => goto
                         .iter()
                         .any(|c| c.logical_key == *key && modifiers.matches_logically(c.modifiers)),
                     _ => false,
                 });
-                at.map(|at| i.events.split_off(at + 1)).unwrap_or_default()
+                let first = i.events.iter().position(|e| {
+                    matches!(e, Text(_) | Paste(_) | Cut | Key { pressed: true, .. })
+                });
+                let Some(at) = first.filter(|_| press) else {
+                    return Vec::new();
+                };
+                i.events.split_off(at + 1)
             });
             if !self.carry.is_empty() {
                 ctx.request_repaint();

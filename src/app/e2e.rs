@@ -3058,6 +3058,38 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     assert!(!wide(&h));
     set(&mut h, "/x CoreBu");
     assert_eq!(not_found(&h).as_deref(), Some("CoreBu"));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // edits before a press count one by one: Backspace ends what one letter turned on, the
+    // letter typed again does not, the press turns it on by hand
+    let symbol = press(Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "Z");
+    assert!(wide(&h));
+    frame(&mut h, vec![press(Modifiers::NONE, Key::Backspace), Event::Text("Z".into()), symbol]);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "Z");
+    assert!(wide(&h));
+    set(&mut h, "CoreBu");
+    assert!(names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // the keys of a press are not lost for double Shift: Shift, then ⇧⌘T in one frame with
+    // Command let go, keeps Class open
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Modifier");
+    let mods = |m| Event::ModifiersChanged(m);
+    frame(&mut h, vec![mods(Modifiers::SHIFT)]);
+    frame(&mut h, vec![mods(Modifiers::NONE)]);
+    let t = |pressed| Event::Key {
+        key: Key::T,
+        pressed,
+        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        repeat: false,
+        physical_key: None,
+    };
+    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    frame(&mut h, vec![mods(cmd_shift), t(true), t(false), mods(Modifiers::SHIFT)]);
+    let s = h.state().search.as_ref().unwrap();
+    assert_eq!((s.kind, s.query.as_str()), (SearchKind::Class, "Modifier"));
+    frame(&mut h, vec![mods(Modifiers::NONE)]);
 }
 
 #[test]
