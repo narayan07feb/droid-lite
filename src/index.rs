@@ -1132,10 +1132,19 @@ pub fn rank_paths<'a, T>(
     if !query.contains('/') || query.contains(['!', '^', '\'', '$', '\\']) {
         return None;
     }
-    // as IntelliJ: `.` path parts go (`./a`, `a/./b`), then the slashes at both ends
-    let q = query.split('/').filter(|s| *s != ".").collect::<Vec<_>>().join("/");
-    let q = q.trim_matches('/');
-    if q.is_empty() {
+    // as IntelliJ: a path ending in `/` names a folder, no file; `.` parts go and `..` takes
+    // the part before it (`a/./b`, `a/../b`), then the slashes at the start go
+    let mut parts: Vec<&str> = Vec::new();
+    for s in query.split('/') {
+        match s {
+            "." => {}
+            ".." => _ = parts.pop(),
+            s => parts.push(s),
+        }
+    }
+    let q = parts.join("/");
+    let q = q.trim_start_matches('/');
+    if q.is_empty() || q.ends_with('/') {
         return Some(Vec::new());
     }
     let name_of = |p: &'a str| p.rsplit('/').next().unwrap_or(p);
@@ -1560,7 +1569,8 @@ mod tests {
         assert_eq!(paths("ui/mainact", &ui), ["ui/MainActivity.kt"]);
         // the slashes at both ends and `./` go, as IntelliJ: a name alone
         assert_eq!(paths("/Main", &ui), ["other/Main.kt", "ui/MainActivity.kt"]);
-        assert!(paths("ui/", &ui).is_empty());
+        assert!(paths("ui/", &ui).is_empty() && paths("Main/", &ui).is_empty());
+        assert_eq!(paths("ui/../ui/Main", &ui), ["ui/MainActivity.kt"]);
         assert_eq!(paths("./ui/Main", &ui), ["ui/MainActivity.kt"]);
         assert!(paths("/", &ui).is_empty() && paths("./", &ui).is_empty());
         assert_eq!(paths("ui/./Main", &ui), ["ui/MainActivity.kt"]);

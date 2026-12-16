@@ -3052,9 +3052,12 @@ impl App {
                     // from the root folder's name: `proj/app/x` and `app/x` both match
                     let base = root.parent().unwrap_or(&root);
                     let rel: Vec<_> = paths
-                        .map(|p| (p.strip_prefix(base).unwrap_or(p).to_string_lossy(), p))
+                        .map(|p| {
+                            let s = p.strip_prefix(base).unwrap_or(p).to_string_lossy();
+                            (s.replace(std::path::MAIN_SEPARATOR, "/"), p)
+                        })
                         .collect();
-                    index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_ref(), *p)), limit)
+                    index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_str(), *p)), limit)
                         .unwrap_or_else(|| {
                             index::rank_by(q, rel.iter().map(|x| x.1), file_name, limit)
                         })
