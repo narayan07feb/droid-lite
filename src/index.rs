@@ -1215,7 +1215,13 @@ pub fn rank_qualified<'a, T>(
     // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`).
     // The part after the last `*` is in each longer one, so it alone finds all they find
     // (a star with text after it only: `foo.Goo* *` lists all that fit, `ui.*` does not)
-    let after = name.trim_end_matches(['*', ' ']).rsplit_once('*').map_or("", |x| x.1);
+    // a part of only stars after a star (`bar*Goo* *`) takes any name: all that fit
+    let only_stars = |(i, _): (usize, &str)| {
+        let s = name[i + 1..].trim_end();
+        !s.is_empty() && s.trim_start_matches(['*', ' ']).is_empty()
+    };
+    let last = name.trim_end_matches(['*', ' ']).rsplit_once('*').map_or("", |x| x.1);
+    let after = if name.match_indices('*').any(only_stars) { "" } else { last };
     if name.trim_end().find('*').is_some_and(|i| i + 1 < name.trim_end().len()) {
         let whole = query.replace('*', "");
         let full = |i: &usize| {
@@ -1706,6 +1712,7 @@ mod tests {
         assert_eq!(names(&long, &[("ui", None, "Main")]).len(), 1);
         assert_eq!(names("foo.Goo*zzz* ", &[("foo", Some("Goo"), "zzz")]).len(), 1);
         assert_eq!(names("foo.Goo* *", &[("foo", Some("Goo"), "zzz")]).len(), 1);
+        assert_eq!(names("foo.bar*Goo* *", &[("foo.bar", Some("Goo"), "zzz")]).len(), 1);
         assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
         let issue = |i| (&*format!("p{i}").leak(), None, "issue#123");
         let mut issues: Vec<D> = vec![("a.very.long.package", None, "issue#123")];
