@@ -1204,9 +1204,13 @@ pub fn rank_qualified<'a, T>(
         ranked.into_iter().map(|(s, x)| (if x.0 { s } else { s + EXACT }, x.4)).collect()
     };
     let mut hits = pass(qual, name);
-    // as IntelliJ: the part after a `*` in the name is a name too, so the `*` may take dots
+    // as IntelliJ: the part after each `*` in the name is a name too, so a `*` may take dots
     // (`foo.Goo*method` finds foo.Goo.method)
-    if let Some((before, after)) = name.rsplit_once('*').filter(|x| !x.1.trim().is_empty()) {
+    for (i, _) in name.match_indices('*') {
+        let (before, after) = (&name[..i], &name[i + 1..]);
+        if after.trim().is_empty() {
+            continue;
+        }
         let seen: HashSet<usize> = hits.iter().map(|x| x.1).collect();
         let more = pass(&format!("{qual}.{before}"), after);
         hits.extend(more.into_iter().filter(|x| !seen.contains(&x.1)));
@@ -1662,6 +1666,8 @@ mod tests {
         let qs = ["goo.zzzZzz", "foo.bar.goo.zzzZzz", "foo.zzzZzz", "bar.goo.zzzZzz", "Goo#zzzZzz"];
         // test_allow_name_separators_inside_wildcard: a `*` may take the dots
         assert_eq!(names("foo.Goo*zzz", &goo), ["foo.bar.Goo.zzzZzz"]);
+        let get = [("foo", Some("Goo"), "getName")];
+        assert_eq!(names("foo.Goo*get*Name", &get), ["foo.Goo.getName"]);
         assert_eq!(names("foo.bar*Goo", &[("foo.bar", None, "Goo")]), ["foo.bar.Goo"]);
         assert!(ask("foo.Goo*zzz", &[("foo", Some("Goo"), "zzz")], 60).unwrap()[0].0 < EXACT);
         for q in qs {
