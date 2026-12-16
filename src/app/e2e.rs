@@ -3041,6 +3041,13 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     shift(&mut h);
     assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Symbol's choice by hand: Search Everywhere's library part lists functions too
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "CoreBu");
+    assert!(!wide(&h) && names(&h).contains(&"CoreButton".to_string()), "{:?}", names(&h));
 }
 
 #[test]
