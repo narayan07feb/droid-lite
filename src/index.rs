@@ -1129,15 +1129,21 @@ pub fn rank_paths<'a, T>(
     items: impl Iterator<Item = (&'a str, T)>,
     limit: usize,
 ) -> Option<Vec<(u32, T)>> {
-    if !query.contains('/') || query.contains(['!', '^', '\'', '$', '\\']) {
+    if query.contains(['!', '^', '\'', '$', '\\']) {
         return None;
     }
-    // as IntelliJ: a path ending in `/` names a folder, no file; `.` parts go and `..` takes
-    // the part before it (`a/./b`, `a/../b`), empty parts go (`/a`, `a//b`)
-    let folder = query.ends_with('/');
-    // (a last `.` is the name: `foo/.` lists foo's files with a dot)
-    let (folders, name) = query.rsplit_once('/').unwrap_or(("", query));
-    let mut parts: Vec<&str> = Vec::new();
+    let (folders, name) = query.rsplit_once('/')?;
+    // nucleo ranks the name: outside ASCII it keeps the earlier search (docs item 2, a fold assert)
+    if !name.is_ascii() {
+        return None;
+    }
+    // as IntelliJ: a path ending in `/` names a folder, no file
+    if name.is_empty() {
+        return Some(Vec::new());
+    }
+    // `.` and empty folder parts go, `..` takes the part before it (`./a`, `a/./b`, `a/../b`,
+    // `a//b`); a last `.` is the name (`foo/.`: foo's files with a dot)
+    let mut parts = Vec::new();
     for s in folders.split('/') {
         match s {
             "" | "." => {}
@@ -1148,9 +1154,6 @@ pub fn rank_paths<'a, T>(
     parts.push(name);
     let q = parts.join("/");
     let q = q.as_str();
-    if q.is_empty() || folder {
-        return Some(Vec::new());
-    }
     let name_of = |p: &'a str| p.rsplit('/').next().unwrap_or(p);
     let Some((dir, name)) = q.rsplit_once('/') else {
         return Some(rank_by(q, items.map(|(p, t)| (name_of(p), t)), |x| x.0, limit)
@@ -1590,6 +1593,8 @@ mod tests {
         assert_eq!(paths("pkg/Main", &["/abs/pkg/Main.kt"]), ["/abs/pkg/Main.kt"]);
         // no fault where nucleo's own case folding would differ (a final sigma)
         assert_eq!(paths("σé/Main", &["ςσé/Main.kt"]), ["ςσé/Main.kt"]);
+        // a name outside ASCII keeps the file name search
+        assert!(rank_paths("d/σé", ["d/ςσé.kt"].iter().map(|p| (*p, *p)), 60).is_none());
         // a long folder part keeps its order
         let long = format!("{}bar/foo/Main", "*".repeat(95));
         assert!(paths(&long, &["foo/bar/Main.kt"]).is_empty());
