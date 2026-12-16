@@ -1214,8 +1214,9 @@ pub fn rank_qualified<'a, T>(
     // as IntelliJ: the part after a `*` in the name is a name too, among the items whose whole
     // name has the letters of the whole query in order (`foo.Goo*method`, `foo.goo get*name`).
     // The part after the last `*` is in each longer one, so it alone finds all they find
+    // (a star with text after it only: `foo.Goo* *` lists all that fit, `ui.*` does not)
     let after = name.trim_end_matches(['*', ' ']).rsplit_once('*').map_or("", |x| x.1);
-    if !after.trim().is_empty() {
+    if name.trim_end().find('*').is_some_and(|i| i + 1 < name.trim_end().len()) {
         let whole = query.replace('*', "");
         let full = |i: &usize| {
             let (p, c, n, _) = &items[*i];
@@ -1704,6 +1705,7 @@ mod tests {
         let long = format!("ui.{}MAIN", "*".repeat(97));
         assert_eq!(names(&long, &[("ui", None, "Main")]).len(), 1);
         assert_eq!(names("foo.Goo*zzz* ", &[("foo", Some("Goo"), "zzz")]).len(), 1);
+        assert_eq!(names("foo.Goo* *", &[("foo", Some("Goo"), "zzz")]).len(), 1);
         assert!(names("foo..*Bar", &[("foo", None, "Bar")]).is_empty());
         let issue = |i| (&*format!("p{i}").leak(), None, "issue#123");
         let mut issues: Vec<D> = vec![("a.very.long.package", None, "issue#123")];
