@@ -2935,18 +2935,26 @@ fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_p
     key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
     assert!(!wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // an edit not searched yet comes before the shortcut: the automatic switch has ended, so the
-    // shortcut turns the library items on
+    // an edit in the frame of the shortcut comes first: Backspace ends the automatic switch, so
+    // the shortcut turns the library items on
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "ModifierX");
     assert!(wide(&h));
-    {
-        let s = h.state_mut().search.as_mut().unwrap();
-        s.query = "Modifier".into();
-        s.stale = true;
-    }
+    h.key_press_modifiers(Modifiers::NONE, Key::Backspace);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert_eq!(h.state().search.as_ref().unwrap().query, "Modifier");
     assert!(wide(&h) && names(&h).contains(&"Modifier".to_string()), "{:?}", names(&h));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // a window turned on by itself keeps that state after a choice by hand in another one
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "ModifierX");
+    assert!(wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert!(!wide(&h));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert!(wide(&h));
     key(&mut h, Modifiers::NONE, Key::Escape);
     // the text that found nothing counts as Java counts it (UTF-16 units); one unit goes at the
     // next change; the text must be in the query, not only at its start

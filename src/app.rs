@@ -414,9 +414,12 @@ struct Wide {
     /// The query that found nothing in the project: why it is on.
     not_found: Option<String>,
     by_hand: bool,
-    /// The choice by hand of each Go to kind of this window (Class, File, Symbol, Everywhere), as
-    /// Android Studio's tabs keep theirs.
+    /// The state of each Go to kind of this window (Class, File, Symbol, Everywhere), as Android
+    /// Studio's tabs keep theirs.
     tabs: [bool; 4],
+    /// The shortcut was pressed again: turn it on or off at the next search, after the edits of
+    /// that frame.
+    toggle: bool,
 }
 
 impl Wide {
@@ -433,7 +436,8 @@ impl Wide {
             && let Some(nf) = &self.not_found
             && !(nf.encode_utf16().count() > 1 && q.contains(nf.as_str()))
         {
-            *self = Wide::default();
+            self.on = false;
+            self.not_found = None;
         }
     }
 }
@@ -3005,8 +3009,9 @@ impl App {
                         .hint_text(hint),
                 );
                 r.request_focus();
-                if r.changed() {
+                if r.changed() || s.wide.toggle {
                     s.stale = true;
+                    ui.ctx().request_repaint();
                 }
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
@@ -3058,36 +3063,26 @@ impl App {
     /// Android Studio's second press of the shortcut.
     fn open_search(&mut self, kind: SearchKind) {
         if let Some(s) = self.search.as_mut().filter(|s| s.kind == kind && s.pinned.is_empty()) {
-            // an edit not searched yet comes first, as Android Studio's text listener
-            s.wide.text_changed(&s.query);
-            let on = !s.wide.on;
-            let mut tabs = s.wide.tabs;
-            match Wide::tab(kind) {
-                // the choice in Search Everywhere holds for every tab
-                _ if kind == SearchKind::Everywhere => tabs = [on; 4],
-                Some(i) => tabs[i] = on,
-                None => {}
-            }
-            s.wide = Wide {
-                on,
-                not_found: None,
-                by_hand: true,
-                tabs,
-            };
-            s.stale = true;
+            s.wide.toggle = !s.wide.toggle;
             return;
         }
-        // as Android Studio's tabs of one window: after a choice by hand nothing turns it on by
-        // itself, and each tab keeps its own choice
-        let wide = match &self.search {
-            Some(s) if s.wide.by_hand && Wide::tab(s.kind).is_some() => Wide::tab(kind)
-                .map(|i| Wide {
-                    on: s.wide.tabs[i],
-                    by_hand: true,
-                    tabs: s.wide.tabs,
+        // as Android Studio's tabs of one window: each keeps its state once a choice was made by
+        // hand; before that a new tab starts off; Search Everywhere's state holds for every tab
+        let prev = self.search.as_ref().filter(|s| Wide::tab(s.kind).is_some());
+        let wide = match (prev, Wide::tab(kind)) {
+            (Some(s), Some(j)) => {
+                let mut tabs = s.wide.tabs;
+                match s.kind {
+                    SearchKind::Everywhere => tabs = [s.wide.on; 4],
+                    k => tabs[Wide::tab(k).unwrap()] = s.wide.on,
+                }
+                Wide {
+                    on: s.wide.by_hand && tabs[j],
+                    by_hand: s.wide.by_hand,
+                    tabs,
                     ..Wide::default()
-                })
-                .unwrap_or_default(),
+                }
+            }
             _ => Wide::default(),
         };
         self.search = Some(Search {
@@ -3100,11 +3095,16 @@ impl App {
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
+        wide.text_changed(q);
+        if std::mem::take(&mut wide.toggle) {
+            wide.on = !wide.on;
+            wide.not_found = None;
+            wide.by_hand = true;
+        }
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
         if !libs {
             return self.search_hits(kind, q, wide.on);
         }
-        wide.text_changed(q);
         let hits = self.search_hits(kind, q, wide.on);
         // a `/command ` at the start is not part of the pattern (Java's `^/\S+\s*`)
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
