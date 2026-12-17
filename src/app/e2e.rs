@@ -3141,7 +3141,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     let extra = f.path("app/src/main/java/com/demo/ui/extra/Modifier.kt");
     assert!(!v[1].starts_with(&f.root) && v[2] == extra, "{v:?}");
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // one name stays together, the open project copy before the library's (`q`: `qZé` first)
+    // of one name, the open project copy before the library's (`q`: `qZé` first)
     h.state_mut().open_file(&f.path("app/src/main/java/com/demo/ui/Qb.kt"), None);
     steps(&mut h, 2);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
