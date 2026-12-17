@@ -9,14 +9,41 @@ pub struct ClassInfo {
     pub kind: ClassKind,
     /// Public static methods: (name, is @Composable).
     pub statics: Vec<(String, bool)>,
-    /// Every public or protected constructor (`<init>`) and method that is not synthetic: (name,
-    /// descriptor, access flags), for a stub without source.
+    /// Constructors and methods: (name, descriptor, access flags).
     pub methods: Vec<(String, String, u16)>,
-    /// Public or protected fields by name.
-    pub fields: Vec<String>,
+    /// Kotlin binaries can hide member extensions behind ordinary JVM methods.
+    pub kotlin: bool,
+    /// Kotlin extension names, when the package metadata could be read.
+    pub extension_names: Option<Vec<String>>,
+    /// A class whose JVM signatures can expose raw types.
+    pub generic: bool,
+    /// Methods whose return type is nullable or not fully described by the JVM descriptor.
+    pub uncertain_returns: Vec<(String, String)>,
+    /// Fields by name and access flags.
+    pub fields: Vec<(String, u16)>,
     /// The superclass and interfaces, dotted (`android.content.ContextWrapper`; a nested class
     /// `Outer.Inner`); no `java.lang.Object`.
     pub supers: Vec<String>,
+}
+
+impl ClassInfo {
+    pub fn stub_methods(&self) -> impl Iterator<Item = &(String, String, u16)> {
+        self.methods.iter().filter(|(n, _, flags)| flags & 0x1002 == 0 && n != "<clinit>" && !n.contains('$'))
+    }
+
+    pub fn competing_methods(&self) -> (bool, Vec<String>) {
+        if let Some(names) = &self.extension_names {
+            return (false, names.clone());
+        }
+        (true, self.methods.iter().filter(|(_, _, flags)| flags & 9 == 9)
+            .filter_map(|(_, desc, _)| object_type(desc.strip_prefix('(')?.split_once(';')?.0))
+            .collect())
+    }
+}
+
+/// An object descriptor without its trailing semicolon.
+pub fn object_type(desc: &str) -> Option<String> {
+    Some(desc.strip_prefix('L')?.replace(['/', '$'], "."))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +57,8 @@ pub enum ClassKind {
 struct R<'a> {
     b: &'a [u8],
     at: usize,
+    /// How deep [`element_value`] is: a bad class file could nest values until the stack ends.
+    depth: u32,
 }
 
 impl R<'_> {
@@ -52,28 +81,38 @@ impl R<'_> {
 const COMPOSABLE: &str = "Landroidx/compose/runtime/Composable;";
 
 pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
-    let mut r = R { b: bytes, at: 0 };
+    read(bytes, false)
+}
+
+pub fn parse_chain(bytes: &[u8]) -> Option<ClassInfo> {
+    read(bytes, true)
+}
+
+fn read(bytes: &[u8], chain: bool) -> Option<ClassInfo> {
+    let mut r = R { b: bytes, at: 0, depth: 0 };
     if r.u4()? != 0xCAFE_BABE {
         return None;
     }
     r.skip(4)?;
     let count = r.u2()? as usize;
-    let mut utf8: Vec<Option<String>> = vec![None; count];
+    let mut utf8 = vec![None; count];
     let mut class_name_idx: Vec<u16> = vec![0; count];
+    let mut integers = vec![None; count];
     let mut i = 1;
     while i < count {
         match r.u1()? {
             1 => {
                 let n = r.u2()? as usize;
                 let s = bytes.get(r.at..r.at + n)?;
-                utf8[i] = Some(String::from_utf8_lossy(s).into_owned());
+                utf8[i] = Some(s);
                 r.skip(n)?;
             }
             7 => class_name_idx[i] = r.u2()?,
             8 | 16 | 19 | 20 => {
                 r.skip(2)?;
             }
-            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+            3 => integers[i] = Some(r.u4()?),
+            4 | 9 | 10 | 11 | 12 | 17 | 18 => {
                 r.skip(4)?;
             }
             5 | 6 => {
@@ -87,7 +126,8 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
         }
         i += 1;
     }
-    let text = |idx: u16| utf8.get(idx as usize).cloned().flatten();
+    let raw = |idx: u16| utf8.get(idx as usize).copied().flatten();
+    let text = |idx| raw(idx).map(|s| String::from_utf8_lossy(s).into_owned());
     let access = r.u2()?;
     let this = r.u2()?;
     let name = text(*class_name_idx.get(this as usize)?)?;
@@ -108,38 +148,53 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
         let f_name = text(r.u2()?).unwrap_or_default();
         r.skip(2)?;
         skip_attributes(&mut r)?;
-        if f_access & 0x1000 == 0 && f_access & 0x0005 != 0 {
-            field_names.push(f_name);
+        if chain || f_access & 0x1000 == 0 && f_access & 5 != 0 {
+            field_names.push((f_name, f_access));
         }
     }
     let mut statics = Vec::new();
     let mut methods = Vec::new();
+    let mut uncertain_returns = Vec::new();
     for _ in 0..r.u2()? {
         let m_access = r.u2()?;
         let m_name = text(r.u2()?).unwrap_or_default();
         let m_desc = text(r.u2()?).unwrap_or_default();
         let mut composable = false;
+        let mut uncertain_return = false;
         for _ in 0..r.u2()? {
             let a_name = text(r.u2()?).unwrap_or_default();
             let len = r.u4()? as usize;
             let end = r.at + len;
-            if a_name.ends_with("Annotations") && !a_name.contains("Parameter") {
+            // The ordinary index still uses the original attribute filter.
+            let declaration_annotations = if chain {
+                annotations(&a_name)
+            } else {
+                a_name.ends_with("Annotations") && !a_name.contains("Parameter")
+            };
+            if declaration_annotations {
                 let mut a = R {
                     b: bytes.get(..end)?,
                     at: r.at,
+                    depth: 0,
                 };
                 for _ in 0..a.u2()? {
-                    let (ty, ok) = annotation(&mut a, &text)?;
-                    composable |= ok && ty == COMPOSABLE;
+                    let ty = annotation(&mut a, &text)?;
+                    composable |= ty == COMPOSABLE;
+                    uncertain_return |= ty.ends_with("/Nullable;");
                 }
+            }
+            if chain && a_name == "Signature" && len == 2 {
+                uncertain_return |= text(r.u2()?).is_none_or(|sig| {
+                    sig.rsplit_once(')').is_none_or(|(_, ret)| ret.starts_with('T') || ret.contains('<'))
+                });
             }
             r.at = end;
         }
-        // public (0x1) or protected (0x4), not synthetic (0x1000)
-        if m_access & 0x1000 == 0
-            && m_access & 0x0005 != 0
-            && m_name != "<clinit>"
-            && !m_name.contains('$')
+        if uncertain_return {
+            uncertain_returns.push((m_name.clone(), m_desc.clone()));
+        }
+        if chain || m_access & 0x1000 == 0 && m_access & 5 != 0
+            && m_name != "<clinit>" && !m_name.contains('$')
         {
             methods.push((m_name.clone(), m_desc, m_access));
         }
@@ -148,6 +203,32 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
             statics.push((m_name, composable));
         }
     }
+    let mut generic = false;
+    let mut extension_names = None;
+    let _ = chain.then(|| -> Option<()> {
+        for _ in 0..r.u2()? {
+            let attribute = text(r.u2()?)?;
+            let len = r.u4()? as usize;
+            let end = r.at + len;
+            if attribute == "Signature" && len == 2 {
+                generic = text(r.u2()?).is_some_and(|s| s.starts_with('<'));
+            } else if annotations(&attribute) {
+                let mut a = R { b: bytes.get(..end)?, at: r.at, depth: 0 };
+                for _ in 0..a.u2()? {
+                    if raw(a.u2()?)? == b"Lkotlin/Metadata;" {
+                        extension_names = extension_metadata(&mut a, &raw, &integers);
+                        break;
+                    }
+                    for _ in 0..a.u2()? {
+                        a.skip(2)?;
+                        element_value(&mut a, &text)?;
+                    }
+                }
+            }
+            r.skip(end - r.at)?;
+        }
+        Some(())
+    });
     let kind = if access & 0x2000 != 0 {
         ClassKind::Annotation
     } else if access & 0x0200 != 0 {
@@ -163,6 +244,10 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
         kind,
         statics,
         methods,
+        kotlin: utf8.iter().flatten().any(|s| *s == b"Lkotlin/Metadata;"),
+        extension_names,
+        generic,
+        uncertain_returns,
         fields: field_names,
         supers,
     })
@@ -177,18 +262,123 @@ fn skip_attributes(r: &mut R) -> Option<()> {
     Some(())
 }
 
-/// Reads one annotation; returns its type descriptor.
-fn annotation(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<(String, bool)> {
+fn annotations(attribute: &str) -> bool {
+    matches!(attribute, "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations")
+}
+
+fn annotation(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<String> {
     let ty = text(r.u2()?).unwrap_or_default();
     for _ in 0..r.u2()? {
         r.skip(2)?;
         element_value(r, text)?;
     }
-    Some((ty, true))
+    Some(ty)
+}
+
+fn extension_metadata<'a>(
+    r: &mut R, raw: &dyn Fn(u16) -> Option<&'a [u8]>, integers: &[Option<u32>],
+) -> Option<Vec<String>> {
+    let (mut kind, mut data, mut strings) = (1, Vec::new(), Vec::new());
+    for _ in 0..r.u2()? {
+        match raw(r.u2()?)? {
+            b"k" => {
+                if r.u1()? != b'I' { return None }
+                kind = integers.get(r.u2()? as usize).copied().flatten()?;
+            }
+            key @ (b"d1" | b"d2") => {
+                if r.u1()? != b'[' { return None }
+                let dest = if key == b"d1" { &mut data } else { &mut strings };
+                for _ in 0..r.u2()? {
+                    if r.u1()? != b's' { return None }
+                    dest.push(raw(r.u2()?)?);
+                }
+            }
+            _ => element_value(r, &|_| None)?,
+        }
+    }
+    match kind {
+        1 | 3 | 4 => return Some(Vec::new()), // Classes, synthetic classes and multifile facades.
+        2 | 5 => {}
+        _ => return None,
+    }
+    // Modern Kotlin stores bytes as characters, prefixed by a NUL in modified UTF-8.
+    let (first, tail) = data.split_first()?;
+    let mut bytes = Vec::new();
+    for mut chunk in std::iter::once(first.strip_prefix(&[0xc0, 0x80])?).chain(tail.iter().copied()) {
+        while let Some((&byte, rest)) = chunk.split_first() {
+            chunk = rest;
+            if byte < 128 {
+                bytes.push(byte);
+            } else {
+                let (&low, rest) = chunk.split_first()?;
+                if !matches!(byte, 0xc0 | 0xc2 | 0xc3) || low & 0xc0 != 0x80 { return None }
+                bytes.push((byte & 3) << 6 | low & 63);
+                chunk = rest;
+            }
+        }
+    }
+    let mut package = bytes.as_slice();
+    let table = proto_bytes(&mut package)?;
+    // Function and property names normally use literal string-table slots. A transformed name
+    // leaves the facade on the descriptor-based fallback path.
+    let mut plain = Vec::new();
+    for (_, _, record) in proto_fields(table)?.into_iter().filter(|(n, _, _)| *n == 1) {
+        let fields = proto_fields(record)?;
+        let count = fields.iter().find(|(n, _, _)| *n == 1).map_or(1, |f| f.1);
+        if count > strings.len().checked_sub(plain.len())? { return None }
+        plain.resize(plain.len() + count, fields.iter().all(|(n, _, _)| *n == 1));
+    }
+    let mut names = Vec::new();
+    for (field, _, declaration) in proto_fields(package)? {
+        let receiver_id = match field { 3 => 8, 4 => 10, _ => continue };
+        let fields = proto_fields(declaration)?;
+        if fields.iter().any(|(n, _, _)| *n == 5 || *n == receiver_id) {
+            let index = fields.iter().find(|(n, _, _)| *n == 2)?.1;
+            if !*plain.get(index)? { return None }
+            names.push(std::str::from_utf8(strings.get(index)?).ok()?.to_string());
+        }
+    }
+    Some(names)
+}
+
+fn proto_int(bytes: &mut &[u8]) -> Option<usize> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        value |= u64::from(byte & 127) << shift;
+        if byte < 128 { return usize::try_from(value).ok() }
+    }
+    None
+}
+
+fn proto_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = proto_int(bytes)?;
+    let (field, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    Some(field)
+}
+
+fn proto_fields(mut bytes: &[u8]) -> Option<Vec<(usize, usize, &[u8])>> {
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let tag = proto_int(&mut bytes)?;
+        let (value, data) = match tag & 7 {
+            0 => (proto_int(&mut bytes)?, &[][..]),
+            2 => (0, proto_bytes(&mut bytes)?),
+            _ => return None,
+        };
+        fields.push((tag >> 3, value, data));
+    }
+    Some(fields)
 }
 
 fn element_value(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<()> {
-    match r.u1()? {
+    r.depth += 1;
+    if r.depth > 64 {
+        return None;
+    }
+    let v = match r.u1()? {
         b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' | b'c' => r.skip(2),
         b'e' => r.skip(4),
         b'@' => annotation(r, text).map(|_| ()),
@@ -199,13 +389,28 @@ fn element_value(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<()> 
             Some(())
         }
         _ => None,
-    }
+    };
+    r.depth -= 1;
+    v
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn deeply_nested_annotation_values_stop_without_overflow() {
+        // `[`, one element, 100,000 times: no stack overflow, no value
+        let b: Vec<u8> = [b'[', 0, 1].repeat(100_000);
+        let mut r = R { b: &b, at: 0, depth: 0 };
+        assert_eq!(element_value(&mut r, &|_| None), None);
+        // 64 levels still read
+        let mut b = [b'[', 0, 1].repeat(63);
+        b.extend([b'Z', 0, 0]);
+        let mut r = R { b: &b, at: 0, depth: 0 };
+        assert_eq!(element_value(&mut r, &|_| None), Some(()));
+    }
 
     /// Compiles Java sources with javac into `dir`; returns the class files, or None without a JDK.
     pub fn javac(dir: &Path, sources: &[(&str, &str)]) -> Option<Vec<(String, Vec<u8>)>> {

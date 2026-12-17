@@ -1243,7 +1243,7 @@ impl App {
             let text = if let Some(read) = read {
                 Some(read.text)
             } else if crate::libs::is_archive_path(path) {
-                crate::libs::read_entry(path).or_else(|| self.fetches.stubs.get(path).cloned())
+                crate::libs::read_entry(path).or_else(|| self.fetches.stub_text(path))
             } else {
                 std::fs::read_to_string(path).ok()
             };
@@ -1724,6 +1724,13 @@ impl App {
         if self.wait_for_resolver(&word, at, false) {
             return;
         }
+        let tab = &self.tabs[self.active];
+        if self.one_res.is_none()
+            && let Some(call) = self.xref.for_file(&path, tab.rev).and_then(|r| r.chains.get(&at))
+        {
+            self.goto_lib_call(call.clone(), at);
+            return;
+        }
         // what the name means here, from the worker's reading of the file; until that is ready,
         // the declarations of that name, imported and nearby ones first
         let defs = match self.resolved_at(at) {
@@ -1743,7 +1750,7 @@ impl App {
         self.goto_defs(word, path, at, defs);
     }
 
-    /// A waiting Go to declaration (or Find usages): run with the resolver's answer for its one
+    /// A waiting Go to declaration or Find usages: run with the resolver's answer for its one
     /// name; dropped when the cursor, the file or its text changed, or a newer question came.
     fn poll_goto_pending(&mut self, ctx: &egui::Context) {
         let Some((path, rev, at, refs, rx)) = self.goto_pending.take() else {
@@ -1817,7 +1824,7 @@ impl App {
             .map(|t| (t.path.clone(), std::sync::Arc::from(t.text.as_str())))
             .collect();
         let (tx, rx) = channel();
-        self.xref.resolve_one(path.clone(), open, at, move |res| {
+        self.xref.resolve_one(path.clone(), open, at, !refs, move |res| {
             let _ = tx.send(res);
         });
         self.goto_pending = Some((path, rev, at, refs, rx));

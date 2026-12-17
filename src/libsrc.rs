@@ -542,13 +542,9 @@ pub fn jar_entry(jar: &Path, qualified: &str) -> Option<String> {
 /// The entries of a sources jar in `package` (also under a source set folder) that declare a
 /// top-level function `name` (`fun name(` or `fun Receiver.name(`): where a library function
 /// known only by its package and name lives.
-pub fn fun_entries(jar: &Path, package: &str, name: &str) -> Vec<String> {
-    let Some(mut z) = std::fs::File::open(jar)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(f).ok())
-    else {
-        return Vec::new();
-    };
+/// Without a name filter, the whole package must fit in the scan limit.
+pub fn fun_entries(jar: &Path, package: &str, name: Option<&str>) -> Option<Vec<String>> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
     let dir = package.replace('.', "/");
     let in_dir = |n: &str| {
         let parent = n.rsplit_once('/').map_or("", |(d, _)| d);
@@ -563,9 +559,12 @@ pub fn fun_entries(jar: &Path, package: &str, name: &str) -> Vec<String> {
         .filter(|n| n.ends_with(".kt") && in_dir(n))
         .map(String::from)
         // a package's files only, and not without end (each is read up to MAX_SCAN)
-        .take(MAX_PACKAGE_FILES)
+        .take(MAX_PACKAGE_FILES + usize::from(name.is_none()))
         .collect();
-    names
+    let Some(name) = name else {
+        return (names.len() <= MAX_PACKAGE_FILES).then_some(names);
+    };
+    Some(names
         .into_iter()
         .filter(|n| {
             let Ok(e) = z.by_name(n) else {
@@ -581,7 +580,7 @@ pub fn fun_entries(jar: &Path, package: &str, name: &str) -> Vec<String> {
                         && (l.contains(&format!(".{name}(")) || l.contains(&format!(" {name}(")))
                 })
         })
-        .collect()
+        .collect())
 }
 
 /// Files bigger than this are not read to look for a class.
@@ -1182,6 +1181,162 @@ pub fn find_extension(path: &Path, text: &str, receivers: &[String], call: &LibC
     }
 }
 
+pub struct ChainMember {
+    pub offset: usize,
+    pub arity: Option<usize>,
+    pub returns: Option<String>,
+    pub visible: bool,
+    descriptor: Option<String>,
+}
+
+impl ChainMember {
+    pub fn matches_binary(&self, info: &crate::classfile::ClassInfo, name: &str, static_method: bool) -> bool {
+        self.descriptor.as_ref().is_some_and(|desc| info.methods.iter().any(|(n, d, flags)| {
+            n == name && d == desc && (*flags & 8 != 0) == static_method && flags & 0x1082 == 0
+                && !info.uncertain_returns.iter().any(|(n, d)| n == name && d == desc)
+        }))
+    }
+}
+
+pub fn enum_member(name: &str) -> bool {
+    matches!(name, "name" | "ordinal" | "compareTo" | "getDeclaringClass" | "declaringClass" |
+        "describeConstable" | "valueOf" | "values" | "entries" | "getEntries")
+}
+
+/// Read declarations directly in the confirmed class, or in an explicitly imported function's
+/// source file. An unresolved receiver or a member extension makes the lookup uncertain.
+pub fn chain_members(
+    path: &Path, text: &str, class: Option<&str>, call: &LibCall,
+    libs: &crate::libs::Libraries,
+) -> Option<Vec<ChainMember>> {
+    let file = crate::resolve::FileInfo::new(path, text.into());
+    let syms = &file.syms;
+    let owner = if let Some(class) = class {
+        let class = if syms.package.is_empty() { class } else {
+            class.strip_prefix(&format!("{}.", syms.package))?
+        };
+        let mut matches = syms.decls.iter().enumerate().filter(|(_, d)| {
+            d.kind.is_type() && d.kind != crate::kotlin::Kind::TypeAlias
+                && std::iter::once(d.name.as_str()).chain(
+                    file.classes_at(d.offset).into_iter().map(|i| syms.decls[i].name.as_str())
+                ).eq(class.rsplit('.'))
+        });
+        let (i, d) = matches.next()?;
+        if matches.next().is_some() || file.class_has_type_params(d)
+            || class.contains('.') && file.chain_simple_super(d)
+            || d.kind == crate::kotlin::Kind::Enum && enum_member(&call.member)
+            || d.has_modifier("data") && (matches!(call.member.as_str(), "copy" | "copy$default")
+                || call.member.strip_prefix("component").is_some_and(|n| n.parse::<usize>().is_ok()))
+            || d.has_modifier("value") && (call.java || call.member.ends_with("-impl"))
+        {
+            return None;
+        }
+        Some(i)
+    } else if call.top_level.as_ref().and_then(|q| q.rsplit_once('.').map(|(p, _)| p))
+        != Some(syms.package.as_str())
+    {
+        return Some(Vec::new());
+    } else {
+        None
+    };
+    let java = path.extension().is_some_and(|e| e == "java");
+    // Include use-site annotations and aliases whose names the declaration scanner can omit.
+    if call.java && !java && ["JvmName", "JvmField", "JvmStatic", "JvmOverloads"]
+        .iter().any(|name| crate::resolve::has_word(text, name))
+    {
+        return None;
+    }
+    let called = call.args.is_some();
+    let type_exists = |name: &str| libs.named(name).any(|s| s.kind.is_type())
+        || path.to_str().and_then(|p| p.split_once("!/")).is_some_and(|(jar, _)| {
+            jar_entry(Path::new(jar), &format!("{}.{name}", syms.package)).is_some()
+        });
+    let mut members = Vec::new();
+    let (mut direct, mut other_kind) = (false, false);
+    for d in syms.decls.iter().filter(|d| {
+        !d.kind.is_type()
+            && file.classes_at(d.offset).first().copied() == owner
+    }) {
+        let fun = d.kind == crate::kotlin::Kind::Fun;
+        let accessor = (java && fun && !called && !call.java && !d.has_modifier("static"))
+            .then(|| chain_accessor(&d.name, &call.member, d.params.len(), &d.ty)).flatten();
+        if d.name != call.member && accessor.is_none() {
+            continue;
+        }
+        if fun != called && accessor.is_none() {
+            other_kind = true;
+            continue;
+        }
+        if accessor == Some(crate::accessors::Role::Set) {
+            return None;
+        }
+        direct |= d.name == call.member;
+        if file.receiver_text(d).is_some() {
+            if owner.is_some() {
+                return None;
+            }
+            continue;
+        }
+        let visible = !d.has_modifier("private") && !d.has_modifier("internal")
+            && (!java || owner.is_some_and(|i| syms.decls[i].kind == crate::kotlin::Kind::Interface)
+                || d.has_modifier("public") || d.has_modifier("protected"));
+        let returns = if visible && called { file.chain_return_type(d, type_exists) } else { None };
+        let descriptor = returns.as_ref().and_then(|ret| {
+            let mut desc = String::from("(");
+            for p in &d.params {
+                desc.push_str(&file.chain_parameter_descriptor(&p.ty, d.offset)?);
+            }
+            Some(format!("{desc})L{};", class_entry(ret).strip_suffix(".class")?))
+        });
+        members.push(ChainMember {
+            offset: d.offset, visible,
+            arity: (called && !d.params.iter().any(|p| p.vararg)).then_some(d.params.len()),
+            returns, descriptor,
+        });
+    }
+    if other_kind && (called || direct) {
+        return None;
+    }
+    Some(members)
+}
+
+fn chain_accessor(name: &str, property: &str, arity: usize, ty: &str) -> Option<crate::accessors::Role> {
+    use crate::accessors::Role;
+    let (role, prop) = crate::accessors::java_role(name)?;
+    match role {
+        Role::Get if prop == property && arity == 0 && !matches!(ty, "void" | "V") => Some(role),
+        Role::Is if prop == property && arity == 0 && matches!(ty, "boolean" | "Z") => Some(role),
+        Role::Set if arity == 1 && (prop == property || name == crate::accessors::default_accessors(property).1) => Some(role),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn returned_class(path: &Path, text: &str, offset: usize) -> Option<String> {
+    let file = crate::resolve::FileInfo::new(path, text.into());
+    let d = file.syms.decls.iter().find(|d| d.offset == offset)?;
+    file.chain_return_type(d, |_| false)
+}
+
+pub fn chain_stub(info: &crate::classfile::ClassInfo, note: &str, call: &LibCall) -> (String, Vec<ChainMember>) {
+    let mut members = Vec::new();
+    let text = render_stub(info, note, true, |name, desc, access, offset, arity| {
+        let (_, ret) = desc.split_once(')').unwrap_or(("", ""));
+        let called = call.args.is_some();
+        let accessor = if called || call.java || access & 0x0008 != 0 { None }
+            else { chain_accessor(name, &call.member, arity, ret) };
+        if if called { name != call.member } else { accessor.is_none() } {
+            return;
+        }
+        let visible = access & 0x0005 != 0 && accessor != Some(crate::accessors::Role::Set);
+        let returns = (visible && access & 8 == 0 && !info.uncertain_returns.iter().any(|(n, d)| n == name && d == desc))
+            .then(|| crate::classfile::object_type(ret.strip_suffix(';')?)).flatten();
+        let arity = (called && access & 0x0080 == 0).then_some(arity);
+        members.push(ChainMember { offset, arity, returns, visible, descriptor: None });
+    });
+    (text, members)
+}
+
 /// The receiver of a Kotlin extension declared with its name at `offset` (`fun <T> List<T>.name`
 /// gives `List`), or None when it is not an extension.
 pub fn receiver_of(text: &str, offset: usize) -> Option<String> {
@@ -1513,6 +1668,13 @@ fn simple_type(ty: &str) -> String {
 /// and methods as Java declarations, one per line, so Go to declaration has a line to show.
 pub fn stub(class_bytes: &[u8], note: &str) -> Option<String> {
     let c = crate::classfile::parse(class_bytes)?;
+    Some(render_stub(&c, note, false, |_, _, _, _, _| {}))
+}
+
+fn render_stub(
+    c: &crate::classfile::ClassInfo, note: &str, package_private: bool,
+    mut method: impl FnMut(&str, &str, u16, usize, usize),
+) -> String {
     let name = c.name.replace('/', ".");
     let (pkg, simple) = name.rsplit_once('.').unwrap_or(("", &name));
     let simple = simple.rsplit('$').next().unwrap_or(simple);
@@ -1527,11 +1689,15 @@ pub fn stub(class_bytes: &[u8], note: &str) -> Option<String> {
         crate::classfile::ClassKind::Class => "class",
     };
     out.push_str(&format!("public {kind} {simple} {{\n"));
-    for (m, desc, access) in &c.methods {
+    for (m, desc, access) in c.stub_methods() {
         let vis = if access & 0x0001 != 0 {
-            "public"
+            "public "
+        } else if access & 0x0004 != 0 {
+            "protected "
+        } else if package_private {
+            ""
         } else {
-            "protected"
+            continue;
         };
         let stat = if access & 0x0008 != 0 { "static " } else { "" };
         let sig = if m == "<init>" {
@@ -1541,10 +1707,14 @@ pub fn stub(class_bytes: &[u8], note: &str) -> Option<String> {
         } else {
             java_signature(m, desc)
         };
-        out.push_str(&format!("    {vis} {stat}{sig};\n"));
+        let offset = sig.find(' ').map_or(0, |i| i + 1);
+        let params = sig.split_once('(').map_or(")", |(_, params)| params);
+        let arity = if params == ")" { 0 } else { params.split(',').count() };
+        method(m, desc, *access, out.len() + 4 + vis.len() + stat.len() + offset, arity);
+        out.push_str(&format!("    {vis}{stat}{sig};\n"));
     }
     out.push_str("}\n");
-    Some(out)
+    out
 }
 
 /// `requestLocationUpdates` and `(Ljava/lang/String;JFLandroid/location/LocationListener;)V`
@@ -1619,6 +1789,84 @@ mod tests {
             builtin: false,
             java: false,
             fallback: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn java_return_types_respect_imports_arrays_and_nullability() {
+        for (source, expected) in [
+            ("package demo.lib; import other.Unused; import right.Token; public class Factory { public Token make() { return null; } }", Some("right.Token")),
+            ("package demo.lib; public class Factory { public Address make() /* dimension */ [] { return null; } }", None),
+            ("package demo.lib; public class Factory { public @org.jetbrains.annotations.Nullable demo.lib.Address make() { return null; } }", None),
+            ("/* € */ class Reply { public Reply make() { return null; } }", Some("Reply")),
+            ("import java.util.List;\nclass Factory { public List<String> make() { return null; } }", None),
+            ("class Factory { public void make() {} }", None),
+            ("class Factory { public StringBuilder make() { return null; } }", None),
+        ] {
+            assert_eq!(returned_class(Path::new("Factory.java"), source, source.find("make").unwrap()).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn chains_stop_at_member_extensions() {
+        let kt = "package demo.lib\nclass Address { fun Int.open() {} }";
+        let path = Path::new("Address.kt");
+        let c = call("open", &[]);
+        assert_eq!(fm(path, kt, "Address", &c), [kt.find("open()").unwrap()]);
+        assert!(chain_members(path, kt, Some("demo.lib.Address"), &c, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn member_lookup_uses_every_enclosing_class() {
+        let kt = "package demo.lib\nclass One { class Outer { class Leaf { fun open() {} } } }\nclass Two { class Outer { class Leaf { fun open() {} } } }\nclass Factory { fun make(): Two.Outer.Leaf = TODO() }";
+        let path = Path::new("Factory.kt");
+        assert_eq!(returned_class(path, kt, kt.find("make").unwrap()), None);
+        let hits = chain_members(path, kt, Some("demo.lib.Two.Outer.Leaf"), &call("open", &[]), &Default::default()).unwrap();
+        assert_eq!(hits.iter().map(|m| m.offset).collect::<Vec<_>>(), [kt.rfind("open()").unwrap()]);
+    }
+
+    #[test]
+    fn kotlin_return_types_respect_the_declared_scope() {
+        let address = "package demo.web\nimport demo.net.Port\nclass Address<Payload> {\n    fun resolve(link: String): Address? = null\n    val port: Port = Port()\n    fun name(): kotlin.String = \"\"\n    fun raw() = 1\n    fun <Item> pick(t: Item): Item = t\n    fun param(): Payload? = null\n    fun builder(): Builder = Builder()\n    class Builder\n    companion object { fun String.toAddressOrNull(): Address? = null }\n}";
+        let aliases = "package demo.web\nimport demo.net.Link as Href\nimport java.util.List as JList\nsealed class Result\nclass R\nfun call(): Result = TODO()\nfun link(): Href = TODO()\nfun items(): JList<Address> = TODO()\nfun pick(s: String = \")\"): R = R()\nfun text(): kotlin.String = \"\"\n";
+        let nested = "package demo.lib\nclass Address\ntypealias Home = Address\nfun makeHome(): Home = TODO()\nclass A { class Entry }\nclass B { class Entry; fun makeEntry(): Entry = Entry() }\nclass C { companion object/*é*/{ fun String.make(): Address = Address() } }";
+        for (source, cases) in [
+            (address, &[("resolve(", None), ("toAddressOrNull", None), ("port:", Some("demo.net.Port")),
+                ("name(", Some("kotlin.String")), ("builder(", Some("demo.web.Address.Builder")),
+                ("raw(", None), ("pick(", None), ("param(", None)][..]),
+            (aliases, &[("call(", Some("demo.web.Result")), ("link(", None), ("items(", None),
+                ("pick(", Some("demo.web.R")), ("text(", Some("kotlin.String"))]),
+            (nested, &[("makeHome", None), ("makeEntry", Some("demo.lib.B.Entry")), ("make()", Some("demo.lib.Address"))]),
+            ("package demo.web\nimport demo.jobs.*\nfun start(): Job = TODO()\nfun maybeAddress(): Address? = null", &[("start", None), ("maybeAddress", None)]),
+            ("package demo.lib\nclass Address\nfun make(c: Char = ')' /* ) */): Address = TODO()", &[("make", Some("demo.lib.Address"))]),
+        ] {
+            for &(name, expected) in cases {
+                assert_eq!(returned_class(Path::new("Api.kt"), source, source.find(name).unwrap()).as_deref(), expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn stub_returns_read_all_descriptors() {
+        let dir = std::env::temp_dir().join(format!("dl-stubret-{}", std::process::id()));
+        let classes = crate::classfile::tests::javac(&dir, &[
+            ("demo/net/Reply.java", "package demo.net; public class Reply {}"),
+            ("demo/lib/Factory.java", "package demo.lib; public class Factory { public static class Right {} public static class Wrong {} public Right make(String... xs) { return null; } public Wrong make(Object x) { return null; } public Wrong make(Integer... xs) { return null; } public Wrong getMake() { return null; } public demo.net.Reply execute() { return null; } public String name() { return null; } public StringBuilder text() { return null; } public Object any(int a) { return null; } public String any() { return null; } public Right inner() { return null; } public Right[] addresses() { return null; } public int[] counts() { return null; } public int count() { return 0; } }"),
+        ]).expect("javac is needed for the library tests");
+        let _ = std::fs::remove_dir_all(dir);
+        let info = crate::classfile::parse_chain(&classes.iter().find(|(n, _)| n == "demo/lib/Factory.class").unwrap().1).unwrap();
+        for (name, expected) in [
+            ("make", &[Some("demo.lib.Factory.Right"), Some("demo.lib.Factory.Wrong"), Some("demo.lib.Factory.Wrong")][..]),
+            ("execute", &[Some("demo.net.Reply")]),
+            ("name", &[Some("java.lang.String")]),
+            ("text", &[Some("java.lang.StringBuilder")]),
+            ("any", &[Some("java.lang.Object"), Some("java.lang.String")]),
+            ("inner", &[Some("demo.lib.Factory.Right")]),
+            ("addresses", &[None]), ("counts", &[None]), ("count", &[None]),
+        ] {
+            let (_, members) = chain_stub(&info, "", &call(name, &[]));
+            assert_eq!(members.iter().map(|m| m.returns.as_deref()).collect::<Vec<_>>(), expected, "{name}");
         }
     }
 
