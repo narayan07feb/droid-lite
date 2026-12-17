@@ -3279,7 +3279,8 @@ impl App {
                     .is_lt()
             };
             // a library item waits for a project item of its name and score still to come, and
-            // goes right after the last one, so one name stays together
+            // goes right after the last one, so one name stays together (a star query can give
+            // one name two scores in one part: `ui.d*get`)
             let (mut i, mut j) = (0, 0);
             let mut v = Vec::with_capacity(project.len() + lib.len());
             while i < project.len() && j < lib.len() {

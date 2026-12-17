@@ -2882,6 +2882,9 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     write("app/src/main/java/com/demo/ui/Ra.kt", "package com.demo.ui\n\nclass R\u{131}\n");
     // `Knobs` here and a `Knob` of another package: worse matches of `ui.Knob` than the library's
     write("app/src/main/java/com/demo/ui/Knobs.kt", "package com.demo.ui\n\nclass Knobs\n");
+    // `Midget` and `Widget` in a package that is no match of `ui`: only the star part finds them
+    write("app/src/main/java/u/Midget.kt", "package u\n\nclass Midget\n");
+    write("app/src/main/java/u/Widget.kt", "package u\n\nclass Widget\n");
     write("app/src/main/java/com/demo/ui/extra/Knob.kt", "package com.demo.ui.extra\n\nclass Knob\n");
     write("app/src/main/java/com/demo/ui/Ya.kt", "package com.demo.ui\n\nclass yZ\u{e9}\n");
     // a `Modifier` of another package
@@ -3051,7 +3054,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     assert_eq!(names(&h, &["R\u{131}", "R\u{e9}"]), ["R\u{131}", "R\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a qualified query gives one name other scores in the parts: the list stays by score
-    for q in ["ui.Knob", "ui.Modifier"] {
+    for q in ["ui.Knob", "ui.Modifier", "ui.d*get"] {
         key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
         type_text(&mut h, q);
         if !h.state().search.as_ref().unwrap().wide.on {
