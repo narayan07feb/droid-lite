@@ -80,7 +80,8 @@ different name between them.
 The qualifier's gap and length also come before the nearer-first order: with `a/W.kt`
 (`package a.ui`) and an open `longer/W.kt` (`package longer.ui`), the query `ui.Widget` lists
 `a.ui.Widget` first, where Android Studio lists the open file's `longer.ui.Widget` first (proximity
-right after an exact match, `DefaultChooseByNameItemProvider`). Master does the same.
+right after an exact match, `DefaultChooseByNameItemProvider`). Master does the same. (Traced in
+the code, not run.)
 
 ## 12. Go to: items of one name do not use the query's match on the qualified name
 
@@ -124,4 +125,12 @@ A query of only stars (`*`, `**`) is empty once the stars are dropped, so `rank`
 items in path order with no score and no order of its own (`rank`'s empty-query return). Android
 Studio orders those items as any other equal-score items (by name, then nearer first). Repro: two
 `Widget` classes in `z/W.kt` (open) and `a/W.kt`; the query `*` lists `a/W.kt` first. Master does
-the same.
+the same. (Traced in the code: `*` with the leading stars dropped is empty; not run.)
+
+## 16. Go to: an escaped Kotlin class name keeps its backticks
+
+The Kotlin scanner stores a class name as its token text, so `` class `Zoo Card` `` is stored with
+the backticks (`src/kotlin.rs`, the `class` arm). The query matches and scores the name with them:
+a match at the name's start is one letter in, and a query with a space or other text inside the
+backticks matches the stored text, not the name Android Studio shows. The order inside one name
+drops the backticks (`same_name_order`). Master does the same. (Traced in the code, not run.)
