@@ -2954,8 +2954,8 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     type_text(&mut h, "Box#q");
     assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // one name: by the qualified name with no tab (`com.demo.ui` before `com.demo.ui.extra`), the
-    // open file first
+    // one name: by the qualified name without case with no tab (`ui.extra.Modifier` before
+    // `ui.Modifier`: `e` before `m`), the open file first
     let modifier = |h: &mut Harness<'static, App>| {
         key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
         type_text(h, "Modifier");
@@ -2967,10 +2967,10 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     };
     let extra = f.path("app/src/main/java/com/demo/ui/extra/Modifier.kt");
     let ui_mod = f.path("app/src/main/java/com/demo/ui/Mod.kt");
-    assert_eq!(modifier(&mut h), [ui_mod.clone(), extra.clone()]);
-    h.state_mut().open_file(&extra, None);
+    assert_eq!(modifier(&mut h), [extra.clone(), ui_mod.clone()]);
+    h.state_mut().open_file(&ui_mod, None);
     steps(&mut h, 2);
-    assert_eq!(modifier(&mut h), [extra, ui_mod]);
+    assert_eq!(modifier(&mut h), [ui_mod, extra]);
     // the file in the same folder as the editor's first, before one in its source root (`ui`
     // after `data` by path)
     h.state_mut().open_file(&f.path("app/src/main/java/com/demo/ui/UserCard.kt"), None);
