@@ -3157,7 +3157,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     let want = [(q[0], true), (q[0], false), (q[1], true), (q[1], false)];
     assert_eq!(v, want);
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // the library's `WAé` waits for the project's, after the project's `wZé`
+    // `wZé` first (written as the query is), then `WAé`: the project's before the library's (nearer)
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "w");
     if !h.state().search.as_ref().unwrap().wide.on {
