@@ -1540,7 +1540,8 @@ pub type Near = [u8; 7];
 
 /// [`Near`] of `p` with `here` the file in the editor (`open`: in a tab; `module`: the module's
 /// folder, none for a library). No file: as Android Studio with no context, every item in the same
-/// folder and a library item in the same module (`null == null`), so it goes first.
+/// folder and an item of no module in the same module (`null == null`). Library hits do not use
+/// it yet: they keep their place after the project's.
 pub fn near<'a>(
     p: &Path,
     here: Option<&Path>,
@@ -1604,13 +1605,14 @@ pub fn known_set(set: &str, build: &str) -> bool {
 pub type Qualified<'a> = [&'a str; 3];
 
 /// The chars of `package.container.name` without the empty parts (no String for each compare),
-/// and without the backticks of an escaped Kotlin name (`` `Z` `` is `Z`).
+/// each `.` as `\0` as in Android Studio (`UNIVERSAL_SEPARATOR_CHAR`: `p.A` before `p.A-B`), and
+/// without the backticks of an escaped Kotlin name (`` `Z` `` is `Z`).
 fn qualified_chars(q: Qualified<'_>) -> impl Iterator<Item = char> + '_ {
     let parts = q.into_iter().filter(|s| !s.is_empty()).enumerate();
     fn chars(s: &str) -> impl Iterator<Item = char> + '_ {
-        s.chars().filter(|&c| c != '`')
+        s.chars().filter(|&c| c != '`').map(|c| if c == '.' { '\0' } else { c })
     }
-    parts.flat_map(|(i, s)| (i > 0).then_some('.').into_iter().chain(chars(s)))
+    parts.flat_map(|(i, s)| (i > 0).then_some('\0').into_iter().chain(chars(s)))
 }
 
 /// Android Studio's order of items with an equal score: by name without case (the names list's
@@ -3015,6 +3017,18 @@ mod tests {
         let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/u")).collect();
         let want = [5, 1, 0, 2, 3, 4].map(|n| PathBuf::from(format!("/u/{n}/W.kt")));
         assert_eq!(v, want);
+        // the separators as `\0`: p.A.Widget before p.`A-B`.Widget, `p.a` before p.`p-a` (the
+        // path the other way)
+        i.update(Path::new("/s/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
+        i.update(Path::new("/s/a/B.kt"), "package p\nclass `A-B` {\n    class Widget\n}\n");
+        i.update(Path::new("/s/y/C.kt"), "package p.a\nclass Wx\n");
+        i.update(Path::new("/s/b/D.kt"), "package `p-a`\nclass Wx\n");
+        let under = |q: &str| -> Vec<PathBuf> {
+            let v = i.find(q, true, 40, true, &|_| Near::default()).into_iter();
+            v.map(|h| h.path).filter(|p| p.starts_with("/s")).collect()
+        };
+        assert_eq!(under("Widget"), ["/s/z/A.kt", "/s/a/B.kt"].map(PathBuf::from));
+        assert_eq!(under("Wx"), ["/s/y/C.kt", "/s/b/D.kt"].map(PathBuf::from));
         // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
         // other way)
         i.update(Path::new("/b/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
@@ -3106,6 +3120,13 @@ mod tests {
         assert!(known_set("debug", "") && known_set("release", ""));
         // `src` deeper in the module's folder is no source root
         assert_eq!(at("/p/app/docs/src/main/java/n.txt", false)[4], 0);
+        // a set folder not under `src`, and `res` (not `java`, `kotlin` or `resources`): no root
+        assert_eq!(at("/p/app/other/main/java/n.txt", false)[4], 0);
+        assert_eq!(at("/p/app/src/main/res/n.txt", false)[4], 0);
+        // the editor's file in no source root: no file shares its root
+        let docs_h = Some(Path::new("/p/app/docs/H.kt"));
+        let docs = |p: &str| near(Path::new(p), docs_h, |_| false, module, known);
+        assert_eq!(docs("/p/app/a/n.txt")[2], 0);
         // `src` above the module's folder is no source root
         let deep = |p: &Path| Some(Path::new("/w/src/d/kotlin/app")).filter(|m| p.starts_with(m));
         let h = Path::new("/w/src/d/kotlin/app/src/main/kotlin/q/H.kt");
