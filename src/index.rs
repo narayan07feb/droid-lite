@@ -1626,6 +1626,8 @@ pub fn same_name_order<'q>(
     b: &str,
     of: impl FnOnce() -> ((Near, Qualified<'q>), (Near, Qualified<'q>)),
 ) -> std::cmp::Ordering {
+    // an escaped Kotlin name without its backticks, as Android Studio's name
+    let (a, b) = (a.trim_matches('`'), b.trim_matches('`'));
     ignore_case(a, b).then(a.cmp(b)).then_with(|| {
         let ((na, fa), (nb, fb)) = of();
         nb.cmp(&na).then_with(|| fold_cmp(qualified_chars(fa), qualified_chars(fb)))
@@ -3057,6 +3059,12 @@ mod tests {
         let packages: Vec<_> = v.iter().map(|x| &x[..1]).collect();
         // the editor's module first (its test sources), then main before test sources
         assert_eq!(packages, ["d", "b", "a", "c"], "{v:?}");
+        // a qualified query: the nearer first too (the path the other way)
+        i.update(Path::new("/p/app/src/main/kotlin/a/W.kt"), "package a.ui\nclass Widget\n");
+        i.update(Path::new("/p/lib/src/main/kotlin/z/W.kt"), "package z.ui\nclass Widget\n");
+        let v: Vec<_> = i.find("ui.Widget", true, 10, true, &near).into_iter().map(hit).collect();
+        let want = ["z.ui /p/lib/src/main/kotlin/z/W.kt", "a.ui /p/app/src/main/kotlin/a/W.kt"];
+        assert_eq!(v[..2], want, "{v:?}");
         // the qualified name as Java's `compareToIgnoreCase`: `ı` is `I`, before `z`
         let n = Near::default();
         let of = |a: Qualified<'static>, b: Qualified<'static>| move || ((n, a), (n, b));
@@ -3067,6 +3075,8 @@ mod tests {
         assert_eq!(same_name_order("QaA", "Qaa", of(["z", "", "QaA"], ["a", "", "Qaa"])), less);
         // the qualified name without case in ASCII too: `a.W` before `B.W`
         assert_eq!(same_name_order("W", "W", of(["a", "", "W"], ["B", "", "W"])), less);
+        let (abxy, zoo) = (["c", "", "AbxyCardXy"], ["c", "", "ZooCardX"]);
+        assert_eq!(same_name_order("AbxyCardXy", "`ZooCardX`", of(abxy, zoo)), less);
         assert_eq!(ignore_case("\u{df}", "ss"), std::cmp::Ordering::Greater);
         // ASCII: without case (`ab` before `B`), not by the bytes
         assert_eq!(ignore_case("ab", "B"), less);
