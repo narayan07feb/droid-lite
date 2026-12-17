@@ -3171,6 +3171,46 @@ impl App {
         hits
     }
 
+    /// [`index::near`] with the active tab as Android Studio's context (the file in the editor).
+    fn near(&self) -> impl Fn(&Path) -> index::Near + '_ {
+        let here = self.tabs.get(self.active).map(|t| t.path.as_path());
+        // a project file outside the included modules is the root module's, as in Android Studio
+        let module = |p: &Path| {
+            let x = self.project.as_ref()?;
+            let root = p.starts_with(&x.root).then_some(&*x.root);
+            x.module_of(p).map(|m| &*m.dir).or(root)
+        };
+        let open = |p: &Path| self.tabs.iter().any(|t| t.path == p);
+        // each module's build file, read once for this search, in lower case
+        let builds = std::cell::RefCell::new(HashMap::<PathBuf, String>::new());
+        let known = move |m: &Path, set: &str| {
+            if index::known_set(set, "") {
+                return true;
+            }
+            let mut b = builds.borrow_mut();
+            if !b.contains_key(m) {
+                // a regular file only: a pipe or a device could block the search
+                let file = |f| {
+                    let p = m.join(f);
+                    p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
+                };
+                let text = file("build.gradle.kts").or_else(|| file("build.gradle"));
+                b.insert(m.to_path_buf(), index::lower(&text.unwrap_or_default()));
+            }
+            index::known_set(set, &b[m])
+        };
+        // each path once a search: the sorts ask again for each compare
+        let seen = std::cell::RefCell::new(HashMap::<PathBuf, index::Near>::new());
+        move |p: &Path| {
+            if let Some(n) = seen.borrow().get(p) {
+                return *n;
+            }
+            let n = index::near(p, here, open, module, &known);
+            seen.borrow_mut().insert(p.to_path_buf(), n);
+            n
+        }
+    }
+
     /// The library items of a Go to window, for its "include non-project items"; `types`: in
     /// Search Everywhere, only the classes.
     fn lib_part(&self, kind: SearchKind, q: &str, types: bool) -> Vec<Hit> {
@@ -3210,7 +3250,12 @@ impl App {
         fn file_name<'x>(p: &'x &PathBuf) -> &'x str {
             p.file_name().and_then(|n| n.to_str()).unwrap_or("")
         }
-        let files = |q: &str, paths: &mut dyn Iterator<Item = &PathBuf>, limit| -> Vec<Hit> {
+        let near = self.near();
+        let files = |q: &str,
+                     paths: &mut dyn Iterator<Item = &PathBuf>,
+                     limit,
+                     recent|
+         -> Vec<Hit> {
             let ranked = match q.contains('/') {
                 // a folder in the query: matched on the path from the project root
                 true => {
@@ -3227,7 +3272,45 @@ impl App {
                             index::rank_by(q, rel.iter().map(|x| x.1), file_name, limit)
                         })
                 }
-                false => index::rank_by(q, paths, file_name, limit),
+                // Android Studio's order of equal names: by name without the extension, nearer,
+                // fewer folders, the path from the root (`GotoFileItemProvider`; its root is the
+                // outermost content root, `GotoFileModel.getTopLevelRoot`: the root module's)
+                false => {
+                    // Java's string order: by UTF-16 units (in ASCII the bytes' order)
+                    let utf16 = |a: &str, b: &str| match a.is_ascii() && b.is_ascii() {
+                        true => a.cmp(b),
+                        false => a.encode_utf16().cmp(b.encode_utf16()),
+                    };
+                    let stem = |a: &Path, b: &Path| {
+                        let a = a.file_stem().unwrap_or_default().to_string_lossy();
+                        let b = b.file_stem().unwrap_or_default().to_string_lossy();
+                        match a.is_ascii() && b.is_ascii() {
+                            true => index::ascii_lower(&a).cmp(index::ascii_lower(&b)),
+                            false => utf16(&a.to_lowercase(), &b.to_lowercase()),
+                        }
+                    };
+                    let depth = |p: &Path| p.components().count().max(2);
+                    let tie = |a: &&PathBuf, b: &&PathBuf| {
+                        stem(a, b)
+                            .then_with(|| near(b).cmp(&near(a)))
+                            .then_with(|| {
+                                let ra = a.strip_prefix(&root).unwrap_or(a);
+                                let rb = b.strip_prefix(&root).unwrap_or(b);
+                                // the slashes of the parent with a `/` after it: a file at the
+                                // root has one, as one a folder down
+                                (depth(ra).cmp(&depth(rb)))
+                                    // the full name as a string (`a-b/x` before `a/x`)
+                                    .then_with(|| {
+                                        let (a, b) = (ra.to_string_lossy(), rb.to_string_lossy());
+                                        utf16(&a, &b)
+                                    })
+                            })
+                    };
+                    match recent {
+                        true => index::rank_by(q, paths, file_name, limit),
+                        false => index::rank_by_tie(q, paths, file_name, limit, tie),
+                    }
+                }
             };
             ranked
                 .into_iter()
@@ -3240,7 +3323,7 @@ impl App {
         match kind {
             SearchKind::Class => {
                 let name = &index::goto_name(q, Some(true));
-                let mut v = self.index.read().search_qualified(name, true, 60);
+                let mut v = self.index.read().find(name, true, 60, true, &near);
                 if let Some(types) = lib {
                     v.extend(self.lib_part(kind, q, types));
                 }
@@ -3250,7 +3333,7 @@ impl App {
             }
             SearchKind::Symbol => {
                 let name = &index::goto_name(q, Some(false));
-                let mut v = self.index.read().search_qualified(name, false, 60);
+                let mut v = self.index.read().find(name, false, 60, true, &near);
                 if let Some(types) = lib {
                     v.extend(self.lib_part(kind, q, types));
                 }
@@ -3262,19 +3345,23 @@ impl App {
                 &index::goto_name(q, None),
                 &mut self.project.iter().flat_map(|p| p.files.iter()),
                 60,
+                false,
             ),
-            SearchKind::Recent => files(q, &mut self.recent.iter(), 60),
+            SearchKind::Recent => files(q, &mut self.recent.iter(), 60, true),
             SearchKind::Everywhere => {
                 // each part reads the query as its own Go to does
                 let sym = &index::goto_name(q, Some(false));
-                let mut v = self.index.read().search(sym, false, 30);
+                let mut v = self.index.read().find(sym, false, 30, false, &near);
                 if let Some(types) = lib {
                     v.extend(self.lib_part(kind, q, types));
                 }
+                // the files keep their own order (by name without the extension), after the
+                // symbols of an equal score as on master
                 v.extend(files(
                     &index::goto_name(q, None),
                     &mut self.project.iter().flat_map(|p| p.files.iter()),
                     15,
+                    false,
                 ));
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v

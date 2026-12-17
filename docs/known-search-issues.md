@@ -63,3 +63,74 @@ Found by review rounds 6 to 9 of the "project items first" change. Each case nee
 ### What a fix needs
 
 Process the input events of a frame one at a time for the search window (each edit, then a search, then the next key), and model the 100 ms delay of the search. A tried fix (move the events after a Go to press to the next frame) changed the input of every window and kept making new cases, so it was removed.
+
+## 10. Go to: items of one name do not use the module's dependencies
+
+Android Studio puts an item in the current module's resolve scope before one outside it
+(`InResolveScopeWeigher`). Droid Lite has no dependency graph for each module, so every item
+counts as in scope. Two same-name items, one in a module the current module does not depend on,
+can come in the other order.
+
+## 11. Go to: a qualified query does not keep the items of one name together
+
+Android Studio scores a short name once and orders the items of that name by their package
+inside the group (`processByNames`). Droid Lite scores each item of a qualified query (`ui.Main`)
+with its package, so two `Main` classes in other packages can be apart in the list, with a
+different name between them.
+The qualifier's gap and length also come before the nearer-first order: with `a/W.kt`
+(`package a.ui`) and an open `longer/W.kt` (`package longer.ui`), the query `ui.Widget` lists
+`a.ui.Widget` first, where Android Studio lists the open file's `longer.ui.Widget` first (proximity
+right after an exact match, `DefaultChooseByNameItemProvider`). Master does the same. (Traced in
+the code, not run.)
+
+## 12. Go to: items of one name do not use the query's match on the qualified name
+
+Inside one name, after the nearer first, Android Studio orders by the match of `*` + the query
+on the qualified name (`MatchResult.compareTo`: its degree, then the name without case). The
+degree takes IntelliJ's first match from the left, so a package or outer class that holds the
+query (`a.Widgets.Widget` for `Widget`) loses the point for a match at the end, and a class with
+no package gets the point for a match at the start. Droid Lite orders by the qualified name
+without case only. A port needs IntelliJ's own matcher (`MinusculeMatcherImpl`) for the
+qualified name.
+
+## 13. Go to: source sets come from names, not from Gradle
+
+Android Studio weighs an item by the kind of its source root (`DirectoryTypeWeigher`: sources,
+test sources, resources) and by the root itself (`SameSourceRootWeigher`), from the source sets
+Gradle registers. Droid Lite has no model of the source sets. This rule is the specification:
+
+- `src/<set>/<java|kotlin|resources>` right in a module's folder is a source root when `<set>` is
+  `main`, `debug` or `release`; `test`, `androidTest` or `testFixtures`, alone or followed by
+  `Debug` or `Release`; or when the whole set name is in the module's build file text (`build.gradle.kts`,
+  else `build.gradle`), in any case.
+- The kind: `resources` is resources; a set that starts with `test` or `androidTest`, or ends in
+  `Test`, is test sources; any other is sources.
+
+So a flavor's set (`freeDebug`) counts only when the build file names it, a word in a comment of
+the build file counts, and a flavor named `internalTest` is test sources.
+
+## 14. Go to: the qualified name has only the innermost class
+
+Inside one name, Android Studio orders by the full qualified name, with every outer class
+(`p.A.Z.Widget`). The scanner keeps only the class right around a declaration (`Decl.container`),
+so Droid Lite orders by `p.Z.Widget`. Repro: `package p` with `class A { class Z { class Widget } }`
+in one file and `class B { class Y { class Widget } }` in another. Android Studio lists
+`p.A.Z.Widget` first; Droid Lite lists `p.B.Y.Widget` first (`Y` before `Z`). A fix records every
+outer class in the scanner, from its brace stack; a guess from the names in the file fails on a
+class name used twice.
+
+## 15. Go to: a query of only `*` lists the first files by path
+
+A query of only stars (`*`, `**`) is empty once the stars are dropped, so `rank` takes the first
+items in path order with no score and no order of its own (`rank`'s empty-query return). Android
+Studio orders those items as any other equal-score items (by name, then nearer first). Repro: two
+`Widget` classes in `z/W.kt` (open) and `a/W.kt`; the query `*` lists `a/W.kt` first. Master does
+the same. (Traced in the code: `*` with the leading stars dropped is empty; not run.)
+
+## 16. Go to: an escaped Kotlin class name keeps its backticks
+
+The Kotlin scanner stores a class name as its token text, so `` class `Zoo Card` `` is stored with
+the backticks (`src/kotlin.rs`, the `class` arm). The query matches and scores the name with them:
+a match at the name's start is one letter in, and a query with a space or other text inside the
+backticks matches the stored text, not the name Android Studio shows. The order inside one name
+drops the backticks (`same_name_order`). Master does the same. (Traced in the code, not run.)

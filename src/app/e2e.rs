@@ -2837,6 +2837,212 @@ fn e2e_android_resources_catalog_and_swatches() {
 }
 
 #[test]
+fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
+    let f = Fixture::new("samename");
+    let write = |rel: &str, text: &str| {
+        std::fs::create_dir_all(f.path(rel).parent().unwrap()).unwrap();
+        std::fs::write(f.path(rel), text).unwrap();
+    };
+    write("app/src/main/java/com/demo/ui/Mod.kt", "package com.demo.ui\n\nclass Modifier\n");
+    // `ı` folds to `i` as in Java's `compareToIgnoreCase`: before `é` (the paths say the other)
+    write("app/src/main/java/com/demo/ui/Qz.kt", "package com.demo.ui\n\nclass Q\u{131}\n");
+    write("app/src/main/java/com/demo/ui/Qa.kt", "package com.demo.ui\n\nclass Q\u{e9}\n");
+    // the name written as the query first, before the name order (`q`: `qZé` before `QAé`)
+    write("app/src/main/java/com/demo/ui/Qc.kt", "package com.demo.ui\n\nclass qZ\u{e9}\n");
+    // a `Modifier` of another package
+    let extra = "package com.demo.ui.extra\n\nclass Modifier\n";
+    write("app/src/main/java/com/demo/ui/extra/Modifier.kt", extra);
+    let members =
+        "package com.demo.ui\n\nclass Box {\n    fun qZ\u{e9}() {}\n    fun QA\u{e9}() {}\n}\n";
+    write("app/src/main/java/com/demo/ui/Box.kt", members);
+    write("app/src/main/java/com/demo/ui/Qb.kt", "package com.demo.ui\n\nclass QA\u{e9}\n");
+    for d in ["a/b/c", "a/b", "m", "m-n", "z"] {
+        write(&format!("docs/{d}/notes.txt"), "");
+    }
+    let more = ["docs/a/b/nota.md", "docs/notb.md", "docs/notc.md", "docs/a/b/notc.kt"];
+    let na = ["docs/y/na.txt", "docs/x/nB.txt"];
+    // and outside ASCII: `néa` before `nÉb`
+    let na_wide = ["docs/y/n\u{e9}a.txt", "docs/x/n\u{c9}b.txt"];
+    let more = more.into_iter().chain(["notd.txt", "docs/notd.txt"]).chain(na).chain(na_wide);
+    // Java's string order (UTF-16): `😀` before the fullwidth `ａ`, in the name and in the path
+    let wide = ["docs/a/n\u{1f600}\u{ff21}.txt", "docs/z/n\u{ff21}\u{1f600}.txt"];
+    let wide_dir = ["docs/\u{1f600}/notf.txt", "docs/\u{ff41}/notf.txt"];
+    let more = more.chain(wide).chain(wide_dir);
+    let app = ["data", "ui"].map(|d| format!("app/src/main/java/com/demo/{d}/notes.txt"));
+    for p in more.chain(app.iter().map(String::as_str)) {
+        write(p, "");
+    }
+    // the app's build file names the set `freeDebug`: a source root
+    let build = "plugins { id(\"com.android.application\") }\n";
+    let build = format!("{build}dependencies {{ freeDebugImplementation(\"x:y:1\") }}\n");
+    write("app/build.gradle.kts", &build);
+    for p in ["app/src/main/java/a/fd.txt", "app/src/freeDebug/java/z/fd.txt"] {
+        write(p, "");
+    }
+    write("app/src/freeDebug/java/editor/Here.kt", "package editor\n");
+    // a module with a Groovy build file only, which names the set `paidRelease`
+    let settings = "rootProject.name = \"Demo\"\ninclude(\":app\")\ninclude(\":lib\")\n";
+    write("settings.gradle.kts", &format!("{settings}include(\":both\")\n"));
+    write("lib/build.gradle", "dependencies { paidReleaseImplementation 'x:y:1' }\n");
+    for p in ["lib/src/main/java/a/pr.txt", "lib/src/paidRelease/java/z/pr.txt"] {
+        write(p, "");
+    }
+    write("lib/src/paidRelease/java/editor/There.kt", "package editor\n");
+    // a module with both build files: the Kotlin one is read, and it does not name `paidRelease`
+    write("both/build.gradle.kts", "plugins { id(\"com.android.library\") }\n");
+    write("both/build.gradle", "dependencies { paidReleaseImplementation 'x:y:1' }\n");
+    for p in ["both/src/main/java/a/bp.txt", "both/src/paidRelease/java/z/bp.txt"] {
+        write(p, "");
+    }
+    write("both/src/paidRelease/java/editor/Both.kt", "package editor\n");
+    // no build file at the root: a file outside the modules is still the root module's
+    std::fs::remove_file(f.path("build.gradle.kts")).unwrap();
+    write("app/nf.txt", "");
+    write("docs/nf.txt", "");
+    let mut h = f.harness();
+    // no font here has `😀`: a box, as in the app
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let paths = |h: &Harness<'static, App>| -> Vec<PathBuf> {
+        let s = h.state().search.as_ref().unwrap();
+        s.hits.iter().map(|x| x.path.clone()).collect()
+    };
+    // ⇧⌘R (Eclipse: Open Resource): files of one name, fewer folders first, then by the path as
+    // a string (`m-n/` before `m/`)
+    let files = |h: &mut Harness<'static, App>, q: &str| {
+        key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+        type_text(h, q);
+        let v = paths(h);
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let [data, ui] = app.map(|p| f.path(&p));
+    let docs = |d: &[&str]| -> Vec<PathBuf> {
+        d.iter().map(|d| f.path(&format!("docs/{d}/notes.txt"))).collect()
+    };
+    let mut want: Vec<_> = docs(&["m-n", "m", "z", "a/b", "a/b/c"]);
+    want.extend([data.clone(), ui.clone()]);
+    assert_eq!(files(&mut h, "notes"), want);
+    // equal scores: by the name without its extension before the folders
+    assert_eq!(files(&mut h, "not")[..2], [f.path("docs/a/b/nota.md"), f.path("docs/notb.md")]);
+    // one name without the extension: by the folders, not by the extension (`kt` before `md`),
+    // also in Search Everywhere (⌘3) among the symbols
+    // a file at the root has as many folders as one a folder down (IntelliJ's parent `/`)
+    let notd = [f.path("docs/notd.txt"), f.path("notd.txt")];
+    let v: Vec<_> = files(&mut h, "notd").into_iter().filter(|p| notd.contains(p)).collect();
+    assert_eq!(v, notd);
+    let nf = [f.path("app/nf.txt"), f.path("docs/nf.txt")];
+    let v: Vec<_> = files(&mut h, "nf").into_iter().filter(|p| nf.contains(p)).collect();
+    assert_eq!(v, nf);
+    // the name without its extension in lower case: `na` before `nB` (the path the other way)
+    let pick = |h: &mut Harness<'static, App>, q: &str, of: &[&str]| -> Vec<PathBuf> {
+        let of: Vec<_> = of.iter().map(|p| f.path(p)).collect();
+        files(h, q).into_iter().filter(|p| of.contains(p)).collect()
+    };
+    assert_eq!(pick(&mut h, "n", &na), na.map(|p| f.path(p)));
+    assert_eq!(pick(&mut h, "n", &na_wide), na_wide.map(|p| f.path(p)));
+    assert_eq!(pick(&mut h, "n", &wide), wide.map(|p| f.path(p)));
+    assert_eq!(pick(&mut h, "notf", &wide_dir), wide_dir.map(|p| f.path(p)));
+    let notc = [f.path("docs/notc.md"), f.path("docs/a/b/notc.kt")];
+    assert_eq!(files(&mut h, "notc"), notc);
+    key(&mut h, Modifiers::COMMAND, Key::Num3);
+    type_text(&mut h, "notc");
+    let v: Vec<_> = paths(&h).into_iter().filter(|p| notc.contains(p)).collect();
+    assert_eq!(v, notc);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Q");
+    let names = |h: &Harness<'static, App>, q: &[&str]| -> Vec<String> {
+        let s = h.state().search.as_ref().unwrap();
+        let v = s.hits.iter().map(|x| x.name.clone());
+        v.filter(|n| q.contains(&n.as_str())).collect()
+    };
+    assert_eq!(names(&h, &["Q\u{131}", "Q\u{e9}"]), ["Q\u{131}", "Q\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "q");
+    assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // also for the short name of a qualified query
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "ui.q");
+    assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // and for a member query (`Box#q`, Go to Symbol)
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::O);
+    type_text(&mut h, "Box#q");
+    assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // one name: by the qualified name without case with no tab (`ui.extra.Modifier` before
+    // `ui.Modifier`: `e` before `m`), the open file first, in Go to Class, Symbol and Search
+    // Everywhere
+    let windows = [
+        (Modifiers::COMMAND | Modifiers::SHIFT, Key::T),
+        (Modifiers::COMMAND | Modifiers::ALT, Key::O),
+        (Modifiers::COMMAND, Key::Num3),
+    ];
+    let modifier = |h: &mut Harness<'static, App>, w: usize| {
+        key(h, windows[w].0, windows[w].1);
+        type_text(h, "Modifier");
+        let s = h.state().search.as_ref().unwrap();
+        let v = s.hits.iter().filter(|x| x.name == "Modifier").map(|x| x.path.clone());
+        let v: Vec<_> = v.collect();
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let extra = f.path("app/src/main/java/com/demo/ui/extra/Modifier.kt");
+    let ui_mod = f.path("app/src/main/java/com/demo/ui/Mod.kt");
+    for w in 0..3 {
+        assert_eq!(modifier(&mut h, w), [extra.clone(), ui_mod.clone()], "window {w}");
+    }
+    h.state_mut().open_file(&ui_mod, None);
+    steps(&mut h, 2);
+    for w in 0..3 {
+        assert_eq!(modifier(&mut h, w), [ui_mod.clone(), extra.clone()], "window {w}");
+    }
+    // the file in the same folder as the editor's first, before one in its source root (`ui`
+    // after `data` by path)
+    h.state_mut().open_file(&f.path("app/src/main/java/com/demo/ui/UserCard.kt"), None);
+    steps(&mut h, 2);
+    assert_eq!(files(&mut h, "notes")[..2], [ui.clone(), data.clone()]);
+    for d in ["z", "a/b/c"] {
+        h.state_mut().open_file(&f.path(&format!("docs/{d}/notes.txt")), None);
+        steps(&mut h, 2);
+    }
+    // the editor's file, then the other open tab, then by module, folders and path
+    let mut want: Vec<_> = docs(&["a/b/c", "z", "m-n", "m", "a/b"]);
+    want.extend([data, ui]);
+    assert_eq!(files(&mut h, "notes"), want);
+    // ⌘E (Recent files) keeps the last opened first, where Go to File's order (both open, fewer
+    // folders) gives `z` first
+    h.state_mut().open_file(&f.path("app/src/main/java/com/demo/data/User.kt"), None);
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    type_text(&mut h, "notes");
+    assert_eq!(paths(&h), [f.path("docs/a/b/c/notes.txt"), f.path("docs/z/notes.txt")]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    let open = [f.path("docs/z/notes.txt"), f.path("docs/a/b/c/notes.txt")];
+    assert_eq!(files(&mut h, "notes")[..2], open);
+    // a file in the editor's source root of the set `freeDebug` first
+    h.state_mut().open_file(&f.path("app/src/freeDebug/java/editor/Here.kt"), None);
+    steps(&mut h, 2);
+    let fd = [f.path("app/src/freeDebug/java/z/fd.txt"), f.path("app/src/main/java/a/fd.txt")];
+    let v: Vec<_> = files(&mut h, "fd").into_iter().filter(|p| fd.contains(p)).collect();
+    assert_eq!(v, fd);
+    // and of the set `paidRelease`, named in a Groovy build file
+    h.state_mut().open_file(&f.path("lib/src/paidRelease/java/editor/There.kt"), None);
+    steps(&mut h, 2);
+    let pr = [f.path("lib/src/paidRelease/java/z/pr.txt"), f.path("lib/src/main/java/a/pr.txt")];
+    let v: Vec<_> = files(&mut h, "pr").into_iter().filter(|p| pr.contains(p)).collect();
+    assert_eq!(v, pr);
+    // but not when the module's Kotlin build file (read first) does not name it: main first
+    h.state_mut().open_file(&f.path("both/src/paidRelease/java/editor/Both.kt"), None);
+    steps(&mut h, 2);
+    let bp = [f.path("both/src/main/java/a/bp.txt"), f.path("both/src/paidRelease/java/z/bp.txt")];
+    let v: Vec<_> = files(&mut h, "bp").into_iter().filter(|p| bp.contains(p)).collect();
+    assert_eq!(v, bp);
+}
+
+#[test]
 fn e2e_go_to_lists_library_items_only_when_the_project_has_none_or_on_a_second_press() {
     let f = Fixture::new("libsfirst");
     let home = f.config.join("gradle-home");

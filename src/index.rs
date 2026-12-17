@@ -665,18 +665,24 @@ impl Index {
 
     /// Fuzzy "Go to class" (types only) or "Go to symbol" (everything).
     pub fn search(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
-        self.find(query, types_only, limit, false)
+        self.find(query, types_only, limit, false, &|_| Near::default())
     }
 
-    /// [`Index::search`] where a qualifier (`ui.Main`) also matches the package and container: Go
-    /// to Class and Symbol. Search Everywhere keeps the name search, so its files keep their place.
-    pub fn search_qualified(&self, query: &str, types_only: bool, limit: usize) -> Vec<Hit> {
-        self.find(query, types_only, limit, true)
-    }
-
-    fn find(&self, query: &str, types_only: bool, limit: usize, qualified: bool) -> Vec<Hit> {
-        // the map's own order changes with each start: equal hits go by path (an empty query takes
-        // the first files by path; walking them all that way for each key typed is slower)
+    /// [`Index::search`] where items of one name go as Android Studio's [`same_name_order`],
+    /// nearer by `near` first. `qualified`: a qualifier (`ui.Main`) also matches the package and
+    /// container (Go to Class and Symbol; Search Everywhere keeps the name search, so its files
+    /// keep their place).
+    pub fn find(
+        &self,
+        query: &str,
+        types_only: bool,
+        limit: usize,
+        qualified: bool,
+        near: &dyn Fn(&Path) -> Near,
+    ) -> Vec<Hit> {
+        // the map's own order changes with each start: equal hits go by [`same_name_order`], then
+        // by path (an empty query takes the first files by path, with no order of its own;
+        // walking them all that way for each key typed is slower)
         // (only stars and spaces: every name, as an empty query)
         let all = query.bytes().all(|b| b == b'*' || b == b' ');
         let items = || {
@@ -691,7 +697,13 @@ impl Index {
                 .filter(move |(_, _, d)| !types_only || d.kind.is_type())
         };
         type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
-        let by_path = |a: &Item, b: &Item| a.0.cmp(b.0);
+        fn parts<'x>(x: &Item<'x>) -> Qualified<'x> {
+            [x.1.package.as_str(), x.2.container.as_deref().unwrap_or(""), x.2.name.as_str()]
+        }
+        let by_path = |a: &Item, b: &Item| {
+            let at = || ((near(a.0), parts(a)), (near(b.0), parts(b)));
+            same_name_order(&a.2.name, &b.2.name, at).then(a.0.cmp(b.0))
+        };
         let named = items().map(|x| (&*x.1.package, x.2.container.as_deref(), &*x.2.name, x));
         qualified
             .then(|| rank_qualified(query, named, limit, by_path))
@@ -1518,6 +1530,154 @@ fn rank<T>(
     scored.into_iter().map(|(s, _, _, t)| (s, t)).collect()
 }
 
+/// Android Studio's proximity of an item to the file open in the editor (`PathProximityComparator`
+/// with its weighers in their registered order), more is nearer: opened in a tab, in the same
+/// folder, the same source root, the module (2 the same, 1 another of the project, 0 a library),
+/// main 3 / test 2 / resources 1, the SDK (always 0: no SDK class is listed), and last a class
+/// with its source (`isCompiledWithoutSource`).
+/// Not ported: last use (G8) and the module's resolve scope (docs/known-search-issues.md).
+pub type Near = [u8; 7];
+
+/// [`Near`] of `p` with `here` the file in the editor (`open`: in a tab; `module`: the module's
+/// folder, none for a library). No file: as Android Studio with no context, every item in the same
+/// folder and an item of no module in the same module (`null == null`). Library hits do not use
+/// it yet: they keep their place after the project's.
+pub fn near<'a>(
+    p: &Path,
+    here: Option<&Path>,
+    open: impl Fn(&Path) -> bool,
+    module: impl Fn(&Path) -> Option<&'a Path>,
+    known: impl Fn(&Path, &str) -> bool,
+) -> Near {
+    let m = module(p);
+    let same = here.map(&module).unwrap_or(None) == m;
+    let mut n = [0, 1, 0, if same { 2 } else { m.is_some() as u8 }, 0, 0, 1];
+    // a source root is one of a module's (a `src` above the module's folder is none)
+    let root_of = |p: &Path| {
+        let m = module(p)?;
+        let (r, k) = source_root(p.strip_prefix(m).ok()?)?;
+        let set = r.iter().nth(1)?.to_str()?;
+        known(m, set).then(|| (m.join(r), k))
+    };
+    if let Some(h) = here {
+        let root = root_of(p);
+        n[0] = open(p) as u8;
+        n[1] = (p.parent() == h.parent()) as u8;
+        n[2] = (root.is_some() && root == root_of(h)) as u8;
+        n[4] = root.map_or(0, |r| r.1);
+    }
+    n
+}
+
+/// A file's source root (`src/<set>/<java|kotlin|resources>`, `p` from its module's folder) and
+/// its kind as Android Studio's `DirectoryTypeWeigher`: sources 3, test sources 2, resources 1.
+fn source_root(p: &Path) -> Option<(PathBuf, u8)> {
+    let c: Vec<_> = p.iter().collect();
+    let root = |k: &std::ffi::OsStr| ["java", "kotlin", "resources"].iter().any(|r| k == *r);
+    // Gradle's source roots: `src` right in the module's folder (its set: [`known_set`])
+    if c.len() < 4 || c[0] != "src" || !root(c[2]) {
+        return None;
+    }
+    let set = c[1].to_string_lossy();
+    let test = set.starts_with("test") || set.starts_with("androidTest") || set.ends_with("Test");
+    let kind = if c[2] == "resources" { 1 } else if test { 2 } else { 3 };
+    Some((p.iter().take(3).collect(), kind))
+}
+
+/// `s` in lower case, with the final `ς` as `σ` (the same in a word, alone and at its end).
+pub fn lower(s: &str) -> String {
+    s.to_lowercase().replace('ς', "σ")
+}
+
+/// Whether a source set is one Gradle registers (docs/known-search-issues.md section 13): a
+/// default one (`main`, `debug`, `release`, `test`, `androidTest`, `testFixtures`, and those three
+/// tests for `debug` or `release`), or one whose whole name is in `build`, the module's build file
+/// text in [`lower`] case (a flavor `free`; `freeDebug` only when the build file names it).
+pub fn known_set(set: &str, build: &str) -> bool {
+    let types = ["", "Debug", "Release"];
+    let test = |t: &&str| set.strip_prefix(*t).is_some_and(|r| types.contains(&r));
+    ["main", "debug", "release"].contains(&set)
+        || ["test", "androidTest", "testFixtures"].iter().any(test)
+        || build.contains(&lower(set))
+}
+
+/// An item's qualified name as its parts: package, container, name.
+pub type Qualified<'a> = [&'a str; 3];
+
+/// The chars of `package.container.name` without the empty parts (no String for each compare),
+/// each `.` as `\0` as in Android Studio (`UNIVERSAL_SEPARATOR_CHAR`: `p.A` before `p.A-B`), and
+/// without the backticks of an escaped Kotlin name (`` `Z` `` is `Z`).
+fn qualified_chars(q: Qualified<'_>) -> impl Iterator<Item = char> + '_ {
+    let parts = q.into_iter().filter(|s| !s.is_empty()).enumerate();
+    fn chars(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().filter(|&c| c != '`').map(|c| if c == '.' { '\0' } else { c })
+    }
+    parts.flat_map(|(i, s)| (i > 0).then_some('\0').into_iter().chain(chars(s)))
+}
+
+/// Android Studio's order of items with an equal score: by name without case (the names list's
+/// `compareToIgnoreCase`), then the name; in one name (`processByNames`) the nearer first, then
+/// the qualified name without case (`MatchResult.compareTo`). `of`: each item's [`Near`] and
+/// qualified name, asked only for one name.
+/// Not ported: the match degree of the query on the qualified name, which comes before that name
+/// in `MatchResult.compareTo` (docs/known-search-issues.md).
+pub fn same_name_order<'q>(
+    a: &str,
+    b: &str,
+    of: impl FnOnce() -> ((Near, Qualified<'q>), (Near, Qualified<'q>)),
+) -> std::cmp::Ordering {
+    // an escaped Kotlin name without its backticks, as Android Studio's name
+    let (a, b) = (a.trim_matches('`'), b.trim_matches('`'));
+    ignore_case(a, b).then(a.cmp(b)).then_with(|| {
+        let ((na, fa), (nb, fb)) = of();
+        nb.cmp(&na).then_with(|| fold_cmp(qualified_chars(fa), qualified_chars(fb)))
+    })
+}
+
+/// The bytes of `s` in ASCII lower case.
+pub fn ascii_lower(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.bytes().map(|c| c.to_ascii_lowercase())
+}
+
+/// Java's `String.compareToIgnoreCase`: char by char, upper case then lower case of each (one
+/// char each, as `Character.toUpperCase`: `ı` is `I`, `ß` stays), then the length.
+pub fn ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return ascii_lower(a).cmp(ascii_lower(b));
+    }
+    fold_cmp(a.chars(), b.chars())
+}
+
+/// [`ignore_case`] of two char sequences.
+fn fold_cmp(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> std::cmp::Ordering {
+    fn one(mut m: impl Iterator<Item = char>, c: char) -> char {
+        match (m.next(), m.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    }
+    // Java's simple lower case of `İ` is `i`, the first char of the full one
+    let fold = |c: char| {
+        if c.is_ascii() {
+            return c.to_ascii_lowercase();
+        }
+        let u = one(c.to_uppercase(), c);
+        u.to_lowercase().next().unwrap_or(u)
+    };
+    a.map(fold).cmp(b.map(fold))
+}
+
+/// [`rank_by`] with an order for equal scores.
+pub fn rank_by_tie<T>(
+    query: &str,
+    items: impl Iterator<Item = T>,
+    key: impl Fn(&T) -> &str,
+    limit: usize,
+    tie: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<(u32, T)> {
+    rank(query, CaseMatching::Ignore, items, key, limit, tie)
+}
+
 /// As IntelliJ's `isWordStart`: a digit, a capital after a non-capital, a capital after a capital
 /// when a lowercase letter follows (`SDKAdapter`: `A`), or a letter after no letter or digit.
 fn word_start(name: &str, i: usize) -> bool {
@@ -1944,7 +2104,7 @@ mod tests {
         // a project search: Go to Class and Symbol take the qualifier, Everywhere keeps the names
         let i = index();
         let user = |h: Vec<Hit>| h.into_iter().map(|h| h.detail).collect::<Vec<_>>();
-        assert_eq!(user(i.search_qualified("data.User", true, 10)).len(), 2);
+        assert_eq!(user(i.find("data.User", true, 10, true, &|_| Near::default())).len(), 2);
         assert!(i.search("data.User", true, 10).is_empty());
         // the qualifier is matched before the limit
         let mut all: Vec<D> = (0..100).map(|i| (&*format!("p{i}").leak(), None, "Main")).collect();
@@ -2820,6 +2980,173 @@ mod tests {
             "package com.other\nclass User\n",
         );
         i
+    }
+
+    #[test]
+    fn go_to_orders_items_of_one_name_as_android_studio() {
+        let hit = |h: Hit| {
+            let package = h.detail.split_whitespace().nth(1).unwrap_or("").to_string();
+            format!("{package} {}", h.path.display())
+        };
+        let mut i = Index::default();
+        // the path order (/a before /z) against the qualified name (alpha before beta)
+        i.update(Path::new("/p/z/W.kt"), "package alpha\nclass Widget\n");
+        i.update(Path::new("/p/a/W.kt"), "package beta\nclass Widget\n");
+        let qualified = i.find("Widget", true, 10, true, &|_| Near::default());
+        for v in [i.search("Widget", true, 10), qualified] {
+            let v: Vec<_> = v.into_iter().map(hit).collect();
+            assert_eq!(v, ["alpha /p/z/W.kt", "beta /p/a/W.kt"]);
+        }
+        // equal scores of other names: by name, not by path or qualified name
+        i.update(Path::new("/p/a/X.kt"), "package z\nclass Xaa\n");
+        i.update(Path::new("/p/0/X.kt"), "package a\nclass Xab\n");
+        let v: Vec<_> = i.search("xa", true, 10).into_iter().map(|h| h.name).collect();
+        assert_eq!(v, ["Xaa", "Xab"]);
+        // the qualified name has the containing class: n.B.Wid before n.Z.Wid
+        i.update(Path::new("/p/0/N.kt"), "package n\nclass Z {\n    class Wid\n}\n");
+        i.update(Path::new("/p/1/N.kt"), "package n\nclass B {\n    class Wid\n}\n");
+        let v = i.find("Wid", true, 10, true, &|_| Near::default());
+        let v: Vec<_> = v.into_iter().filter(|h| h.name == "Wid").map(|h| h.path).collect();
+        assert_eq!(v, [Path::new("/p/1/N.kt"), Path::new("/p/0/N.kt")]);
+        // the qualified name with its dots and without empty parts: a.Widget, p.a.b.Widget (the
+        // name is part of it), p.a.Widget, p.Widget (`.` before `a`), pa.Widget, Widget
+        let packages = ["p.a", "p.a.b", "p", "pa", "", "a"];
+        for (n, p) in packages.iter().enumerate() {
+            let text = format!("package {p}\nclass Widget\n").replace("package \n", "");
+            i.update(&PathBuf::from(format!("/u/{n}/W.kt")), &text);
+        }
+        let v = i.find("Widget", true, 30, true, &|_| Near::default());
+        let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/u")).collect();
+        let want = [5, 1, 0, 2, 3, 4].map(|n| PathBuf::from(format!("/u/{n}/W.kt")));
+        assert_eq!(v, want);
+        // the separators as `\0`: p.A.Widget before p.`A-B`.Widget, `p.a` before p.`p-a` (the
+        // path the other way)
+        i.update(Path::new("/s/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
+        i.update(Path::new("/s/a/B.kt"), "package p\nclass `A-B` {\n    class Widget\n}\n");
+        i.update(Path::new("/s/y/C.kt"), "package p.a\nclass Wx\n");
+        i.update(Path::new("/s/b/D.kt"), "package `p-a`\nclass Wx\n");
+        let under = |q: &str| -> Vec<PathBuf> {
+            let v = i.find(q, true, 40, true, &|_| Near::default()).into_iter();
+            v.map(|h| h.path).filter(|p| p.starts_with("/s")).collect()
+        };
+        assert_eq!(under("Widget"), ["/s/z/A.kt", "/s/a/B.kt"].map(PathBuf::from));
+        assert_eq!(under("Wx"), ["/s/y/C.kt", "/s/b/D.kt"].map(PathBuf::from));
+        // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
+        // other way)
+        i.update(Path::new("/b/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
+        i.update(Path::new("/b/a/Z.kt"), "package p\nclass `Z` {\n    class Widget\n}\n");
+        let v = i.find("Widget", true, 40, true, &|_| Near::default());
+        let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/b")).collect();
+        assert_eq!(v, ["/b/z/A.kt", "/b/a/Z.kt"].map(PathBuf::from));
+        // one qualified name in 8 files, equally near: by path (else the map's own order)
+        let dup: Vec<_> = (0..8).map(|n| PathBuf::from(format!("/q/{n}/Dup.kt"))).collect();
+        for p in dup.iter().rev() {
+            i.update(p, "package d\nclass Dup\n");
+        }
+        let v = i.find("Dup", true, 10, true, &|_| Near::default());
+        assert_eq!(v.into_iter().map(|h| h.path).collect::<Vec<_>>(), dup);
+        // the nearer first: main before test sources, a module's own before another's
+        let sets = [("app/src/androidTest", "a"), ("app/src/main", "b"), ("app/src/test", "c")];
+        for (p, m) in sets.into_iter().chain([("lib/src/test", "d")]) {
+            let text = format!("package {m}\nclass Gadget\n");
+            i.update(&Path::new("/p").join(p).join("kotlin/q/G.kt"), &text);
+        }
+        let module =
+            |p: &Path| ["/p/app", "/p/lib"].iter().map(Path::new).find(|m| p.starts_with(m));
+        let here = Path::new("/p/lib/src/main/kotlin/r/X.kt");
+        let near = |p: &Path| super::near(p, Some(here), |_| false, module, |_, _| true);
+        let v: Vec<_> = i.find("Gadget", true, 10, false, &near).into_iter().map(hit).collect();
+        let packages: Vec<_> = v.iter().map(|x| &x[..1]).collect();
+        // the editor's module first (its test sources), then main before test sources
+        assert_eq!(packages, ["d", "b", "a", "c"], "{v:?}");
+        // a qualified query: the nearer first too (the path the other way)
+        i.update(Path::new("/p/app/src/main/kotlin/a/W.kt"), "package a.ui\nclass Widget\n");
+        i.update(Path::new("/p/lib/src/main/kotlin/z/W.kt"), "package z.ui\nclass Widget\n");
+        let v: Vec<_> = i.find("ui.Widget", true, 10, true, &near).into_iter().map(hit).collect();
+        let want = ["z.ui /p/lib/src/main/kotlin/z/W.kt", "a.ui /p/app/src/main/kotlin/a/W.kt"];
+        assert_eq!(v[..2], want, "{v:?}");
+        // the qualified name as Java's `compareToIgnoreCase`: `ı` is `I`, before `z`
+        let n = Near::default();
+        let of = |a: Qualified<'static>, b: Qualified<'static>| move || ((n, a), (n, b));
+        let less = std::cmp::Ordering::Less;
+        let (i_w, z_w) = (["\u{131}", "", "Widget"], ["z", "", "Widget"]);
+        assert_eq!(same_name_order("Widget", "Widget", of(i_w, z_w)), less);
+        // names equal but for case: by the name itself (`QaA` before `Qaa`), before the package
+        assert_eq!(same_name_order("QaA", "Qaa", of(["z", "", "QaA"], ["a", "", "Qaa"])), less);
+        // the qualified name without case in ASCII too: `a.W` before `B.W`
+        assert_eq!(same_name_order("W", "W", of(["a", "", "W"], ["B", "", "W"])), less);
+        let (abxy, zoo) = (["c", "", "AbxyCardXy"], ["c", "", "ZooCardX"]);
+        assert_eq!(same_name_order("AbxyCardXy", "`ZooCardX`", of(abxy, zoo)), less);
+        assert_eq!(ignore_case("\u{df}", "ss"), std::cmp::Ordering::Greater);
+        // ASCII: without case (`ab` before `B`), not by the bytes
+        assert_eq!(ignore_case("ab", "B"), less);
+        assert_eq!(ignore_case("\u{130}.Widget", "z.Widget"), less);
+        // a package outside ASCII (nucleo's final sigma check, docs section 2): no panic
+        i.update(Path::new("/p/s/A.kt"), "package ςσé\nclass σé\n");
+        i.update(Path::new("/p/s/B.kt"), "package demo\nclass σé\n");
+        assert_eq!(i.find("σé", true, 10, true, &|_| Near::default()).len(), 2);
+        assert_eq!(i.search("σé", true, 10).len(), 2);
+    }
+
+    #[test]
+    fn near_follows_android_studio_s_proximity_terms() {
+        let module =
+            |p: &Path| ["/p/app", "/p/lib"].iter().map(Path::new).find(|m| p.starts_with(m));
+        let here = Path::new("/p/app/src/main/kotlin/q/Here.kt");
+        // the build file of /p/app names Kotlin Multiplatform sets and a flavor's set
+        let build = "kotlin { sourcesets { commonmain; commontest } } freedebugimplementation";
+        let known = |_: &Path, set: &str| known_set(set, build);
+        let at = |p: &str, open: bool| near(Path::new(p), Some(here), |_| open, module, known);
+        let main = "/p/app/src/main/kotlin/q/A.kt";
+        // opened in a tab, same folder, same source root
+        assert_eq!(at(main, true)[0], 1);
+        assert_eq!(at(main, false)[0], 0);
+        assert_eq!((at(main, false)[1], at("/p/app/src/main/kotlin/r/A.kt", false)[1]), (1, 0));
+        assert_eq!(at("/p/app/src/main/kotlin/r/A.kt", false)[2], 1);
+        assert_eq!(at("/p/app/src/main/java/r/A.kt", false)[2], 0);
+        // the module: the same 2, another of the project 1, none 0
+        let modules = [main, "/p/lib/src/main/kotlin/A.kt", "/c/A.java"];
+        assert_eq!(modules.map(|p| at(p, false)[3]), [2, 1, 0]);
+        // main 3, test 2, resources 1, other 0
+        let kinds = [
+            "/p/app/src/test/kotlin/A.kt",
+            "/p/app/src/androidTestDebug/java/A.kt",
+            "/p/app/src/commonTest/kotlin/A.kt",
+            "/p/app/src/main/resources/a.txt",
+            "/p/app/build.gradle",
+        ];
+        assert_eq!(at(main, false)[4], 3);
+        assert_eq!(kinds.map(|p| at(p, false)[4]), [2, 2, 2, 1, 0]);
+        // a set Gradle does not register is no source root; a flavor in the build file is one
+        assert_eq!(at("/p/app/src/unused/java/A.kt", false)[4], 0);
+        assert_eq!(at("/p/app/src/freeDebug/java/A.kt", false)[4], 3);
+        assert!(known_set("testFixtures", "") && !known_set("freeDebug", "debug"));
+        assert!(!known_set("releaseDebug", "") && !known_set("mainDebug", ""));
+        assert!(!known_set("testMain", "") && known_set("testFixturesRelease", ""));
+        assert!(known_set("\u{39f}\u{3a3}", &lower("\u{39f}\u{3a3}Implementation")));
+        // a folder `ος` (a final sigma) and `ΟΣ` in the build file
+        assert!(known_set("\u{3bf}\u{3c2}", &lower("\u{39f}\u{3a3}Implementation")));
+        // `debug` and `release` with no build file text
+        assert!(known_set("debug", "") && known_set("release", ""));
+        // `src` deeper in the module's folder is no source root
+        assert_eq!(at("/p/app/docs/src/main/java/n.txt", false)[4], 0);
+        // a set folder not under `src`, and `res` (not `java`, `kotlin` or `resources`): no root
+        assert_eq!(at("/p/app/other/main/java/n.txt", false)[4], 0);
+        assert_eq!(at("/p/app/src/main/res/n.txt", false)[4], 0);
+        // the editor's file in no source root: no file shares its root
+        let docs_h = Some(Path::new("/p/app/docs/H.kt"));
+        let docs = |p: &str| near(Path::new(p), docs_h, |_| false, module, known);
+        assert_eq!(docs("/p/app/a/n.txt")[2], 0);
+        // `src` above the module's folder is no source root
+        let deep = |p: &Path| Some(Path::new("/w/src/d/kotlin/app")).filter(|m| p.starts_with(m));
+        let h = Path::new("/w/src/d/kotlin/app/src/main/kotlin/q/H.kt");
+        let t = Path::new("/w/src/d/kotlin/app/src/test/kotlin/a/W.kt");
+        let t = near(t, Some(h), |_| false, deep, known);
+        assert_eq!((t[2], t[4]), (0, 2));
+        // no file in the editor: no tab, root or kind; a library item in the same module (none)
+        let none = |p: &str| near(Path::new(p), None, |_| true, module, known);
+        assert_eq!(none(main), [0, 1, 0, 1, 0, 0, 1]);
+        assert_eq!(none("/c/A.java"), [0, 1, 0, 2, 0, 0, 1]);
     }
 
     #[test]
