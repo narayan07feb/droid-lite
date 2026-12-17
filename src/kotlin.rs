@@ -1232,6 +1232,14 @@ typealias Users = List<User>
         assert_eq!(at("Inner", 0).outer.as_deref(), Some("Zed"));
         assert_eq!(at("v", 0).outer.as_deref(), Some("A"));
         assert_eq!(at("Zed", 0).outer, None);
+        // a constructor property, a property, a type alias and an enum entry two classes in
+        let src = "class B {\n  class Y(val w: Int) {\n    val p = 1\n    typealias T = Int\n    enum class E { ONE }\n  }\n}\n";
+        let f = scan(src);
+        let at = |name: &str| f.decls.iter().find(|d| d.name == name).unwrap().outer.clone();
+        assert_eq!(at("w").as_deref(), Some("B.Y"));
+        assert_eq!(at("p").as_deref(), Some("B.Y"));
+        assert_eq!(at("T").as_deref(), Some("B.Y"));
+        assert_eq!(at("ONE").as_deref(), Some("B.Y.E"));
         // a Java member
         let src = "class R {\n  static class S {\n    int n;\n  }\n}\n";
         let j = scan_file(std::path::Path::new("R.java"), src);

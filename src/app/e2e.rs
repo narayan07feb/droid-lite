@@ -2878,6 +2878,8 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     // `wZé` and `WAé` here, the library has `WAé` alone
     write("app/src/main/java/com/demo/ui/Wa.kt", "package com.demo.ui\n\nclass wZ\u{e9}\n");
     write("app/src/main/java/com/demo/ui/Wb.kt", "package com.demo.ui\n\nclass WA\u{e9}\n");
+    // `yZé` here, the library has `YAé`
+    write("app/src/main/java/com/demo/ui/Ya.kt", "package com.demo.ui\n\nclass yZ\u{e9}\n");
     // a `Modifier` of another package
     let extra = "package com.demo.ui.extra\n\nclass Modifier\n";
     write("app/src/main/java/com/demo/ui/extra/Modifier.kt", extra);
@@ -3002,24 +3004,44 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     type_text(&mut h, "Box#q");
     assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
-    // ⇧⌘T twice (library items too): the project's `Modifier` and the library's
-    let modifiers = |h: &mut Harness<'static, App>| {
-        key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    // Go to Class, Symbol and Search Everywhere
+    let windows = [
+        (Modifiers::COMMAND | Modifiers::SHIFT, Key::T),
+        (Modifiers::COMMAND | Modifiers::ALT, Key::O),
+        (Modifiers::COMMAND, Key::Num3),
+    ];
+    // the window's key twice (library items too): the project's `Modifier` and the library's
+    let modifiers = |h: &mut Harness<'static, App>, w: usize| {
+        key(h, windows[w].0, windows[w].1);
         type_text(h, "Modifier");
         if !h.state().search.as_ref().unwrap().wide.on {
-            key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+            key(h, windows[w].0, windows[w].1);
         }
-        let v = paths(h);
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().filter(|x| x.name == "Modifier").map(|x| x.path.clone()).collect();
         key(h, Modifiers::NONE, Key::Escape);
         v
     };
     // no file in the editor: as Android Studio with no context, the library's first
-    let v = modifiers(&mut h);
-    assert!(!v[0].starts_with(&f.root) && v[1].starts_with(&f.root), "{v:?}");
+    for w in 0..3 {
+        let v = modifiers(&mut h, w);
+        assert!(!v[0].starts_with(&f.root) && v[1].starts_with(&f.root), "window {w}: {v:?}");
+    }
+    // the name written as the query first across the parts: the project's `yZé` before the
+    // library's `YAé`
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "y");
+    if !h.state().search.as_ref().unwrap().wide.on {
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    }
+    assert_eq!(names(&h, &["yZ\u{e9}", "YA\u{e9}"]), ["yZ\u{e9}", "YA\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
     // a library item in the project's folder is still no module's (no file: the same, as null)
     for p in ["app/libs/x.jar", "app/libs/x.jar!/a/B.java"] {
         assert_eq!(h.state().near()(&f.path(p))[3], 2, "{p}");
     }
+    // a project folder whose name ends in `!` is the project's (module 1 with no file)
+    assert_eq!(h.state().near()(&f.path("app/src/main/java/z!/notes.txt"))[3], 1);
     // but of names equal but for case, by the name first: the project's `QaA` before the
     // library's `Qaa`
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
@@ -3037,14 +3059,19 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     }
     assert_eq!(names(&h, &["Knob", "AKnob"]), ["Knob", "AKnob"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
+    // two library `Card`s: the one with its source first (`demo.zed`), before the name order
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Card");
+    if !h.state().search.as_ref().unwrap().wide.on {
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    }
+    let s = h.state().search.as_ref().unwrap();
+    let cards: Vec<_> = s.hits.iter().filter(|x| x.name == "Card").map(|x| x.path.to_string_lossy().contains("sources")).collect();
+    assert_eq!(cards, [true, false]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
     // one name: by the qualified name without case with no tab (`ui.extra.Modifier` before
     // `ui.Modifier`: `e` before `m`), the open file first, in Go to Class, Symbol and Search
     // Everywhere
-    let windows = [
-        (Modifiers::COMMAND | Modifiers::SHIFT, Key::T),
-        (Modifiers::COMMAND | Modifiers::ALT, Key::O),
-        (Modifiers::COMMAND, Key::Num3),
-    ];
     let modifier = |h: &mut Harness<'static, App>, w: usize| {
         key(h, windows[w].0, windows[w].1);
         type_text(h, "Modifier");
@@ -3067,8 +3094,10 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     // a file of the project in the editor: the project's first
     h.state_mut().open_file(&f.path("app/src/main/java/com/demo/data/User.kt"), None);
     steps(&mut h, 2);
-    let v = modifiers(&mut h);
-    assert!(v[0].starts_with(&f.root) && !v[2].starts_with(&f.root), "{v:?}");
+    for w in 0..3 {
+        let v = modifiers(&mut h, w);
+        assert!(v[0].starts_with(&f.root) && !v[2].starts_with(&f.root), "window {w}: {v:?}");
+    }
     // an exact qualified match before one of a higher nearness: the library's `demo.ui.Modifier`
     // before the project's `com.demo.ui.extra.Modifier`
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);

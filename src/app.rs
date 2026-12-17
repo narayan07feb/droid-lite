@@ -3184,7 +3184,7 @@ impl App {
         // a project file outside the included modules is the root module's, as in Android Studio
         let module = |p: &Path| {
             // a library item (a jar, or a source in one) is no module's, even in the project
-            if crate::libs::is_archive_path(p) || libs_ui::is_binary_archive(p) {
+            if libs_ui::is_lib_path(p) {
                 return None;
             }
             let x = self.project.as_ref()?;
@@ -3265,9 +3265,11 @@ impl App {
         // the project part and the library part in one list, each in its own order (`rank`'s): of
         // an equal score by name, the nearer first (a project item and a library one by their
         // module); else the project's first
-        let merge = |project: Vec<Hit>, lib: Vec<Hit>| {
+        let merge = |q: &str, goto: bool, project: Vec<Hit>, lib: Vec<Hit>| {
+            let other = |h: &Hit| index::other_case(q, goto, &h.name);
             let first = |a: &Hit, b: &Hit| {
                 (b.score.cmp(&a.score))
+                    .then_with(|| other(a).cmp(&other(b)))
                     .then_with(|| index::ignore_case(&a.name, &b.name))
                     .then_with(|| a.name.cmp(&b.name))
                     .then_with(|| {
@@ -3370,7 +3372,7 @@ impl App {
                 let name = &index::goto_name(q, Some(true));
                 let v = self.index.read().find(name, true, 60, true, &near);
                 let lib = lib.map(|types| self.lib_part(kind, q, types));
-                let mut v = merge(v, lib.unwrap_or_default());
+                let mut v = merge(name, true, v, lib.unwrap_or_default());
                 v.truncate(60);
                 v
             }
@@ -3378,7 +3380,7 @@ impl App {
                 let name = &index::goto_name(q, Some(false));
                 let v = self.index.read().find(name, false, 60, true, &near);
                 let lib = lib.map(|types| self.lib_part(kind, q, types));
-                let mut v = merge(v, lib.unwrap_or_default());
+                let mut v = merge(name, true, v, lib.unwrap_or_default());
                 v.truncate(60);
                 v
             }
@@ -3394,7 +3396,7 @@ impl App {
                 let sym = &index::goto_name(q, Some(false));
                 let v = self.index.read().find(sym, false, 30, false, &near);
                 let lib = lib.map(|types| self.lib_part(kind, q, types));
-                let mut v = merge(v, lib.unwrap_or_default());
+                let mut v = merge(sym, true, v, lib.unwrap_or_default());
                 // the files keep their own order (by name without the extension), after the
                 // symbols of an equal score as on master
                 v.extend(files(

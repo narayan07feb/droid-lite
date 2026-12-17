@@ -1383,6 +1383,25 @@ pub fn rank_paths<'a, T>(
     Some(ranked.into_iter().map(|(s, x)| (s, x.3)).collect())
 }
 
+/// A star query as `rank` matches it. As IntelliJ: one `* ` at the end goes (`foo * ` is `foo `,
+/// the name ends there), then stars at the end take the rest of the name with the spaces before
+/// them (`foo *`); a star inside is a space.
+fn star_query(query: &str) -> String {
+    let q = query.trim_start_matches('*');
+    let q = q.strip_suffix("* ").unwrap_or(q);
+    let q = if q.ends_with('*') { q.trim_end_matches(['*', ' ']) } else { q };
+    q.replace('*', " ")
+}
+
+/// `rank`'s case term (`goto`: a Go to dialog's query): `name` is not written as the query is.
+pub fn other_case(query: &str, goto: bool, name: &str) -> bool {
+    let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
+    let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
+    let query = if star { star_query(query) } else { query.to_string() };
+    let ascii = goto && query.is_ascii() && name.is_ascii() || !goto;
+    !name.starts_with(if ascii { query.trim() } else { &query })
+}
+
 fn rank<T>(
     query: &str,
     case: CaseMatching,
@@ -1404,12 +1423,7 @@ fn rank<T>(
     let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
     let starred;
     let query = if star {
-        // as IntelliJ: one `* ` at the end goes (`foo * ` is `foo `, the name ends there), then
-        // stars at the end take the rest of the name with the spaces before them (`foo *`)
-        let q = query.trim_start_matches('*');
-        let q = q.strip_suffix("* ").unwrap_or(q);
-        let q = if q.ends_with('*') { q.trim_end_matches(['*', ' ']) } else { q };
-        starred = q.replace('*', " ");
+        starred = star_query(query);
         starred.as_str()
     } else {
         query
@@ -1540,8 +1554,8 @@ pub type Near = [u8; 7];
 
 /// [`Near`] of `p` with `here` the file in the editor (`open`: in a tab; `module`: the module's
 /// folder, none for a library). No file: as Android Studio with no context, every item in the same
-/// folder and an item of no module in the same module (`null == null`). Library hits do not use
-/// it yet: they keep their place after the project's.
+/// folder and an item of no module in the same module (`null == null`). Library hits use it too
+/// (a library path is no module's), in their own order and where they join the project's.
 pub fn near<'a>(
     p: &Path,
     here: Option<&Path>,
