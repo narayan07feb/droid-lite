@@ -109,15 +109,10 @@ Gradle registers. Droid Lite has no model of the source sets. This rule is the s
 So a flavor's set (`freeDebug`) counts only when the build file names it, a word in a comment of
 the build file counts, and a flavor named `internalTest` is test sources.
 
-## 14. Go to: the qualified name has only the innermost class
+## 14. Go to: the qualified name has only the innermost class (fixed)
 
-Inside one name, Android Studio orders by the full qualified name, with every outer class
-(`p.A.Z.Widget`). The scanner keeps only the class right around a declaration (`Decl.container`),
-so Droid Lite orders by `p.Z.Widget`. Repro: `package p` with `class A { class Z { class Widget } }`
-in one file and `class B { class Y { class Widget } }` in another. Android Studio lists
-`p.A.Z.Widget` first; Droid Lite lists `p.B.Y.Widget` first (`Y` before `Z`). A fix records every
-outer class in the scanner, from its brace stack; a guess from the names in the file fails on a
-class name used twice.
+Fixed: the scanner records every class around a declaration (`Decl.outer`), and the order inside
+one name uses it (`p.A.Z.Widget` before `p.B.Y.Widget`, as Android Studio).
 
 ## 15. Go to: a query of only `*` lists the first files by path
 

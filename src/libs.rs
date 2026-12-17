@@ -840,6 +840,11 @@ pub(crate) mod tests {
                     "demo/ui/Modifier.java",
                     "package demo.ui; public interface Modifier {}",
                 ),
+                ("demo/ui/Qaa.java", "package demo.ui; public interface Qaa {}"),
+                ("demo/ui/QA\u{e9}.java", "package demo.ui; public interface QA\\u00e9 {}"),
+                ("demo/ui/qZ\u{e9}.java", "package demo.ui; public interface qZ\\u00e9 {}"),
+                ("demo/ui/WA\u{e9}.java", "package demo.ui; public interface WA\\u00e9 {}"),
+                ("demo/ui/Knob.java", "package demo.ui; public interface Knob {}"),
             ],
         ) else {
             return false;

@@ -54,6 +54,8 @@ pub struct Decl {
     pub name: String,
     pub kind: Kind,
     pub container: Option<Atom>,
+    /// Every class around it, outermost first (`A.Z` in `class A { class Z { .. } }`).
+    pub outer: Option<Atom>,
     /// Byte offset of the name.
     pub offset: usize,
     pub annotations: Vec<Atom>,
@@ -338,6 +340,17 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// The names of the open class bodies, outermost first.
+fn open_classes(frames: &[Option<Option<Atom>>]) -> impl Iterator<Item = &str> {
+    frames.iter().filter_map(|f| f.as_ref()?.as_deref())
+}
+
+/// The names of the classes around a declaration as one name (`A.Z`).
+fn outer<'a>(names: impl Iterator<Item = &'a str>) -> Option<Atom> {
+    let v: Vec<_> = names.collect();
+    (!v.is_empty()).then(|| v.join(".").into())
+}
+
 pub fn scan(src: &str) -> FileSyms {
     let t: Vec<Token> = lex(src)
         .into_iter()
@@ -458,6 +471,7 @@ pub fn scan(src: &str) -> FileSyms {
                         name: p.name.clone(),
                         kind: Kind::Property,
                         container: Some(name.as_str().into()),
+                        outer: outer(open_classes(&frames).chain([name.as_str()])),
                         offset: p.offset as usize,
                         annotations: Vec::new(),
                         modifiers: Vec::new(),
@@ -472,6 +486,7 @@ pub fn scan(src: &str) -> FileSyms {
                     name: name.clone(),
                     kind,
                     container: container.clone(),
+                    outer: outer(open_classes(&frames)),
                     offset,
                     annotations: std::mem::take(&mut annotations),
                     modifiers: std::mem::take(&mut modifiers),
@@ -597,6 +612,7 @@ pub fn scan(src: &str) -> FileSyms {
                     name: s.text(ni).trim_matches('`').to_string(),
                     kind: Kind::Fun,
                     container: container.clone(),
+                    outer: outer(open_classes(&frames)),
                     offset: s.t[ni].range.start,
                     annotations: std::mem::take(&mut annotations),
                     modifiers: std::mem::take(&mut modifiers),
@@ -656,6 +672,7 @@ pub fn scan(src: &str) -> FileSyms {
                         name: s.text(ni).trim_matches('`').to_string(),
                         kind: Kind::Property,
                         container: container.clone(),
+                        outer: outer(open_classes(&frames)),
                         offset: s.t[ni].range.start,
                         annotations: std::mem::take(&mut annotations),
                         modifiers: std::mem::take(&mut modifiers),
@@ -676,6 +693,7 @@ pub fn scan(src: &str) -> FileSyms {
                         name: s.text(s.i).to_string(),
                         kind: Kind::TypeAlias,
                         container: container.clone(),
+                        outer: outer(open_classes(&frames)),
                         offset: s.t[s.i].range.start,
                         annotations: std::mem::take(&mut annotations),
                         modifiers: std::mem::take(&mut modifiers),
@@ -701,6 +719,7 @@ pub fn scan(src: &str) -> FileSyms {
                         name: w.to_string(),
                         kind: Kind::Property,
                         container: Some(c.clone()),
+                        outer: outer(open_classes(&frames)),
                         offset: s.t[s.i].range.start,
                         annotations: Vec::new(),
                         modifiers: Vec::new(),
@@ -884,6 +903,7 @@ fn java_members(src: &str, out: &mut FileSyms) {
             name: s.text(j).to_string(),
             kind: Kind::Property,
             container: Some(class.as_str().into()),
+            outer: outer(frames.iter().flatten().map(String::as_str)),
             offset: s.t[j].range.start,
             annotations,
             modifiers,
@@ -1199,6 +1219,24 @@ typealias Users = List<User>
         assert_eq!(f.package, "a.b");
         assert_eq!(find(&f, "Foo").kind, Kind::Class);
         assert_eq!(find(&f, "Inner").container.as_deref(), Some("Foo"));
+    }
+
+    #[test]
+    fn declarations_know_every_class_around_them() {
+        let src = "class Zed { class Inner }\nclass A(val v: Int) {\n    class Inner { class A }\n";
+        let f = scan(&format!("{src}    class Widget {{ fun go() {{}} }}\n}}\n"));
+        let at = |name: &str, n: usize| f.decls.iter().filter(|d| d.name == name).nth(n).unwrap();
+        assert_eq!(at("Widget", 0).outer.as_deref(), Some("A"));
+        assert_eq!(at("go", 0).outer.as_deref(), Some("A.Widget"));
+        assert_eq!(at("A", 1).outer.as_deref(), Some("A.Inner"));
+        assert_eq!(at("Inner", 0).outer.as_deref(), Some("Zed"));
+        assert_eq!(at("v", 0).outer.as_deref(), Some("A"));
+        assert_eq!(at("Zed", 0).outer, None);
+        // a Java member
+        let src = "class R {\n  static class S {\n    int n;\n  }\n}\n";
+        let j = scan_file(std::path::Path::new("R.java"), src);
+        let n = j.decls.iter().find(|d| d.name == "n").unwrap();
+        assert_eq!(n.outer.as_deref(), Some("R.S"));
     }
 
     #[test]

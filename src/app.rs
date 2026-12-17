@@ -3183,6 +3183,10 @@ impl App {
         let here = self.tabs.get(self.active).map(|t| t.path.as_path());
         // a project file outside the included modules is the root module's, as in Android Studio
         let module = |p: &Path| {
+            // a library item (a jar, or a source in one) is no module's, even in the project
+            if crate::libs::is_archive_path(p) || libs_ui::is_binary_archive(p) {
+                return None;
+            }
             let x = self.project.as_ref()?;
             let root = p.starts_with(&x.root).then_some(&*x.root);
             x.module_of(p).map(|m| &*m.dir).or(root)
@@ -3258,6 +3262,40 @@ impl App {
             p.file_name().and_then(|n| n.to_str()).unwrap_or("")
         }
         let near = self.near();
+        // the project part and the library part in one list, each in its own order (`rank`'s): of
+        // an equal score by name, the nearer first (a project item and a library one by their
+        // module); else the project's first
+        let merge = |project: Vec<Hit>, lib: Vec<Hit>| {
+            let first = |a: &Hit, b: &Hit| {
+                (b.score.cmp(&a.score))
+                    .then_with(|| index::ignore_case(&a.name, &b.name))
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| {
+                        let n = |h: &Hit| libs_ui::hit_near(&h.path, &near);
+                        n(b).cmp(&n(a))
+                    })
+                    .is_lt()
+            };
+            // a library item waits for a project item of its name and score still to come, and
+            // goes right after the last one, so one name stays together
+            let (mut i, mut j) = (0, 0);
+            let mut v = Vec::with_capacity(project.len() + lib.len());
+            while i < project.len() && j < lib.len() {
+                let (a, b) = (&project[i], &lib[j]);
+                let of = |x: &Hit| x.name == b.name && x.score == b.score;
+                let waits = !of(a) && project[i..].iter().any(of);
+                let joins = !of(a) && v.last().is_some_and(of);
+                if joins || (first(b, a) && !waits) {
+                    v.push(b.clone());
+                    j += 1;
+                } else {
+                    v.push(a.clone());
+                    i += 1;
+                }
+            }
+            v.extend(project[i..].iter().chain(&lib[j..]).cloned());
+            v
+        };
         let files = |q: &str,
                      paths: &mut dyn Iterator<Item = &PathBuf>,
                      limit,
@@ -3330,21 +3368,17 @@ impl App {
         match kind {
             SearchKind::Class => {
                 let name = &index::goto_name(q, Some(true));
-                let mut v = self.index.read().find(name, true, 60, true, &near);
-                if let Some(types) = lib {
-                    v.extend(self.lib_part(kind, q, types));
-                }
-                v.sort_by_key(|h| std::cmp::Reverse(h.score));
+                let v = self.index.read().find(name, true, 60, true, &near);
+                let lib = lib.map(|types| self.lib_part(kind, q, types));
+                let mut v = merge(v, lib.unwrap_or_default());
                 v.truncate(60);
                 v
             }
             SearchKind::Symbol => {
                 let name = &index::goto_name(q, Some(false));
-                let mut v = self.index.read().find(name, false, 60, true, &near);
-                if let Some(types) = lib {
-                    v.extend(self.lib_part(kind, q, types));
-                }
-                v.sort_by_key(|h| std::cmp::Reverse(h.score));
+                let v = self.index.read().find(name, false, 60, true, &near);
+                let lib = lib.map(|types| self.lib_part(kind, q, types));
+                let mut v = merge(v, lib.unwrap_or_default());
                 v.truncate(60);
                 v
             }
@@ -3358,10 +3392,9 @@ impl App {
             SearchKind::Everywhere => {
                 // each part reads the query as its own Go to does
                 let sym = &index::goto_name(q, Some(false));
-                let mut v = self.index.read().find(sym, false, 30, false, &near);
-                if let Some(types) = lib {
-                    v.extend(self.lib_part(kind, q, types));
-                }
+                let v = self.index.read().find(sym, false, 30, false, &near);
+                let lib = lib.map(|types| self.lib_part(kind, q, types));
+                let mut v = merge(v, lib.unwrap_or_default());
                 // the files keep their own order (by name without the extension), after the
                 // symbols of an equal score as on master
                 v.extend(files(

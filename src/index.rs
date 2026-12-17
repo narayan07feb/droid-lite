@@ -698,7 +698,7 @@ impl Index {
         };
         type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
         fn parts<'x>(x: &Item<'x>) -> Qualified<'x> {
-            [x.1.package.as_str(), x.2.container.as_deref().unwrap_or(""), x.2.name.as_str()]
+            [x.1.package.as_str(), x.2.outer.as_deref().unwrap_or(""), x.2.name.as_str()]
         }
         let by_path = |a: &Item, b: &Item| {
             let at = || ((near(a.0), parts(a)), (near(b.0), parts(b)));
@@ -3031,6 +3031,10 @@ mod tests {
         };
         assert_eq!(under("Widget"), ["/s/z/A.kt", "/s/a/B.kt"].map(PathBuf::from));
         assert_eq!(under("Wx"), ["/s/y/C.kt", "/s/b/D.kt"].map(PathBuf::from));
+        // every outer class: p.A.Z.Widget before p.B.Y.Widget (only the innermost: `Y` before `Z`)
+        i.update(Path::new("/s/z/N.kt"), "package p\nclass A { class Z { class Nw } }\n");
+        i.update(Path::new("/s/a/N.kt"), "package p\nclass B { class Y { class Nw } }\n");
+        assert_eq!(under("Nw"), ["/s/z/N.kt", "/s/a/N.kt"].map(PathBuf::from));
         // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
         // other way)
         i.update(Path::new("/b/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
