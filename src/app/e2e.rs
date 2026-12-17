@@ -2861,7 +2861,9 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     }
     let more = ["docs/a/b/nota.md", "docs/notb.md", "docs/notc.md", "docs/a/b/notc.kt"];
     let na = ["docs/y/na.txt", "docs/x/nB.txt"];
-    let more = more.into_iter().chain(["notd.txt", "docs/notd.txt"]).chain(na);
+    // and outside ASCII: `néa` before `nÉb`
+    let na_wide = ["docs/y/n\u{e9}a.txt", "docs/x/n\u{c9}b.txt"];
+    let more = more.into_iter().chain(["notd.txt", "docs/notd.txt"]).chain(na).chain(na_wide);
     // Java's string order (UTF-16): `😀` before the fullwidth `ａ`, in the name and in the path
     let wide = ["docs/a/n\u{1f600}\u{ff21}.txt", "docs/z/n\u{ff21}\u{1f600}.txt"];
     let wide_dir = ["docs/\u{1f600}/notf.txt", "docs/\u{ff41}/notf.txt"];
@@ -2922,6 +2924,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
         files(h, q).into_iter().filter(|p| of.contains(p)).collect()
     };
     assert_eq!(pick(&mut h, "n", &na), na.map(|p| f.path(p)));
+    assert_eq!(pick(&mut h, "n", &na_wide), na_wide.map(|p| f.path(p)));
     assert_eq!(pick(&mut h, "n", &wide), wide.map(|p| f.path(p)));
     assert_eq!(pick(&mut h, "notf", &wide_dir), wide_dir.map(|p| f.path(p)));
     let notc = [f.path("docs/notc.md"), f.path("docs/a/b/notc.kt")];

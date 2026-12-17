@@ -1625,6 +1625,10 @@ pub fn same_name_order(
 /// Java's `String.compareToIgnoreCase`: char by char, upper case then lower case of each (one
 /// char each, as `Character.toUpperCase`: `ı` is `I`, `ß` stays), then the length.
 pub fn ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let low = |s: &str| s.bytes().map(|c| c.to_ascii_lowercase());
+        return low(a).cmp(low(b));
+    }
     fn one(mut m: impl Iterator<Item = char>, c: char) -> char {
         match (m.next(), m.next()) {
             (Some(x), None) => x,
@@ -3019,6 +3023,8 @@ mod tests {
         // names equal but for case: by the name itself (`QaA` before `Qaa`), before the package
         assert_eq!(same_name_order("QaA", "Qaa", of("z.QaA", "a.Qaa")), less);
         assert_eq!(ignore_case("\u{df}", "ss"), std::cmp::Ordering::Greater);
+        // ASCII: without case (`ab` before `B`), not by the bytes
+        assert_eq!(ignore_case("ab", "B"), less);
         assert_eq!(ignore_case("\u{130}.Widget", "z.Widget"), less);
         // a package outside ASCII (nucleo's final sigma check, docs section 2): no panic
         i.update(Path::new("/p/s/A.kt"), "package ςσé\nclass σé\n");

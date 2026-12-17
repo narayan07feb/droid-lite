@@ -3185,14 +3185,23 @@ impl App {
         let builds = std::cell::RefCell::new(HashMap::<PathBuf, String>::new());
         let known = move |m: &Path, set: &str| {
             let mut b = builds.borrow_mut();
-            let text = b.entry(m.to_path_buf()).or_insert_with(|| {
+            if !b.contains_key(m) {
                 let file = |f| std::fs::read_to_string(m.join(f)).ok();
                 let text = file("build.gradle.kts").or_else(|| file("build.gradle"));
-                index::lower(&text.unwrap_or_default())
-            });
-            index::known_set(set, text)
+                b.insert(m.to_path_buf(), index::lower(&text.unwrap_or_default()));
+            }
+            index::known_set(set, &b[m])
         };
-        move |p: &Path| index::near(p, here, open, module, &known)
+        // each path once a search: the sorts ask again for each compare
+        let seen = std::cell::RefCell::new(HashMap::<PathBuf, index::Near>::new());
+        move |p: &Path| {
+            if let Some(n) = seen.borrow().get(p) {
+                return *n;
+            }
+            let n = index::near(p, here, open, module, &known);
+            seen.borrow_mut().insert(p.to_path_buf(), n);
+            n
+        }
     }
 
     /// The library items of a Go to window, for its "include non-project items"; `types`: in
@@ -3260,22 +3269,36 @@ impl App {
                 // fewer folders, the path from the root (`GotoFileItemProvider`; its root is the
                 // outermost content root, `GotoFileModel.getTopLevelRoot`: the root module's)
                 false => {
-                    // Java's string order: by UTF-16 units
-                    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
-                    let stem = |p: &PathBuf| {
-                        p.file_stem().map(|s| utf16(&s.to_string_lossy().to_lowercase()))
+                    // Java's string order: by UTF-16 units (in ASCII the bytes' order)
+                    let utf16 = |a: &str, b: &str| match a.is_ascii() && b.is_ascii() {
+                        true => a.cmp(b),
+                        false => a.encode_utf16().cmp(b.encode_utf16()),
                     };
-                    let from_root = |p: &PathBuf| p.strip_prefix(&root).unwrap_or(p).to_path_buf();
+                    let stem = |a: &PathBuf, b: &PathBuf| {
+                        let s = |p: &PathBuf| p.file_stem().unwrap_or_default().to_string_lossy();
+                        let (a, b) = (s(a), s(b));
+                        match a.is_ascii() && b.is_ascii() {
+                            true => {
+                                let low = |s: &str| s.bytes().map(|c| c.to_ascii_lowercase());
+                                low(&a).cmp(low(&b))
+                            }
+                            false => utf16(&a.to_lowercase(), &b.to_lowercase()),
+                        }
+                    };
+                    let from_root = |p: &PathBuf| p.strip_prefix(&root).unwrap_or(p);
                     let depth = |p: &Path| p.components().count().max(2);
                     let tie = |a: &&PathBuf, b: &&PathBuf| {
-                        let (ra, rb) = (from_root(a), from_root(b));
-                        (stem(a).cmp(&stem(b)))
+                        stem(a, b)
                             .then_with(|| near(b).cmp(&near(a)))
-                            // the slashes of the parent with a `/` after it: a file at the root
-                            // has one, as one a folder down
-                            .then(depth(&ra).cmp(&depth(&rb)))
-                            // the full name as a string (`a-b/x` before `a/x`)
-                            .then(utf16(&ra.to_string_lossy()).cmp(&utf16(&rb.to_string_lossy())))
+                            .then_with(|| {
+                                let (ra, rb) = (from_root(a), from_root(b));
+                                let full = |p: &Path| p.to_string_lossy().into_owned();
+                                // the slashes of the parent with a `/` after it: a file at the
+                                // root has one, as one a folder down
+                                (depth(ra).cmp(&depth(rb)))
+                                    // the full name as a string (`a-b/x` before `a/x`)
+                                    .then_with(|| utf16(&full(ra), &full(rb)))
+                            })
                     };
                     match recent {
                         true => index::rank_by(q, paths, file_name, limit),
