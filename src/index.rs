@@ -697,11 +697,12 @@ impl Index {
                 .filter(move |(_, _, d)| !types_only || d.kind.is_type())
         };
         type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
-        let at = |x: &Item| {
-            (near(x.0), qualified_name(&x.1.package, x.2.container.as_deref(), &x.2.name))
-        };
+        fn parts<'x>(x: &Item<'x>) -> Qualified<'x> {
+            [x.1.package.as_str(), x.2.container.as_deref().unwrap_or(""), x.2.name.as_str()]
+        }
         let by_path = |a: &Item, b: &Item| {
-            same_name_order(&a.2.name, &b.2.name, || (at(a), at(b))).then(a.0.cmp(b.0))
+            let at = || ((near(a.0), parts(a)), (near(b.0), parts(b)));
+            same_name_order(&a.2.name, &b.2.name, at).then(a.0.cmp(b.0))
         };
         let named = items().map(|x| (&*x.1.package, x.2.container.as_deref(), &*x.2.name, x));
         qualified
@@ -1599,10 +1600,13 @@ pub fn known_set(set: &str, build: &str) -> bool {
         || build.contains(&lower(set))
 }
 
-/// `package.container.name`, without the empty parts.
-pub fn qualified_name(package: &str, container: Option<&str>, name: &str) -> String {
-    let parts = [package, container.unwrap_or(""), name];
-    parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(".")
+/// An item's qualified name as its parts: package, container, name.
+pub type Qualified<'a> = [&'a str; 3];
+
+/// The chars of `package.container.name` without the empty parts (no String for each compare).
+fn qualified_chars(q: Qualified<'_>) -> impl Iterator<Item = char> + '_ {
+    let parts = q.into_iter().filter(|s| !s.is_empty()).enumerate();
+    parts.flat_map(|(i, s)| (i > 0).then_some('.').into_iter().chain(s.chars()))
 }
 
 /// Android Studio's order of items with an equal score: by name without case (the names list's
@@ -1611,14 +1615,14 @@ pub fn qualified_name(package: &str, container: Option<&str>, name: &str) -> Str
 /// qualified name, asked only for one name.
 /// Not ported: the match degree of the query on the qualified name, which comes before that name
 /// in `MatchResult.compareTo` (docs/known-search-issues.md).
-pub fn same_name_order(
+pub fn same_name_order<'q>(
     a: &str,
     b: &str,
-    of: impl FnOnce() -> ((Near, String), (Near, String)),
+    of: impl FnOnce() -> ((Near, Qualified<'q>), (Near, Qualified<'q>)),
 ) -> std::cmp::Ordering {
     ignore_case(a, b).then(a.cmp(b)).then_with(|| {
         let ((na, fa), (nb, fb)) = of();
-        nb.cmp(&na).then_with(|| ignore_case(&fa, &fb))
+        nb.cmp(&na).then_with(|| fold_cmp(qualified_chars(fa), qualified_chars(fb)))
     })
 }
 
@@ -1633,6 +1637,11 @@ pub fn ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return ascii_lower(a).cmp(ascii_lower(b));
     }
+    fold_cmp(a.chars(), b.chars())
+}
+
+/// [`ignore_case`] of two char sequences.
+fn fold_cmp(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> std::cmp::Ordering {
     fn one(mut m: impl Iterator<Item = char>, c: char) -> char {
         match (m.next(), m.next()) {
             (Some(x), None) => x,
@@ -1641,10 +1650,13 @@ pub fn ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     }
     // Java's simple lower case of `İ` is `i`, the first char of the full one
     let fold = |c: char| {
+        if c.is_ascii() {
+            return c.to_ascii_lowercase();
+        }
         let u = one(c.to_uppercase(), c);
         u.to_lowercase().next().unwrap_or(u)
     };
-    a.chars().map(fold).cmp(b.chars().map(fold))
+    a.map(fold).cmp(b.map(fold))
 }
 
 /// [`rank_by`] with an order for equal scores.
@@ -2988,13 +3000,17 @@ mod tests {
         let v = i.find("Wid", true, 10, true, &|_| Near::default());
         let v: Vec<_> = v.into_iter().filter(|h| h.name == "Wid").map(|h| h.path).collect();
         assert_eq!(v, [Path::new("/p/1/N.kt"), Path::new("/p/0/N.kt")]);
-        // the name is part of the qualified name: p.a.b.Widget before p.a.Widget (the path the
-        // other way)
-        i.update(Path::new("/u/0/A.kt"), "package p.a\nclass Widget\n");
-        i.update(Path::new("/u/1/Z.kt"), "package p.a.b\nclass Widget\n");
+        // the qualified name with its dots and without empty parts: a.Widget, p.a.b.Widget (the
+        // name is part of it), p.a.Widget, p.Widget (`.` before `a`), pa.Widget, Widget
+        let packages = ["p.a", "p.a.b", "p", "pa", "", "a"];
+        for (n, p) in packages.iter().enumerate() {
+            let text = format!("package {p}\nclass Widget\n").replace("package \n", "");
+            i.update(&PathBuf::from(format!("/u/{n}/W.kt")), &text);
+        }
         let v = i.find("Widget", true, 30, true, &|_| Near::default());
         let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/u")).collect();
-        assert_eq!(v, ["/u/1/Z.kt", "/u/0/A.kt"].map(PathBuf::from));
+        let want = [5, 1, 0, 2, 3, 4].map(|n| PathBuf::from(format!("/u/{n}/W.kt")));
+        assert_eq!(v, want);
         // one qualified name in 8 files, equally near: by path (else the map's own order)
         let dup: Vec<_> = (0..8).map(|n| PathBuf::from(format!("/q/{n}/Dup.kt"))).collect();
         for p in dup.iter().rev() {
@@ -3018,14 +3034,14 @@ mod tests {
         assert_eq!(packages, ["d", "b", "a", "c"], "{v:?}");
         // the qualified name as Java's `compareToIgnoreCase`: `ı` is `I`, before `z`
         let n = Near::default();
-        let of = |a: &str, b: &str| {
-            let (a, b) = (a.to_string(), b.to_string());
-            move || ((n, a), (n, b))
-        };
+        let of = |a: Qualified<'static>, b: Qualified<'static>| move || ((n, a), (n, b));
         let less = std::cmp::Ordering::Less;
-        assert_eq!(same_name_order("Widget", "Widget", of("\u{131}.Widget", "z.Widget")), less);
+        let (i_w, z_w) = (["\u{131}", "", "Widget"], ["z", "", "Widget"]);
+        assert_eq!(same_name_order("Widget", "Widget", of(i_w, z_w)), less);
         // names equal but for case: by the name itself (`QaA` before `Qaa`), before the package
-        assert_eq!(same_name_order("QaA", "Qaa", of("z.QaA", "a.Qaa")), less);
+        assert_eq!(same_name_order("QaA", "Qaa", of(["z", "", "QaA"], ["a", "", "Qaa"])), less);
+        // the qualified name without case in ASCII too: `a.W` before `B.W`
+        assert_eq!(same_name_order("W", "W", of(["a", "", "W"], ["B", "", "W"])), less);
         assert_eq!(ignore_case("\u{df}", "ss"), std::cmp::Ordering::Greater);
         // ASCII: without case (`ab` before `B`), not by the bytes
         assert_eq!(ignore_case("ab", "B"), less);

@@ -3289,12 +3289,14 @@ impl App {
                             .then_with(|| {
                                 let ra = a.strip_prefix(&root).unwrap_or(a);
                                 let rb = b.strip_prefix(&root).unwrap_or(b);
-                                let full = |p: &Path| p.to_string_lossy().into_owned();
                                 // the slashes of the parent with a `/` after it: a file at the
                                 // root has one, as one a folder down
                                 (depth(ra).cmp(&depth(rb)))
                                     // the full name as a string (`a-b/x` before `a/x`)
-                                    .then_with(|| utf16(&full(ra), &full(rb)))
+                                    .then_with(|| {
+                                        let (a, b) = (ra.to_string_lossy(), rb.to_string_lossy());
+                                        utf16(&a, &b)
+                                    })
                             })
                     };
                     match recent {
