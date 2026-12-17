@@ -3183,7 +3183,7 @@ impl App {
         let here = self.tabs.get(self.active).map(|t| t.path.as_path());
         // a project file outside the included modules is the root module's, as in Android Studio
         let module = |p: &Path| {
-            // a library item (a jar, or a source in one) is no module's, even in the project
+            // a file in a library archive is no module's, even in the project
             if libs_ui::is_lib_path(p) {
                 return None;
             }
@@ -3278,14 +3278,13 @@ impl App {
                     })
                     .is_lt()
             };
-            // a library item waits for a project item of its name and score still to come, and
-            // goes right after the last one, so one name stays together (a star query can give
-            // one name two scores in one part: `ui.d*get`)
+            // a library item waits for a project item of its name still to come, and goes right
+            // after the last one, so one name stays together
             let (mut i, mut j) = (0, 0);
             let mut v = Vec::with_capacity(project.len() + lib.len());
             while i < project.len() && j < lib.len() {
                 let (a, b) = (&project[i], &lib[j]);
-                let of = |x: &Hit| x.name == b.name && x.score == b.score;
+                let of = |x: &Hit| x.name == b.name;
                 let waits = !of(a) && project[i..].iter().any(of);
                 let joins = !of(a) && v.last().is_some_and(of);
                 if joins || (first(b, a) && !waits) {

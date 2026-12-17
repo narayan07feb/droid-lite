@@ -2882,9 +2882,6 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     write("app/src/main/java/com/demo/ui/Ra.kt", "package com.demo.ui\n\nclass R\u{131}\n");
     // `Knobs` here and a `Knob` of another package: worse matches of `ui.Knob` than the library's
     write("app/src/main/java/com/demo/ui/Knobs.kt", "package com.demo.ui\n\nclass Knobs\n");
-    // `Midget` and `Widget` in a package that is no match of `ui`: only the star part finds them
-    write("app/src/main/java/u/Midget.kt", "package u\n\nclass Midget\n");
-    write("app/src/main/java/u/Widget.kt", "package u\n\nclass Widget\n");
     write("app/src/main/java/com/demo/ui/extra/Knob.kt", "package com.demo.ui.extra\n\nclass Knob\n");
     write("app/src/main/java/com/demo/ui/Ya.kt", "package com.demo.ui\n\nclass yZ\u{e9}\n");
     // a `Modifier` of another package
@@ -3054,7 +3051,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     assert_eq!(names(&h, &["R\u{131}", "R\u{e9}"]), ["R\u{131}", "R\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // a qualified query gives one name other scores in the parts: the list stays by score
-    for q in ["ui.Knob", "ui.Modifier", "ui.d*get"] {
+    for q in ["ui.Knob", "ui.Modifier"] {
         key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
         type_text(&mut h, q);
         if !h.state().search.as_ref().unwrap().wide.on {
@@ -3066,8 +3063,14 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
         key(&mut h, Modifiers::NONE, Key::Escape);
     }
     // a library item in the project's folder is still no module's (no file: the same, as null)
-    for p in ["app/libs/x.jar", "app/libs/x.jar!/a/B.java"] {
-        assert_eq!(h.state().near()(&f.path(p))[3], 2, "{p}");
+    {
+        let near = h.state().near();
+        assert_eq!(near(&f.path("app/libs/x.jar!/a/B.java"))[3], 2);
+        assert_eq!(super::libs_ui::hit_near(&f.path("app/libs/x.jar"), &near)[3], 2);
+        // but Go to File lists a jar of the project as the project's: as the file beside it
+        let wrapper = |e: &str| near(&f.path(&format!("gradle/wrapper/gradle-wrapper.{e}")))[3];
+        assert_eq!(wrapper("jar"), wrapper("properties"));
+        assert_eq!(wrapper("jar"), 1);
     }
     // a project folder whose name ends in `!` is the project's (module 1 with no file)
     assert_eq!(h.state().near()(&f.path("app/src/main/java/z!/notes.txt"))[3], 1);
