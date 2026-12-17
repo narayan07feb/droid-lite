@@ -1622,12 +1622,16 @@ pub fn same_name_order(
     })
 }
 
+/// The bytes of `s` in ASCII lower case.
+pub fn ascii_lower(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.bytes().map(|c| c.to_ascii_lowercase())
+}
+
 /// Java's `String.compareToIgnoreCase`: char by char, upper case then lower case of each (one
 /// char each, as `Character.toUpperCase`: `ı` is `I`, `ß` stays), then the length.
 pub fn ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
-        let low = |s: &str| s.bytes().map(|c| c.to_ascii_lowercase());
-        return low(a).cmp(low(b));
+        return ascii_lower(a).cmp(ascii_lower(b));
     }
     fn one(mut m: impl Iterator<Item = char>, c: char) -> char {
         match (m.next(), m.next()) {

@@ -3274,24 +3274,21 @@ impl App {
                         true => a.cmp(b),
                         false => a.encode_utf16().cmp(b.encode_utf16()),
                     };
-                    let stem = |a: &PathBuf, b: &PathBuf| {
-                        let s = |p: &PathBuf| p.file_stem().unwrap_or_default().to_string_lossy();
-                        let (a, b) = (s(a), s(b));
+                    let stem = |a: &Path, b: &Path| {
+                        let a = a.file_stem().unwrap_or_default().to_string_lossy();
+                        let b = b.file_stem().unwrap_or_default().to_string_lossy();
                         match a.is_ascii() && b.is_ascii() {
-                            true => {
-                                let low = |s: &str| s.bytes().map(|c| c.to_ascii_lowercase());
-                                low(&a).cmp(low(&b))
-                            }
+                            true => index::ascii_lower(&a).cmp(index::ascii_lower(&b)),
                             false => utf16(&a.to_lowercase(), &b.to_lowercase()),
                         }
                     };
-                    let from_root = |p: &PathBuf| p.strip_prefix(&root).unwrap_or(p);
                     let depth = |p: &Path| p.components().count().max(2);
                     let tie = |a: &&PathBuf, b: &&PathBuf| {
                         stem(a, b)
                             .then_with(|| near(b).cmp(&near(a)))
                             .then_with(|| {
-                                let (ra, rb) = (from_root(a), from_root(b));
+                                let ra = a.strip_prefix(&root).unwrap_or(a);
+                                let rb = b.strip_prefix(&root).unwrap_or(b);
                                 let full = |p: &Path| p.to_string_lossy().into_owned();
                                 // the slashes of the parent with a `/` after it: a file at the
                                 // root has one, as one a folder down
