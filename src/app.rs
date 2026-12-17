@@ -3265,8 +3265,8 @@ impl App {
         // the project part and the library part in one list, each in its own order (`rank`'s): of
         // an equal score by name, the nearer first (a project item and a library one by their
         // module); else the project's first
-        let merge = |q: &str, goto: bool, project: Vec<Hit>, lib: Vec<Hit>| {
-            let other = |h: &Hit| index::other_case(q, goto, &h.name);
+        let merge = |q: &str, qualified: bool, project: Vec<Hit>, lib: Vec<Hit>| {
+            let other = |h: &Hit| index::other_case(q, qualified, &h.name);
             let first = |a: &Hit, b: &Hit| {
                 (b.score.cmp(&a.score))
                     .then_with(|| other(a).cmp(&other(b)))
@@ -3396,7 +3396,7 @@ impl App {
                 let sym = &index::goto_name(q, Some(false));
                 let v = self.index.read().find(sym, false, 30, false, &near);
                 let lib = lib.map(|types| self.lib_part(kind, q, types));
-                let mut v = merge(sym, true, v, lib.unwrap_or_default());
+                let mut v = merge(sym, false, v, lib.unwrap_or_default());
                 // the files keep their own order (by name without the extension), after the
                 // symbols of an equal score as on master
                 v.extend(files(

@@ -108,7 +108,6 @@ pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
     }
 }
 
-/// A library file opened from a hit: archives without sources are not opened as text.
 /// A library archive or a file in one (`x.jar!/a/B.java`); a project folder named `z!` is not.
 pub(super) fn is_lib_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
@@ -116,6 +115,7 @@ pub(super) fn is_lib_path(p: &Path) -> bool {
     s.match_indices("!/").any(|(i, _)| archive(i)) || archive(s.len())
 }
 
+/// A library file opened from a hit: archives without sources are not opened as text.
 pub(super) fn is_binary_archive(path: &std::path::Path) -> bool {
     !libs::is_archive_path(path) && path.extension().is_some_and(|e| e == "jar" || e == "aar")
 }

@@ -3032,14 +3032,16 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
         assert!(!v[0].starts_with(&f.root) && v[1].starts_with(&f.root), "window {w}: {v:?}");
     }
     // the name written as the query first across the parts: the project's `yZé` before the
-    // library's `YAé`
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-    type_text(&mut h, "y");
-    if !h.state().search.as_ref().unwrap().wide.on {
-        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    // library's `YAé`, in each window, also for the name of a qualified query
+    for (w, q) in [(0, "y"), (1, "y"), (2, "y"), (0, "ui.y"), (1, "ui.y")] {
+        key(&mut h, windows[w].0, windows[w].1);
+        type_text(&mut h, q);
+        if !h.state().search.as_ref().unwrap().wide.on {
+            key(&mut h, windows[w].0, windows[w].1);
+        }
+        assert_eq!(names(&h, &["yZ\u{e9}", "YA\u{e9}"]), ["yZ\u{e9}", "YA\u{e9}"], "window {w}: {q}");
+        key(&mut h, Modifiers::NONE, Key::Escape);
     }
-    assert_eq!(names(&h, &["yZ\u{e9}", "YA\u{e9}"]), ["yZ\u{e9}", "YA\u{e9}"]);
-    key(&mut h, Modifiers::NONE, Key::Escape);
     // across the parts the names compare as Java's `compareToIgnoreCase`: `ı` as `i`, before `é`
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     type_text(&mut h, "R");

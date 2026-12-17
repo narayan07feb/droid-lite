@@ -1393,12 +1393,19 @@ fn star_query(query: &str) -> String {
     q.replace('*', " ")
 }
 
-/// `rank`'s case term (`goto`: a Go to dialog's query): `name` is not written as the query is.
-pub fn other_case(query: &str, goto: bool, name: &str) -> bool {
+/// The case term of a Go to list (`qualified`: ranked by [`rank_qualified`], which ranks the part
+/// after the last `.` or `#`): `name` is not written as the query is.
+pub fn other_case(query: &str, qualified: bool, name: &str) -> bool {
+    let dotted = query.strip_prefix('@').unwrap_or(query).replace('#', ".");
+    let query = match dotted.rsplit_once('.') {
+        Some((_, n)) if qualified && !n.is_empty() && n.is_ascii()
+            && !query.contains(['!', '^', '\'', '$', '\\']) => n,
+        _ => query,
+    };
     let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
-    let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
+    let star = query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
     let query = if star { star_query(query) } else { query.to_string() };
-    let ascii = goto && query.is_ascii() && name.is_ascii() || !goto;
+    let ascii = query.is_ascii() && name.is_ascii();
     !name.starts_with(if ascii { query.trim() } else { &query })
 }
 
@@ -2994,6 +3001,32 @@ mod tests {
             "package com.other\nclass User\n",
         );
         i
+    }
+
+    #[test]
+    fn other_case_reads_the_query_as_rank_does() {
+        let (z, a) = ("yZ\u{e9}", "YA\u{e9}");
+        // a star is any text (`y*`, `*y`), `* ` at the end goes
+        for q in ["y", "y*", "*y", "y**", "*y*"] {
+            assert!(!other_case(q, false, z) && other_case(q, false, a), "{q}");
+        }
+        // the space stays for a name outside ASCII, goes for an ASCII one (`y * ` is `y `)
+        for q in ["y ", "y * "] {
+            assert!(other_case(q, false, z) && other_case(q, false, a), "{q}");
+            assert!(!other_case(q, false, "yb") && other_case(q, false, "Yb"), "{q}");
+        }
+        // a query outside ASCII against an ASCII name, a space kept
+        assert!(other_case("\u{e9} ", false, "\u{e9}x") && !other_case("\u{e9}", false, "\u{e9}x"));
+        // only the first 1000 characters count
+        let long = "y".repeat(1001);
+        assert!(!other_case(&long, false, &long[..1000]));
+        // a qualified list ranks the part after the last `.` or `#`, `@` dropped
+        for q in ["ui.y", "ui#y", "@ui.y", "a.b.y*"] {
+            assert!(!other_case(q, true, z) && other_case(q, true, a), "{q}");
+            assert!(other_case(q, false, z), "{q}");
+        }
+        // not a qualified list: nucleo's syntax, an empty or non-ASCII last part
+        assert!(other_case("ui.y$", true, z) && other_case("ui.", true, z) && other_case("y.\u{e9}", true, "\u{e9}"));
     }
 
     #[test]
