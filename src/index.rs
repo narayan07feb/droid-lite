@@ -3025,6 +3025,8 @@ mod tests {
         i.update(Path::new("/s/a/B.kt"), "package p\nclass `A-B` {\n    class Widget\n}\n");
         i.update(Path::new("/s/y/C.kt"), "package p.a\nclass Wx\n");
         i.update(Path::new("/s/b/D.kt"), "package `p-a`\nclass Wx\n");
+        i.update(Path::new("/s/z/N.kt"), "package p\nclass A { class Z { class Nw } }\n");
+        i.update(Path::new("/s/a/N.kt"), "package p\nclass B { class Y { class Nw } }\n");
         let under = |q: &str| -> Vec<PathBuf> {
             let v = i.find(q, true, 40, true, &|_| Near::default()).into_iter();
             v.map(|h| h.path).filter(|p| p.starts_with("/s")).collect()
@@ -3032,8 +3034,6 @@ mod tests {
         assert_eq!(under("Widget"), ["/s/z/A.kt", "/s/a/B.kt"].map(PathBuf::from));
         assert_eq!(under("Wx"), ["/s/y/C.kt", "/s/b/D.kt"].map(PathBuf::from));
         // every outer class: p.A.Z.Widget before p.B.Y.Widget (only the innermost: `Y` before `Z`)
-        i.update(Path::new("/s/z/N.kt"), "package p\nclass A { class Z { class Nw } }\n");
-        i.update(Path::new("/s/a/N.kt"), "package p\nclass B { class Y { class Nw } }\n");
         assert_eq!(under("Nw"), ["/s/z/N.kt", "/s/a/N.kt"].map(PathBuf::from));
         // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
         // other way)
