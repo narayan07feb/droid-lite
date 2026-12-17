@@ -43,6 +43,9 @@ impl LibSym {
 pub struct Libraries {
     pub syms: Vec<LibSym>,
     by_name: HashMap<Arc<str>, Vec<u32>>,
+    ambiguous: HashSet<String>,
+    competing: HashMap<Arc<str>, HashSet<Arc<str>>>,
+    archives: HashMap<Arc<str>, Vec<Arc<Path>>>,
     pub artifacts: usize,
 }
 
@@ -54,6 +57,19 @@ impl Libraries {
             .flatten()
             .map(|&i| &self.syms[i as usize])
     }
+    /// Ordinary search collapses repeated symbols. Chains need to know when it did.
+    pub fn ambiguous(&self, qualified: &str) -> bool {
+        self.ambiguous.contains(qualified)
+    }
+
+    pub fn competing_packages(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.competing.get(name).into_iter().flatten().map(|p| &**p)
+    }
+
+    pub fn archives(&self, artifact: &str) -> impl Iterator<Item = &Path> {
+        self.archives.get(artifact).into_iter().flatten().map(|p| &**p)
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.by_name.keys().map(|k| &**k)
     }
@@ -64,6 +80,7 @@ impl Libraries {
 struct Row {
     kind: Kind,
     composable: bool,
+    chain_only: bool,
     /// Index into the artifact's files: the archive it came from.
     file: usize,
     package: String,
@@ -348,10 +365,17 @@ pub fn index(root: &Path, scripts: &[PathBuf]) -> Libraries {
         }
         let artifact = atom(&art.id);
         let archives: Vec<Arc<Path>> = art.files.iter().map(|f| f.as_path().into()).collect();
+        libs.archives.insert(artifact.clone(), archives.clone());
         for r in rows {
             let (package, name) = (atom(&r.package), atom(&r.name));
+            if r.chain_only {
+                libs.competing.entry(name).or_default().insert(package);
+                continue;
+            }
             // the same class can come from two artifacts (an old and a new name): keep one
             if !seen.insert((package.clone(), name.clone(), r.kind, r.composable)) {
+                let qualified = if package.is_empty() { name.to_string() } else { format!("{package}.{name}") };
+                libs.ambiguous.insert(qualified);
                 continue;
             }
             libs.by_name
@@ -527,7 +551,7 @@ const KINDS: [Kind; 7] = [
     Kind::Property,
     Kind::TypeAlias,
 ];
-const CACHE_VERSION: &str = "droid-lite libs 1";
+const CACHE_VERSION: &str = "droid-lite libs 3";
 
 /// What the cache entry must match: the files with their size and change time.
 fn cache_key(art: &Artifact) -> String {
@@ -587,7 +611,7 @@ fn write_cache(rows: &[Row], key: &str) -> Option<String> {
         let kind = KINDS.iter().position(|k| *k == r.kind)?;
         out += &format!(
             "{kind}\t{}\t{}\t{}\t{}\t{entry}\n",
-            u8::from(r.composable),
+            u8::from(r.composable) + 2 * u8::from(r.chain_only),
             r.file,
             r.package,
             r.name
@@ -613,6 +637,7 @@ fn parse_cache(text: &str, key: &str, files: usize) -> Option<Vec<Row>> {
             Some(Row {
                 kind: *KINDS.get(kind.parse::<usize>().ok()?)?,
                 composable: comp == "1",
+                chain_only: comp == "2",
                 file: (file < files).then_some(file)?,
                 package: package.into(),
                 name: name.into(),
@@ -630,13 +655,12 @@ fn read_artifact(art: &Artifact) -> Vec<Row> {
         .position(|f| f.to_string_lossy().ends_with("-sources.jar"));
     if let Some(src) = sources {
         read_sources(&mut rows, &art.files[src], src);
-        return rows;
     }
     for (i, f) in art.files.iter().enumerate() {
         match f.extension().and_then(|e| e.to_str()) {
-            Some("jar") => {
+            Some("jar") if !f.to_string_lossy().ends_with("-sources.jar") => {
                 if let Ok(file) = std::fs::File::open(f) {
-                    read_classes(&mut rows, file, i);
+                    read_classes(&mut rows, file, i, sources.is_some());
                 }
             }
             Some("aar") => {
@@ -651,7 +675,7 @@ fn read_artifact(art: &Artifact) -> Vec<Row> {
                         Some(buf)
                     });
                 if let Some(buf) = inner {
-                    read_classes(&mut rows, std::io::Cursor::new(buf), i);
+                    read_classes(&mut rows, std::io::Cursor::new(buf), i, sources.is_some());
                 }
             }
             _ => {}
@@ -660,7 +684,7 @@ fn read_artifact(art: &Artifact) -> Vec<Row> {
     rows
 }
 
-fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize) {
+fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize, chain_only: bool) {
     let Ok(mut z) = zip::ZipArchive::new(r) else {
         return;
     };
@@ -668,7 +692,6 @@ fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize)
         let Ok(mut e) = z.by_index(i) else { continue };
         let n = e.name().to_string();
         if !n.ends_with(".class")
-            || n.contains('$')
             || n.starts_with("META-INF")
             || n.ends_with("module-info.class")
             || n.ends_with("package-info.class")
@@ -679,18 +702,23 @@ fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize)
         if e.read_to_end(&mut buf).is_err() {
             continue;
         }
-        let Some(c) = classfile::parse(&buf) else {
-            continue;
-        };
-        if !c.public {
+        if let Some(c) = classfile::parse_chain(&buf) {
+            let package = c.name.rsplit_once('/').map_or("", |(p, _)| p).replace('/', ".");
+            let (unknown, names) = c.competing_methods();
+            for name in names {
+                rows.push(Row {
+                    kind: Kind::Fun, composable: false, chain_only: true, file,
+                    package: package.clone(), name: if unknown { format!("?{name}") } else { name },
+                    entry: None,
+                });
+            }
+        }
+        if chain_only || n.contains('$') {
             continue;
         }
-        let (package, simple) = c
-            .name
-            .rsplit_once('/')
-            .map_or((String::new(), c.name.clone()), |(p, s)| {
-                (p.replace('/', "."), s.to_string())
-            });
+        let Some(c) = classfile::parse(&buf).filter(|c| c.public) else { continue };
+        let (package, simple) = c.name.rsplit_once('/').map_or(
+            (String::new(), c.name.clone()), |(p, s)| (p.replace('/', "."), s.to_string()));
         if simple.ends_with("Kt") {
             // a Kotlin file facade: its static methods are the file's top-level functions
             // Kotlin mangles functions with inline-class parameters: `Text-Nvy7gAk` is `Text`
@@ -703,6 +731,7 @@ fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize)
                 rows.push(Row {
                     kind: Kind::Fun,
                     composable,
+                    chain_only: false,
                     file,
                     package: package.clone(),
                     name: m,
@@ -719,6 +748,7 @@ fn read_classes<R: Read + std::io::Seek>(rows: &mut Vec<Row>, r: R, file: usize)
         rows.push(Row {
             kind,
             composable: false,
+            chain_only: false,
             file,
             package,
             name: simple,
@@ -751,6 +781,7 @@ fn read_sources(rows: &mut Vec<Row>, jar: &Path, file: usize) {
             rows.push(Row {
                 kind: d.kind,
                 composable: d.is_composable(),
+                chain_only: false,
                 file,
                 package: syms.package.clone(),
                 name: d.name.clone(),
@@ -1081,6 +1112,7 @@ pub(crate) mod tests {
             Row {
                 kind: Kind::Fun,
                 composable: true,
+                chain_only: false,
                 file: 1,
                 package: "a.b".into(),
                 name: "Text".into(),
@@ -1089,6 +1121,7 @@ pub(crate) mod tests {
             Row {
                 kind: Kind::TypeAlias,
                 composable: false,
+                chain_only: false,
                 file: 0,
                 package: String::new(),
                 name: "T".into(),
@@ -1115,6 +1148,7 @@ pub(crate) mod tests {
         let tab = Row {
             kind: Kind::Fun,
             composable: false,
+            chain_only: false,
             file: 0,
             package: "a".into(),
             name: "x\ty".into(),

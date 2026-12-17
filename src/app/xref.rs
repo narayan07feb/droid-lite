@@ -45,6 +45,7 @@ pub(super) struct FileXref {
     pub rev: u64,
     /// What each name means: start, end and meaning, in file order.
     pub refs: Arc<Vec<(usize, usize, Res)>>,
+    pub chains: Arc<HashMap<usize, crate::resolve::LibCall>>,
     /// Uses of each declaration of the file, by container and name.
     pub usages: Arc<Usages>,
     pub hilt: Vec<HiltLink>,
@@ -129,6 +130,7 @@ struct Kept {
     /// project: a changed file that adds one may change what the name means here.
     words: HashMap<String, u64>,
     refs: Arc<Vec<(usize, usize, Res)>>,
+    chains: Arc<HashMap<usize, crate::resolve::LibCall>>,
     usages: Arc<Usages>,
 }
 
@@ -744,21 +746,24 @@ impl Xref {
 }
 
 impl Xref {
-    /// What the name at byte `at` of `path` means, for one Go to declaration or Find usages
+    /// What the name at byte `at` of `path` means for Go to declaration or Find usages
     /// asked before the file's whole pass is done (open texts as they are now).
     pub fn resolve_one(
         &mut self,
         path: PathBuf,
         open: HashMap<PathBuf, Arc<str>>,
         at: usize,
+        wait_for_edits: bool,
         reply: impl FnOnce(Res) + Send + 'static,
     ) {
         self.submit("resolve-one", move |s, stale| {
+            while wait_for_edits && !s.index.flush() {
+                if stale() { return }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let texts = Texts::new(open);
             let cache = Cache::default();
-            let res = s.resolve(&texts, &cache, |r| {
-                r.file(&path).map(|fi| r.resolve(&fi, at))
-            });
+            let res = s.resolve(&texts, &cache, |r| r.file(&path).map(|fi| r.resolve(&fi, at)));
             if !stale() {
                 reply(res.unwrap_or(Res::None));
                 if let Some(c) = &s.ctx {
@@ -887,16 +892,16 @@ fn file_pass(
         let k = done.get_mut(path)?;
         k.generation = generation;
         k.used = s.touch();
-        Some((k.refs.clone(), k.usages.clone()))
+        Some((k.refs.clone(), k.chains.clone(), k.usages.clone()))
     });
-    let (refs, usages) = match kept {
+    let (refs, chains, usages) = match kept {
         Some(kept) => kept,
         None => {
             let mut kept = names_and_usages(
                 s, path, hash, &text, &texts, &cache, snap, root, targets, stale,
             )?;
             kept.used = s.touch();
-            let out = (kept.refs.clone(), kept.usages.clone());
+            let out = (kept.refs.clone(), kept.chains.clone(), kept.usages.clone());
             let mut done = s.done.borrow_mut();
             done.insert(path.to_path_buf(), kept);
             if done.len() > 24 {
@@ -920,6 +925,7 @@ fn file_pass(
         path: path.to_path_buf(),
         rev,
         refs,
+        chains,
         usages,
         hilt,
     })
@@ -942,14 +948,17 @@ fn names_and_usages(
 ) -> Option<Kept> {
     // what each name in the file means, a step at a time
     let mut refs = Vec::new();
+    let mut chains = HashMap::new();
     let mut from = 0;
     in_chunks(s, texts, cache, stale, |r| {
         let to = (from + STEP).min(text.len());
-        let got = r.refs_between(path, from, to);
+        let mut links = Vec::new();
+        let got = r.refs_between(path, from, to, &mut links);
         if texts.missed() {
             return false;
         }
         refs.extend(got);
+        chains.extend(links);
         from = to;
         from == text.len()
     })?;
@@ -1018,6 +1027,7 @@ fn names_and_usages(
         names,
         words,
         refs: Arc::new(refs),
+        chains: Arc::new(chains),
         usages: Arc::new(usages),
     })
 }
@@ -1240,6 +1250,7 @@ mod tests {
             builtin: false,
             java,
             fallback: false,
+            ..Default::default()
         };
         let kotlin = call(&["String", "Int", "Float"], false);
         assert!(

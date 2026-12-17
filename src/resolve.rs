@@ -45,7 +45,7 @@ pub enum Res {
 
 /// A library member call, as far as the code tells: enough to find the exact declaration in the
 /// library's (or the Android SDK's) source.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LibCall {
     /// The receiver's type: its simple name, and its qualified name when an import gives it.
     pub class: String,
@@ -64,8 +64,17 @@ pub struct LibCall {
     pub java: bool,
     /// Reached through a project class's library supertype (`finish()` in an Activity, or
     /// `tracker.x` on a LocationManager subclass): when the library has no such member it may be
-    /// a function of the project or the standard library, found by name as before.
+    /// a function of the project or the standard library, found by name as before. For a chain,
+    /// a possible extension at the use site makes a lone library member uncertain.
     pub fallback: bool,
+    /// The receiver is the value this library call returns (`x.toUrl().resolve(…)`, or a local
+    /// set from it): its class is read from that call's declaration first.
+    pub via: Option<Box<LibCall>>,
+    /// Project declarations the resolver found before trying the library return type.
+    pub fallback_decls: Vec<DeclRef>,
+    /// The qualified name of a top-level function at a chain's origin.
+    pub top_level: Option<String>,
+    pub chain_package: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,7 +209,7 @@ impl FileInfo {
             spelled: Default::default(),
         };
         f.bodies = f.class_bodies();
-        f.imports = f.read_imports();
+        f.imports = f.read_imports(false);
         f.locals = f.read_locals();
         f
     }
@@ -339,14 +348,14 @@ impl FileInfo {
         out
     }
 
-    fn read_imports(&self) -> Imports {
+    fn read_imports(&self, chain: bool) -> Imports {
         let mut im = Imports {
             named: HashMap::new(),
             stars: Vec::new(),
         };
         let mut i = 0;
         while i < self.toks.len() {
-            if self.t(i) != "import" || !self.newline_before(i) {
+            if self.t(i) != "import" || !(self.newline_before(i) || chain && i > 0 && self.t(i - 1) == ";") {
                 i += 1;
                 continue;
             }
@@ -359,7 +368,8 @@ impl FileInfo {
                 || parts.is_empty() && i < self.toks.len()
             {
                 match self.t(i) {
-                    "." | ";" => {}
+                    "." => {}
+                    ";" if !chain => {}
                     "*" => parts.push("*".to_string()),
                     "as" => break,
                     _ if self.ident(i) || self.kind(i) == Some(Tok::Keyword) => {
@@ -448,6 +458,57 @@ impl FileInfo {
             Some((_, e)) => self.start(i)..self.end(e),
             None => self.start(i)..self.text.len(),
         }
+    }
+
+    fn local_extension_in_scope(&self, name: &str, site: usize) -> bool {
+        (1..site).filter(|&i| self.name(i) == name && self.t(i - 1) == "." && self.t(i + 1) == "(")
+            .any(|i| (0..i - 1).rev()
+                .find(|&j| matches!(self.t(j), "fun" | "{" | "}" | "=" | ";"))
+                .is_some_and(|j| self.t(j) == "fun" && self.scope_of(j).contains(&self.start(site))))
+    }
+
+    fn chain_in_lambda(&self, site: usize) -> bool {
+        (0..site).rev().any(|open| {
+            if self.t(open) != "{" || self.pair(open).is_some_and(|c| c < site) {
+                return false;
+            }
+            let at = self.start(open);
+            if self.syms.decls.iter().any(|d| d.body.as_ref().is_some_and(|b| b.start == at))
+                || self.pair(open).is_some_and(|c| self.bodies.values().any(|b|
+                    b.start < at && b.end == self.end(c)))
+            {
+                return false;
+            }
+            let prev = open.saturating_sub(1);
+            !matches!(self.t(prev), "else" | "try" | "finally" | "do" | "init" | "when")
+                && !(self.t(prev) == ")" && self.pair(prev).and_then(|o| o.checked_sub(1))
+                    .is_some_and(|k| matches!(self.t(k), "if" | "while" | "for" | "when" | "catch")))
+        })
+    }
+
+    fn chain_dispatch_competes(&self, site: usize, competes: impl Fn(&Decl) -> bool) -> bool {
+        self.classes_at(self.start(site)).into_iter().any(|i| !self.syms.decls[i].supers.is_empty())
+            || self.syms.decls.iter().any(|d| d.name == self.name(site) && competes(d))
+    }
+
+    fn chain_may_refine(&self, site: usize, declaration: usize) -> bool {
+        if self.java {
+            return false;
+        }
+        if let Some(body) = self.fun_at(self.start(site)).and_then(|i| self.syms.decls[i].body.as_ref()) {
+            let start = self.toks.partition_point(|t| t.range.start < body.start);
+            let end = self.toks.partition_point(|t| t.range.start < body.end);
+            if (start..end).any(|i| matches!(self.t(i), "is" | "!is" | "as")) {
+                return true; // The receiver use itself is inside this body.
+            }
+        }
+        let from = self.toks.partition_point(|t| t.range.start <= declaration);
+        (from..site).filter(|&i| self.name(i) == self.name(site)).any(|i| {
+            // An earlier argument may be passed to a contract, including in a condition or guard.
+            (from..i).rev().any(|k| self.t(k) == "(" && !self.newline_before(k)
+                    && (self.ident(k - 1) || matches!(self.t(k - 1), ">" | ")" | "]" | "if" | "while" | "when"))
+                    && self.pair(k).is_none_or(|end| end > i))
+        })
     }
 
     fn read_locals(&self) -> Vec<Local> {
@@ -948,7 +1009,7 @@ impl FileInfo {
     }
 
     /// Classes whose body holds `at`, innermost first.
-    fn classes_at(&self, at: usize) -> Vec<usize> {
+    pub(crate) fn classes_at(&self, at: usize) -> Vec<usize> {
         let mut v: Vec<(usize, usize)> = self
             .bodies
             .iter()
@@ -957,6 +1018,129 @@ impl FileInfo {
             .collect();
         v.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
         v.into_iter().map(|(i, _)| i).collect()
+    }
+
+    pub(crate) fn chain_simple_super(&self, d: &Decl) -> bool {
+        !d.supers.is_empty() && self.tok_at(d.offset).is_none_or(|start| {
+            (start + 1..self.toks.len())
+                .take_while(|&i| !matches!(self.t(i), "{" | "}" | ";"))
+                .any(|i| self.t(i - 1) != "." && self.t(i + 1) != "."
+                    && d.supers.iter().any(|s| s == self.name(i)))
+        })
+    }
+
+    fn chain_type(&self, ty: &str, at: usize) -> Option<String> {
+        let ty = ty.trim();
+        if !ty.split('.').all(|p| p.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && p.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        {
+            return None;
+        }
+        let first = ty.split('.').next()?;
+        let scopes = self.classes_at(at);
+        if !ty.contains('.') && scopes.len() > 1
+            && scopes.iter().any(|&i| !self.syms.decls[i].supers.is_empty())
+        {
+            return None;
+        }
+        let imports = self.read_imports(true);
+        let mut names = HashSet::new();
+        for d in self.syms.decls.iter().filter(|d| d.kind.is_type() && d.name == first) {
+            let owners = self.classes_at(d.offset);
+            if owners.first().is_some_and(|i| !scopes.contains(i)) {
+                continue;
+            }
+            if d.kind == Kind::TypeAlias {
+                return None;
+            }
+            names.insert(std::iter::once(self.syms.package.as_str()).filter(|p| !p.is_empty())
+                .chain(owners.iter().rev().map(|&i| self.syms.decls[i].name.as_str()))
+                .chain([ty]).collect::<Vec<_>>().join("."));
+        }
+        if let Some(named) = imports.named.get(first) {
+            let [q] = named.as_slice() else { return None };
+            if q.rsplit('.').next() != Some(first) {
+                return None;
+            }
+            names.insert(format!("{q}{}", &ty[first.len()..]));
+        }
+        if ty.contains('.') && first.starts_with(char::is_lowercase) {
+            names.insert(ty.to_string());
+        }
+        (names.len() == 1).then(|| names.into_iter().next()).flatten()
+    }
+
+    pub(crate) fn chain_return_type(
+        &self, d: &Decl, type_exists: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        let ty = d.ty.trim();
+        let head = ty.split('.').next()?;
+        let dotted = ty.contains('.');
+        if d.has_annotation("Nullable")
+            || self.java && (self.has_postfix_java_array(d.offset) || self.java_generic_method(d))
+            || !self.java && self.type_params(d).iter().any(|(p, _)| p == head)
+            || self.classes_at(d.offset).iter().any(|&i| {
+                let owner = &self.syms.decls[i];
+                (self.java || dotted) && !owner.supers.is_empty()
+                    || self.java && self.class_has_type_params(owner)
+            })
+            || dotted && (!self.read_imports(true).stars.is_empty() || type_exists(head)
+                || self.syms.decls.iter().any(|d| d.kind.is_type() && d.name == head)
+                || self.read_imports(true).named.contains_key(head))
+        {
+            return None;
+        }
+        self.chain_type(ty, d.offset)
+    }
+
+    pub(crate) fn chain_parameter_descriptor(&self, ty: &str, at: usize) -> Option<String> {
+        let ty = ty.trim();
+        if let Some(base) = ty.strip_suffix("[]").filter(|_| self.java) {
+            return Some(format!("[{}", self.chain_parameter_descriptor(base, at)?));
+        }
+        if let Some(q) = self.chain_type(ty, at) {
+            return Some(format!("L{};", crate::libsrc::class_entry(&q).strip_suffix(".class")?));
+        }
+        Some(match (self.java, ty) {
+            (true, "int") | (false, "Int") => "I",
+            (true, "boolean") | (false, "Boolean") => "Z",
+            (true, "char") | (false, "Char") => "C",
+            (true, "byte") | (false, "Byte") => "B",
+            (true, "short") | (false, "Short") => "S",
+            (true, "long") | (false, "Long") => "J",
+            (true, "float") | (false, "Float") => "F",
+            (true, "double") | (false, "Double") => "D",
+            (_, "String") => "Ljava/lang/String;",
+            (true, "Object") | (false, "Any") => "Ljava/lang/Object;",
+            _ => return None,
+        }.to_string())
+    }
+
+    pub(crate) fn java_generic_method(&self, d: &Decl) -> bool {
+        // A plain return type follows the method's type parameters, possibly with annotations.
+        let Some(mut end) = self.tok_at(d.offset)
+            .and_then(|i| i.checked_sub(2 * d.ty.split('.').count() - 1))
+        else { return false };
+        while end > 0 {
+            let before = end - 1;
+            let annotation = if self.t(before) == ")" {
+                self.pair(before).and_then(|i| i.checked_sub(1))
+            } else {
+                Some(before)
+            };
+            match annotation.filter(|&i| self.kind(i) == Some(Tok::Annotation)) {
+                Some(i) => end = i,
+                None => break,
+            }
+        }
+        end > 0 && self.t(end - 1) == ">"
+    }
+
+    pub(crate) fn has_postfix_java_array(&self, at: usize) -> bool {
+        let Some(close) = self.tok_at(at).filter(|&i| self.t(i + 1) == "(")
+            .and_then(|i| self.pair(i + 1)) else { return false };
+        // A dimension can begin with a type-use annotation.
+        self.t(close + 1) == "[" || self.kind(close + 1) == Some(Tok::Annotation)
     }
 
     /// The function whose body holds `at`, innermost.
@@ -971,7 +1155,7 @@ impl FileInfo {
     }
 
     /// `fun Recv.name`: the receiver type text of a declaration, if it is an extension.
-    fn receiver_text(&self, d: &Decl) -> Option<String> {
+    pub(crate) fn receiver_text(&self, d: &Decl) -> Option<String> {
         let i = self.tok_at(d.offset)?;
         if i == 0 || self.t(i - 1) != "." {
             return None;
@@ -1046,6 +1230,10 @@ impl FileInfo {
         }
         (last >= first && first < self.toks.len())
             .then(|| self.text[self.start(first)..self.end(last)].to_string())
+    }
+
+    pub(crate) fn class_has_type_params(&self, d: &Decl) -> bool {
+        self.tok_at(d.offset).is_none_or(|i| self.t(i + 1) == "<")
     }
 
     /// Type parameters seen in the declaration, with their bounds (`""` for none): its own
@@ -1178,6 +1366,7 @@ struct Args {
     count: usize,
     named: Vec<String>,
     lambda: bool,
+    end: Option<usize>,
 }
 
 fn fits(d: &Decl, args: &Args) -> bool {
@@ -3567,6 +3756,31 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    pub fn resolve_for_goto(&self, f: &FileInfo, at: usize) -> Res {
+        let earlier = self.resolve(f, at);
+        f.tok_at(at).and_then(|i| self.goto_chain(f, i, &earlier)).map_or(earlier, Res::Lib)
+    }
+
+    fn goto_chain(&self, f: &FileInfo, i: usize, earlier: &Res) -> Option<LibCall> {
+        if i < 2 || !f.ident(i) || f.t(i - 1) != "." || matches!(f.t(i - 2), "?" | ".") {
+            return None;
+        }
+        let dot = i - 1;
+        if !matches!(earlier, Res::None | Res::Decls(_))
+            || self.type_of_expr(f, f.expr_start(dot), dot).is_some()
+        {
+            return None;
+        }
+        let mut call = self.chain_call(f, i)?;
+        let inner = self.lib_value(f, f.receiver_start(dot, true), dot)?;
+        call.via = Some(Box::new(inner));
+        call.chain_package = Some(f.syms.package.clone());
+        if let Res::Decls(decls) = earlier {
+            call.fallback_decls = decls.clone();
+        }
+        Some(call)
+    }
+
     fn resolve_tok(&self, f: &FileInfo, i: usize) -> Res {
         // what the use site is (a Kotlin property's Java names count only from Java), for this
         // token: one in another file read on the way sets its own
@@ -3699,6 +3913,7 @@ impl<'a> Resolver<'a> {
             builtin,
             java: f.java,
             fallback: false,
+            ..Default::default()
         }
     }
 
@@ -3896,6 +4111,7 @@ impl<'a> Resolver<'a> {
             a.count += 1;
             a.lambda = true;
         }
+        a.end = if a.lambda { f.pair(j).map(|c| c + 1) } else { Some(j) };
         Some(a)
     }
 
@@ -4189,6 +4405,98 @@ impl<'a> Resolver<'a> {
         let mut call = self.lib_call(f, i, &lib, name);
         call.fallback = true;
         Some(call)
+    }
+
+    /// Only complete calls and immutable locals initialized by them seed a chain.
+    fn lib_value(&self, f: &FileInfo, a: usize, b: usize) -> Option<LibCall> {
+        let _g = self.guard()?;
+        let last = b.checked_sub(1).filter(|&i| i >= a)?;
+        if f.t(a) == "(" && f.pair(a) == Some(last) {
+            return self.lib_value(f, a + 1, last);
+        }
+        if a == last {
+            let l = f.local(f.name(a), f.start(a))?;
+            let decl = f.tok_at(l.at)?;
+            if l.ty.as_ref().is_some_and(|t| !t.is_empty())
+                || decl == 0 || f.t(decl - 1) != "val" || l.component.is_some()
+                || f.chain_may_refine(a, l.at)
+            {
+                return None;
+            }
+            let init = l.init.filter(|&k| f.t(k) != "by")?;
+            let end = f.expr_end(init, f.toks.len());
+            return self.lib_value(f, init, end);
+        }
+        let callee = (a + 1..last).rev().find(|&i| {
+            f.ident(i) && self.call_args(f, i).is_some_and(|args| args.end == Some(b))
+        })?;
+        let mut call = self.chain_call(f, callee)?;
+        let dot = callee - 1;
+        if f.t(dot) != "." || f.t(dot.saturating_sub(1)) == "?"
+            || f.receiver_start(dot, true) != a
+        {
+            return None;
+        }
+        let resolved = self.resolve_tok(f, callee);
+        if matches!(&resolved, Res::Lib(c) if c.builtin) {
+            return None;
+        }
+        if self.type_of_expr(f, f.expr_start(dot), dot).is_none()
+            && let Some(inner) = self.lib_value(f, a, dot)
+        {
+            call.via = Some(Box::new(inner));
+            return Some(call);
+        }
+        if dot == a + 1 && let Some(l) = f.local(f.name(a), f.start(a)) {
+            if !matches!(resolved, Res::Lib(c) if !c.fallback) || f.chain_may_refine(a, l.at) {
+                return None;
+            }
+            call.qualified = Some(f.chain_type(l.ty.as_deref()?, l.at)?);
+            return Some(call);
+        }
+        if !matches!(resolved, Res::Decls(_) | Res::Local(_))
+            && (a..dot).all(|k| f.ident(k) || f.t(k) == ".")
+            && !self.chain_head_is_bound(f, a)
+        {
+            let receiver: String = (a..dot).map(|k| f.t(k)).collect();
+            if receiver.split('.').all(|p| p.starts_with(char::is_lowercase)) {
+                call.top_level = Some(format!("{receiver}.{}", call.member));
+                return Some(call);
+            }
+        }
+        None
+    }
+
+    fn chain_call(&self, f: &FileInfo, i: usize) -> Option<LibCall> {
+        if !f.java && f.chain_in_lambda(i) {
+            return None;
+        }
+        let args = match self.call_args(f, i) {
+            Some(args) if args.end.is_some() => Some(vec![Vec::new(); args.count]),
+            Some(_) => return None,
+            None if matches!(f.t(i + 1), "(" | "{" | "<" | ".") => return None,
+            None => None,
+        };
+        let name = f.name(i);
+        let Imports { named, stars } = f.read_imports(true);
+        Some(LibCall {
+            member: name.to_string(), args, stars, java: f.java,
+            fallback: !f.java && (any_receiver_scope_fn(name) || named.contains_key(name)
+                || f.local_extension_in_scope(name, i)
+                || !self.extensions(f, name, None, None, f.start(i)).is_empty()
+                || f.chain_dispatch_competes(i, |d| f.receiver_text(d).is_some())),
+            ..Default::default()
+        })
+    }
+
+    fn chain_head_is_bound(&self, f: &FileInfo, i: usize) -> bool {
+        let name = f.name(i);
+        let imports = f.read_imports(true);
+        !imports.stars.is_empty() || imports.named.contains_key(name)
+            || imports.named.values().flatten().any(|p| p.rsplit('.').next() == Some(name))
+            || f.local(name, f.start(i)).is_some() || !matches!(self.resolve_tok(f, i), Res::None)
+            || f.chain_dispatch_competes(i, |d| d.kind == Kind::Property)
+            || self.index.named(name).any(|(_, _, d)| d.kind == Kind::Property)
     }
 
     /// Whether `name` is a member extension on `Modifier` of a library lambda's receiver
@@ -4647,7 +4955,7 @@ impl<'a> Resolver<'a> {
 
     /// What every name in the file between bytes `from` and `to` means: `(start, end,
     /// meaning)` for the ones that are project declarations, locals or library members.
-    pub fn refs_between(&self, p: &Path, from: usize, to: usize) -> Vec<(usize, usize, Res)> {
+    pub fn refs_between(&self, p: &Path, from: usize, to: usize, chains: &mut Vec<(usize, LibCall)>) -> Vec<(usize, usize, Res)> {
         let Some(f) = self.file(p) else {
             return Vec::new();
         };
@@ -4660,7 +4968,11 @@ impl<'a> Resolver<'a> {
             if !f.ident(i) {
                 continue;
             }
-            match self.resolve_tok(&f, i) {
+            let earlier = self.resolve_tok(&f, i);
+            if let Some(call) = self.goto_chain(&f, i, &earlier) {
+                chains.push((t.range.start, call));
+            }
+            match earlier {
                 Res::None => {}
                 r => out.push((t.range.start, t.range.end, r)),
             }
@@ -4901,6 +5213,10 @@ impl FileInfo {
     /// First token of the receiver expression that ends right before token `dot` (a `.`, `?.`
     /// or `::`): `a.b(c)[0]!!` of `a.b(c)[0]!!.name`.
     fn expr_start(&self, dot: usize) -> usize {
+        self.receiver_start(dot, false)
+    }
+
+    fn receiver_start(&self, dot: usize, chain: bool) -> usize {
         let mut k = dot;
         loop {
             if k == 0 {
@@ -4915,6 +5231,7 @@ impl FileInfo {
                         if o > 0
                             && (self.ident(o - 1) || matches!(self.t(o - 1), ">" | ")" | "]"))
                             && self.t(p) != "}"
+                            && (!chain || self.java || !self.newline_before(o))
                         {
                             continue;
                         }
@@ -5711,7 +6028,7 @@ fn is_comparison(f: &FileInfo, s: usize, e: usize) -> bool {
 
 /// Types of the Kotlin standard library (and their Java twins Kotlin maps them to): a call on
 /// them is a [`LibCall::builtin`], answered by the standard library, not a project declaration.
-fn is_kotlin_type(t: &str) -> bool {
+pub(crate) fn is_kotlin_type(t: &str) -> bool {
     matches!(
         t.split('<').next().unwrap_or(t),
         "Any" | "Unit" | "Nothing" | "String" | "CharSequence" | "Int" | "Long" | "Short"
@@ -9943,5 +10260,98 @@ class Use {
             usages_of(&r, "/p/a/Prefs.java", "getTitle", 3, &["/p/b/Use.kt", "/p/a/Same.kt"]),
             ["/p/a/Same.kt:2"]
         );
+    }
+
+    #[test]
+    fn references_include_extensions_on_library_call_results() {
+        let kt = "package demo.app\nimport demo.lib.Address\nimport demo.lib.Factory\nfun Address.describe() {}\nfun use(factory: Factory) = factory.make().describe()\n";
+        let (i, t) = project(&[("/p/Use.kt", kt)]);
+        let r = Resolver::new(&i, &t);
+        assert_eq!(usages_of(&r, "/p/Use.kt", "describe", 4, &["/p/Use.kt"]), ["/p/Use.kt:5"]);
+        let path = Path::new("/p/Use.kt");
+        let use_at = kt.rfind("describe").unwrap();
+        let refs = r.refs_between(path, use_at, use_at + 1, &mut Vec::new());
+        let earlier = vec![(path.to_path_buf(), kt.find("describe").unwrap())];
+        assert_eq!(refs[0].2, Res::Decls(earlier.clone()));
+        assert!(matches!(r.resolve_for_goto(&r.file(path).unwrap(), use_at), Res::Lib(call)
+            if call.via.is_some() && call.fallback_decls == earlier));
+    }
+
+    #[test]
+    fn a_member_of_what_a_library_call_returned_is_that_call_chained() {
+        let kt = "package app\nimport demo.web.Address.Companion.toAddressOrNull\nclass Paths {\n    fun resolve(name: String) = name\n}\nfun ours(url: String, raw: String?): Boolean {\n    val home = demo.web.toAddress()\n    home.resolve(url)\n    val target = home.copyAddress()\n    val typed: Paths = Paths()\n    typed.resolve(url)\n    raw?.toAddressOrNull()?.resolve(url)\n    println(url)\n    home.port\n    return target.scheme == home.scheme\n}\n";
+        let (i, t) = project(&[("/p/app/Use.kt", kt)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/app/Use.kt")).unwrap();
+        let lib = |needle: &str| match r.resolve_for_goto(&f, kt.find(needle).unwrap()) {
+            Res::Lib(c) => c,
+            other => panic!("{needle}: {other:?}"),
+        };
+        let res = lib("resolve(url)\n    val target");
+        let origin = res.via.as_deref().unwrap();
+        assert_eq!(origin.top_level.as_deref(), Some("demo.web.toAddress"));
+        assert_eq!(res.args, Some(vec![vec![]]));
+        let scheme = lib("scheme ==");
+        assert_eq!(scheme.via.as_deref().map(|c| c.member.as_str()), Some("copyAddress"));
+        assert_eq!(scheme.via.as_deref().and_then(|c| c.via.as_deref()), Some(origin));
+        assert_eq!(lib("port\n").via.as_deref(), Some(origin));
+        let safe = kt.find("resolve(url)\n    println").unwrap();
+        assert_eq!(r.resolve_for_goto(&f, safe), r.resolve(&f, safe));
+        assert_eq!(at(&r, "/p/app/Use.kt", "resolve", 3), "/p/app/Use.kt:4");
+    }
+
+    #[test]
+    fn only_confirmed_seeds_start_library_chains() {
+        let kt = "package demo.app\nimport demo.lib.toAddress\nimport demo.lib.makeAddress\nimport demo.lib.Factory\nfun use(api: Factory, url: String) {\n    toAddress().resolve(url)\n    makeAddress().resolve(url)\n    demo.lib.makeAddress().resolve(url)\n    api.make<String>().resolve(url)\n    (api.make()).resolve(url)\n    api.make { \"x\" }.resolve(url)\n}\n";
+        let alias = "package demo.app\nimport demo.lib.Factory as Maker\nfun use(factory: Maker) = factory.make().open()\n";
+        let (i, t) = project(&[("/p/Use.kt", kt), ("/p/Alias.kt", alias)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/Use.kt")).unwrap();
+        let sites: Vec<_> = kt.match_indices("resolve").map(|(at, _)| at).collect();
+        for &at in &sites[..2] {
+            assert_eq!(r.resolve_for_goto(&f, at), r.resolve(&f, at));
+        }
+        let Res::Lib(c) = r.resolve_for_goto(&f, sites[2]) else { panic!("no qualified chain") };
+        assert_eq!(c.via.unwrap().top_level.as_deref(), Some("demo.lib.makeAddress"));
+        for &at in &sites[3..] {
+            let Res::Lib(c) = r.resolve_for_goto(&f, at) else { panic!("no library lookup at {at}") };
+            assert_eq!(c.via.as_ref().map(|c| c.member.as_str()), Some("make"), "at {at}");
+        }
+        let f = r.file(Path::new("/p/Alias.kt")).unwrap();
+        let at = alias.find("open()").unwrap();
+        assert_eq!(r.resolve_for_goto(&f, at), r.resolve(&f, at));
+    }
+
+    #[test]
+    fn an_unfinished_final_lambda_preserves_the_project_answer() {
+        let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.Address\nfun Address.open(s: String, block: () -> Unit) {}\nfun use(api: Factory) = api.make().open(\"x\") {";
+        let (i, t) = project(&[("/p/Use.kt", kt)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/Use.kt")).unwrap();
+        let use_at = kt.rfind("open").unwrap();
+        let earlier = Res::Decls(vec![(f.path.clone(), kt.find("open").unwrap())]);
+        assert_eq!(r.resolve_for_goto(&f, use_at), earlier);
+    }
+
+    #[test]
+    fn only_a_whole_library_value_is_chained() {
+        let kt = "package app\nimport demo.web.Address.Companion.toAddressOrNull\nimport demo.web.Address.Companion.now\nimport demo.time.Instant\nimport demo.lib.Factory\nfun f(api: Factory, xs: List<String>, key: String, t: Instant) {\n    val u = xs.firstOrNull() ?: return\n    u.save()\n    val w = key.padStart(3)\n    w.keep()\n    val p = key to \"x\".toAddressOrNull()\n    p.second\n    val c = \"x\".toAddressOrNull() as Any\n    c.hashCode()\n    (api.maybeA() ?: api.makeB()).open()\n    val target = api.maybeA() ?: api.makeB()\n    target.open()\n    t.now()\n}\n";
+        let (i, tx) = project(&[("/p/app/Use.kt", kt)]);
+        let r = Resolver::new(&i, &tx);
+        let f = r.file(Path::new("/p/app/Use.kt")).unwrap();
+        let res = |needle: &str| r.resolve_for_goto(&f, kt.find(needle).unwrap());
+        let chained = |needle: &str| matches!(res(needle), Res::Lib(c) if c.via.is_some());
+        assert!(!chained("save()"), "a standard library call's value: {:?}", res("save()"));
+        assert!(!chained("keep()"), "a standard library call's value: {:?}", res("keep()"));
+        assert!(!chained("second"), "a pair, not the call inside it: {:?}", res("second"));
+        assert!(!chained("hashCode"), "a cast: {:?}", res("hashCode"));
+        for (at, _) in kt.match_indices("open()") {
+            assert!(!matches!(r.resolve_for_goto(&f, at), Res::Lib(c) if c.via.is_some()), "at {at}");
+        }
+        // a typed library receiver keeps its class, whatever the file imports by that name
+        match res("now()") {
+            Res::Lib(c) => assert_eq!((c.class.as_str(), c.qualified.as_deref()), ("Instant", Some("demo.time.Instant"))),
+            other => panic!("{other:?}"),
+        }
     }
 }

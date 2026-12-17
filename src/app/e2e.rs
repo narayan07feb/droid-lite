@@ -47,6 +47,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Fixture {
+        Self::create(name, true)
+    }
+
+    fn create(name: &str, with_git: bool) -> Fixture {
         let lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root =
             std::env::temp_dir().join(format!("droid-lite-e2e-{name}-{}", std::process::id()));
@@ -93,11 +97,14 @@ impl Fixture {
             .arg(root.join("gradlew"))
             .status()
             .unwrap();
-        git(&["init", "-q"]);
-        git(&["config", "user.name", "Test Author"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "Initial commit"]);
+        if with_git {
+            git(&["init", "-q"]);
+            git(&["config", "commit.gpgsign", "false"]);
+            git(&["config", "user.name", "Test Author"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "Initial commit"]);
+        }
         let root = root.canonicalize().unwrap();
         // every fixture gets its own settings folder (sessions, history, settings.json)
         let config =
@@ -6015,6 +6022,7 @@ fn e2e_pull_requests_of_one_project_never_show_in_another() {
     let b = b.canonicalize().unwrap();
     let gb = |args: &[&str]| crate::git::run(&b, args).unwrap();
     gb(&["init", "-q", "-b", "trunk"]);
+    gb(&["config", "commit.gpgsign", "false"]);
     gb(&["config", "user.name", "T"]);
     gb(&["config", "user.email", "t@example.com"]);
     gb(&["add", "."]);
@@ -9341,13 +9349,13 @@ fn fake_sdk(dir: &Path, sources: bool) -> bool {
     true
 }
 
-const CONTEXT_JAVA: &str = "package android.content;\n\npublic abstract class Context {\n    public Object getSystemService(String name) { return null; }\n}\n";
+const CONTEXT_JAVA: &str = "package android.content;\n\npublic abstract class Context {\n    public Object getSystemService(String name) { return null; }\n    public String getString(int id) { return null; }\n}\n";
 const ACTIVITY_JAVA: &str = "package android.app;\n\nimport android.content.Context;\n\npublic class Activity extends Context {}\n";
 
 /// A fixture with Tracker.kt, compileSdk 34 and the fake SDK (javac is needed: it panics
 /// without one).
 fn sdk_fixture(name: &str, sources: bool) -> Option<(Fixture, PathBuf, PathBuf)> {
-    let f = Fixture::new(name);
+    let f = Fixture::create(name, false);
     let sdk = f.config.join("sdk");
     if !fake_sdk(&sdk, sources) {
         panic!("javac is needed for the library tests (install a JDK)");
@@ -9555,7 +9563,7 @@ fn e2e_goto_without_any_source_shows_the_class_file_stub_at_the_overload() {
 
 #[test]
 fn e2e_goto_downloads_a_librarys_sources_jar_once_then_uses_the_cache() {
-    let f = Fixture::new("gotomaven");
+    let f = Fixture::create("gotomaven", false);
     let home = f.config.join("gradle-home");
     let java = "package demo.geo;\n\npublic class Locator {\n    public void locate(String name, long timeout) {}\n    public void locate(String name, Object tag) {}\n}\n";
     let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), &[("demo/geo/Locator.java", java)]) else {
@@ -9630,7 +9638,7 @@ fn maven_fixture_with(
     aar: bool,
     cached: Option<&[(&str, &str)]>,
 ) -> Option<(Fixture, PathBuf)> {
-    let f = Fixture::new(name);
+    let f = Fixture::create(name, false);
     let home = f.config.join("gradle-home");
     let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), java) else {
         panic!("javac is needed for the library tests (install a JDK)");
@@ -9852,7 +9860,13 @@ fn e2e_goto_a_javax_library_class_is_looked_up_in_the_libraries_not_only_the_sdk
 /// classes of `java` whose path starts with one of `in_base`, and `demo.lib:geo` (classes only;
 /// its sources jar, of the rest, in the repository folder). Returns the fixture and Find.kt.
 fn two_lib_fixture(name: &str, java: &[(&str, &str)], in_base: &[&str], kt: &str) -> Option<(Fixture, PathBuf)> {
-    let f = Fixture::new(name);
+    two_lib_fixture_with_sources(name, java, java, in_base, kt)
+}
+
+fn two_lib_fixture_with_sources(
+    name: &str, java: &[(&str, &str)], sources: &[(&str, &str)], in_base: &[&str], kt: &str,
+) -> Option<(Fixture, PathBuf)> {
+    let f = Fixture::create(name, false);
     let home = f.config.join("gradle-home");
     let Some(classes) = crate::classfile::tests::javac(&f.config.join("javac"), java) else {
         panic!("javac is needed for the library tests (install a JDK)");
@@ -9871,7 +9885,7 @@ fn two_lib_fixture(name: &str, java: &[(&str, &str)], in_base: &[&str], kt: &str
     let cache = home.join("caches/modules-2/files-2.1/demo.lib");
     zip(&cache.join("base/1.0/aaa/base-1.0.jar"), &b);
     let src = |want: bool| -> Vec<(String, Vec<u8>)> {
-        java.iter()
+        sources.iter()
             .filter(|(n, _)| base(n) == want)
             .map(|(n, t)| (n.to_string(), t.as_bytes().to_vec()))
             .collect()
@@ -10102,6 +10116,7 @@ fn e2e_find_usages_reruns_when_the_download_ends_before_its_list() {
         builtin: false,
         java: false,
         fallback: false,
+        ..Default::default()
     };
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(super::libsrc_ui::UsagesState::Downloading("race".into())).unwrap();
@@ -10118,6 +10133,7 @@ fn e2e_find_usages_reruns_when_the_download_ends_before_its_list() {
         builtin: false,
         java: false,
         fallback: false,
+        ..Default::default()
     };
     let here = h.state().tabs[h.state().active].path.clone();
     h.state_mut().fetches.usages_again = Some((call, "mine".into(), here));
@@ -10916,5 +10932,841 @@ fn answers_on_a_real_project() {
             std::fs::write(&part, all).unwrap();
             std::fs::rename(part, to).unwrap();
         }
+    }
+}
+
+const DEMO_FACTORY: (&str, &str) = ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Address make() { return null; } }");
+const DEMO_FACTORY_SIMPLE: (&str, &str) = ("demo/lib/Factory.java", "package demo.lib; public class Factory { public Address make() { return null; } }");
+const DEMO_ADDRESS: (&str, &str) = ("demo/lib/Address.java", "package demo.lib; public class Address {}");
+const DEMO_OPEN: (&str, &str) = ("demo/lib/Address.java", "package demo.lib; public class Address { public void open() {} }");
+const DEMO_WRONG: (&str, &str) = ("demo/lib/Wrong.java", "package demo.lib; public class Wrong { public void open() {} }");
+const DEMO_RIGHT: (&str, &str) = ("demo/lib/Right.java", "package demo.lib; public class Right { public void open() {} }");
+const ADDRESS_JAVA: &str = "package demo.web;\n\npublic final class Address {\n    public static final Companion Companion = new Companion();\n    public Address resolve(String link) { return null; }\n    public Address copyAddress() { return this; }\n    public String getScheme() { return \"\"; }\n    public static final class Companion {\n        public Address toAddressOrNull(String s) { return null; }\n        public Address toPlain(String s) { return null; }\n    }\n}\n";
+const FACTORIES_JAVA: &str = "package demo.web; public class FactoriesKt { public static Address toAddress() { return null; } public static Address toPlain(String s) { return null; } }";
+const FACTORIES_KT: &str = "package demo.web\nimport demo.web.Address\nfun toAddress(): Address = Address()\nfun String.toPlain() = Address()\n";
+const ADDRESS_KT: &str = "package demo.web\n\nclass Address {\n    fun resolve(link: String): Address = this\n    fun copyAddress(): Address = this\n\n    val scheme: String = \"\"\n\n    companion object {\n        fun String.toAddressOrNull(): Address? = null\n        fun String.toPlain() = Address()\n    }\n}\n";
+const ADDRESS_USE: &str = "package com.demo.loc\n\nimport demo.web.Address.Companion.toAddressOrNull\nimport demo.web.toPlain\nimport demo.web.Address\n\nclass Paths {\n    fun resolve(name: String): String = name\n}\n\nfun isOurs(url: String): Boolean {\n    val home = demo.web.toAddress()\n    home.resolve(url)\n    val target = home.copyAddress()\n    val maybe = \"x\".toAddressOrNull() ?: return false\n    maybe.resolve(url) // nullable\n    \"x\".toPlain().resolve(\"plain\")\n    return target.scheme == home.scheme\n}\n";
+
+#[test]
+fn e2e_goto_a_member_of_a_value_a_library_call_returned_opens_the_library_member() {
+    let java = [("demo/web/Address.java", ADDRESS_JAVA), ("demo/web/FactoriesKt.java", FACTORIES_JAVA)];
+    let sources = [("demo/web/Address.kt", ADDRESS_KT), ("demo/web/Factories.kt", FACTORIES_KT)];
+    let (_f, file, mut h) = returned_harness(maven_fixture("gotoreturned", &java, Some(&sources), ADDRESS_USE));
+    let lib = |a: &App| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/web/Address.kt");
+    goto_at(&mut h, &file, "resolve(url)\n", 1);
+    wait(&mut h, "Address.kt", lib);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("resolve(link: String)"), "{}", h.state().status);
+    // Two links on, through the library member whose return type ordinary inference lacks.
+    goto_at(&mut h, &file, "scheme ==", 1);
+    steps(&mut h, 3);
+    assert!(lib(h.state()) && tab(&h).text[tab(&h).cursor..].starts_with("scheme: String"), "{}", h.state().status);
+    for needle in ["resolve(url) // nullable", "resolve(\"plain"] {
+        goto_at(&mut h, &file, needle, 1);
+        wait(&mut h, "project resolve", |a| {
+            let t = &a.tabs[a.active];
+            t.path == file && t.text[t.cursor..].starts_with("resolve(name: String)")
+        });
+    }
+}
+
+#[test]
+fn e2e_returned_builtin_falls_back_to_a_project_extension() {
+    let java = [("demo/lib/Factory.java", "package demo.lib; public class Factory { public java.lang.String label() { return null; } }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun String.slug() = this\nfun use(api: Factory) = api.label().slug()\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("returnedbuiltin", &java, Some(&java), kt));
+    goto_at(&mut h, &file, "slug()\n", 1);
+    assert!(tab(&h).path == file && tab(&h).text[tab(&h).cursor..].starts_with("slug() ="), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_returned_star_import_and_same_package_alias_fall_back() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public right.Address make() { return null; } }"),
+        ("right/Address.java", "package right; public class Address { public void open() {} }"),
+        ("wrong/Address.java", "package wrong; public class Address { public void open() {} }"),
+    ];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport right.Address\nfun Address.open() = Unit\nfun use(factory: Factory) = factory.make().open()\n";
+    let mut sources = vec![
+        java[1], java[2],
+        ("demo/lib/Factory.kt", "package demo.lib\nimport right.*\nclass Factory { fun make(): Address = TODO() }"),
+    ];
+    for alias in [false, true] {
+        if alias {
+            sources[2].1 = "package demo.lib\nimport wrong.*\nclass Factory { fun make(): Address = TODO() }";
+            sources.push(("demo/lib/Alias.kt", "package demo.lib\ntypealias Address = right.Address"));
+        }
+        returned_project_open(maven_fixture("returnedstar", &java, Some(&sources), kt));
+    }
+}
+
+#[test]
+fn e2e_returned_nullable_receiver_uses_the_project_fallback() {
+    let java = [
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void ping() {} }"),
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public Address maybeAddress() { return null; } }"),
+    ];
+    let sources = [
+        java[0],
+        ("demo/lib/Factory.kt", "package demo.lib\nimport demo.lib.Address\nclass Factory { fun maybeAddress(): Address? = null }\n"),
+    ];
+    let kt = "package demo.app\nimport demo.lib.Address\nimport demo.lib.Factory\nfun Address?.ping() = Unit\nfun use(api: Factory) {\n    api.maybeAddress().ping() // nullable\n    api.maybeAddress()?.ping() // safe\n    api.maybeAddress()!!.ping() // asserted\n    val address = api.maybeAddress() ?: return\n    address.ping() // narrowed\n}\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("returnednullable", &java, Some(&sources), kt));
+    for needle in ["ping() // nullable", "ping() // safe", "ping() // asserted", "ping() // narrowed"] {
+        goto_at(&mut h, &file, needle, 1);
+        wait(&mut h, "project ping", |a| {
+            let t = &a.tabs[a.active];
+            t.path == file && t.text[t.cursor..].starts_with("ping() = Unit")
+        });
+    }
+}
+
+#[test]
+fn e2e_returned_explicit_star_and_same_package_extensions_fall_back() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(int n) {} public void to(int value) {} }"),
+        ("demo/ext/ToolsKt.java", "package demo.ext; public class ToolsKt { public static void open(demo.lib.Address address, String s) {} }")];
+    let sources = [java[0], java[1],
+        ("demo/ext/Tools.kt", "package demo.ext\nimport demo.lib.Address\nfun Address.open(s: String) {}\n")];
+    for (package, import, call) in [
+        ("demo.app", "import demo.ext.open", "open(\"x\")"),
+        ("demo.app", "import demo.ext.*", "open(\"x\")"),
+        ("demo.ext", "", "open(\"x\")"),
+        ("demo.ext // client", "", "open(\"x\")"),
+        ("demo.app", "", "to(\"x\")"),
+    ] {
+        let kt = format!("package {package}\nimport demo.lib.Factory\n{import}\nfun use(factory: Factory) = factory.make().{call}\n");
+        let (_f, file, mut h) = returned_harness(maven_fixture("returnedextscope", &java, Some(&sources), &kt));
+        r5_stays_at_use(&mut h, &file, call);
+    }
+}
+
+fn returned_harness(fixture: Option<(Fixture, PathBuf)>) -> (Fixture, PathBuf, Harness<'static, App>) {
+    let (f, file) = fixture.unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    (f, file, h)
+}
+
+fn returned_project_open(fixture: Option<(Fixture, PathBuf)>) {
+    let (_f, file, mut h) = returned_harness(fixture);
+    goto_at(&mut h, &file, "open()\n", 1);
+    wait(&mut h, "project declaration", |a| {
+        let t = &a.tabs[a.active];
+        t.path == file && t.text[t.cursor..].starts_with("open() = Unit")
+    });
+}
+
+fn returned_choices<'a>(h: &'a mut Harness<'static, App>, file: &Path, call: &str) -> &'a [Hit] {
+    goto_at(h, file, call, 1);
+    wait(h, "both overloads", |a| a.search.as_ref().is_some_and(|s| s.hits.len() == 2));
+    assert_eq!(tab(h).path, file);
+    &h.state().search.as_ref().unwrap().hits
+}
+
+#[test]
+fn e2e_r3_returned_star_receiver_does_not_choose_an_unrelated_factory() {
+    let java = [
+        ("right/Factory.java", "package right; public class Factory { public Right make(CharSequence s) { return null; } }"),
+        ("right/Right.java", "package right; public class Right { public void open() {} }"),
+        ("wrong/Factory.java", "package wrong; public class Factory { public Wrong make(String s) { return null; } }"),
+        ("wrong/Wrong.java", "package wrong; public class Wrong { public void open() {} }"),
+    ];
+    let kt = "package demo.app\nimport right.*\nfun Right.open() = Unit\nfun use(api: Factory) = api.make(\"x\").open()\n";
+    returned_project_open(maven_fixture("r3starreceiver", &java, Some(&java), kt));
+}
+
+#[test]
+fn e2e_returned_ambiguous_factory_overloads_fall_back() {
+    let generic = "public <T extends Number> Wrong make(java.util.List<T> xs) { return null; } public Right make(java.util.Collection<String> xs) { return null; }";
+    let generic_kt = "fun <T : Number> make(xs: List<T>): Wrong = TODO()\n    fun make(xs: Collection<String>): Right = TODO()";
+    for (java, kotlin, param, arg) in [
+        (generic, Some(generic_kt), "xs: List<String>", "listOf(\"x\")"),
+        (generic, None, "xs: List<String>", "xs"),
+        ("public Wrong make(String s) { return null; } public Right make(Object s) { return null; }",
+            Some("fun make(s: String): Wrong = TODO()\n    fun make(s: Any?): Right = TODO()"), "s: String?", "s"),
+    ] {
+        let factory = format!("package demo.lib; public class Factory {{ {java} }}");
+        let java = [("demo/lib/Factory.java", factory.as_str()), DEMO_WRONG, DEMO_RIGHT];
+        let factory = format!("package demo.lib\nclass Factory {{\n    {}\n}}", kotlin.unwrap_or_default());
+        let sources = [("demo/lib/Factory.kt", factory.as_str()), java[1], java[2]];
+        let kt = format!("package demo.app\nimport demo.lib.Factory\nimport demo.lib.Right\nfun Right.open() = Unit\nfun use(factory: Factory, {param}) = factory.make({arg}).open()\n");
+        returned_project_open(maven_fixture("ambiguousfactory", &java, kotlin.map(|_| sources.as_slice()), &kt));
+    }
+}
+
+#[test]
+fn e2e_r3_returned_generic_final_member_offers_both_overloads() {
+    let java = [
+        DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(java.util.List<Number> xs) {} public void open(java.util.Collection<String> xs) {} }"),
+    ];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory, xs: List<String>) = factory.make().open(xs)\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r3genericfinal", &java, Some(&java), kt));
+    let hits = returned_choices(&mut h, &file, "open(xs)");
+    assert!(hits.iter().all(|hit| hit.path.to_string_lossy().ends_with("!/demo/lib/Address.java")));
+    assert_ne!(hits[0].offset, hits[1].offset);
+}
+
+#[test]
+fn e2e_r3_ordinary_extensions_keep_both_source_files() {
+    let java = [
+        ("preferred/ToolsKt.java", "package preferred; public class ToolsKt { public static void open(String a, CharSequence b) {} }"),
+        ("fallback/ToolsKt.java", "package fallback; public class ToolsKt { public static void open(String a, String b) {} }"),
+    ];
+    let sources = [
+        ("preferred/Tools.kt", "package preferred\nfun String.open(s: CharSequence) {}"),
+        ("fallback/Tools.kt", "package fallback\nfun String.open(s: String) {}"),
+    ];
+    let kt = "package demo.app\nimport preferred.open\nimport fallback.*\nfun use() = \"x\".open(\"y\")\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture_with("r3ordinaryext", &java, None, kt, false, Some(&sources)));
+    goto_at(&mut h, &file, "open(\"y\")", 1);
+    wait(&mut h, "both extensions", |a| a.search.as_ref().is_some_and(|s| s.hits.len() == 2));
+    let hits = &h.state().search.as_ref().unwrap().hits;
+    for package in ["preferred", "fallback"] {
+        assert!(hits.iter().any(|hit| hit.path.to_string_lossy().ends_with(&format!("!/{package}/Tools.kt"))));
+    }
+}
+
+#[test]
+fn e2e_r3_ordinary_java_call_opens_a_kotlin_member_extension() {
+    let java = [
+        ("demo/lib/Tools.java", "package demo.lib; public class Tools { public Address build(String s) { return null; } }"),
+        DEMO_ADDRESS,
+    ];
+    let sources = [
+        ("demo/lib/Tools.kt", "package demo.lib\nclass Tools { fun String.build(): Address = TODO() }"),
+        java[1],
+    ];
+    let (_f, file, mut h) = returned_java_harness("r3javamemberext", &java, Some(&sources),
+        "package demo.app;\nimport demo.lib.Tools;\nclass Use { void use(Tools tools) { tools.build(\"x\"); } }");
+    goto_at(&mut h, &file, "build(\"x\")", 1);
+    wait(&mut h, "Tools.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/lib/Tools.kt"));
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("build(): Address"));
+}
+
+#[test]
+fn e2e_r3_ordinary_unfinished_lambda_keeps_the_arguments() {
+    let java = [("demo/lib/Factory.java", "package demo.lib; public class Factory { public void open(String s, Runnable r) {} public void open(int n, Runnable r) {} }")];
+    let sources = [("demo/lib/Factory.kt", "package demo.lib\nclass Factory {\n    fun open(s: String, block: () -> Unit) {}\n    fun open(n: Int, block: () -> Unit) {}\n}")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(api: Factory) = api.open(\"x\") {";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r3unfinishedlambda", &java, Some(&sources), kt));
+    goto_at(&mut h, &file, "open(\"x\")", 1);
+    wait(&mut h, "Factory.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/lib/Factory.kt"));
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("open(s: String"));
+}
+
+#[test]
+fn e2e_r3_returned_find_references_uses_the_indexed_project_answer() {
+    let f = Fixture::create("r3returnedreferences", false);
+    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    let kt = "package demo.app\nimport demo.lib.Address\nimport demo.lib.Factory\nfun Address.describe() {}\nfun use(factory: Factory) = factory.make().describe()\n";
+    std::fs::write(&file, kt).unwrap();
+    std::fs::write(file.with_file_name("Other.kt"), "package demo.other\nfun describe() {}\nfun unrelated() = describe()\n").unwrap();
+    let mut h = f.harness();
+    open(&mut h, &file);
+    wait(&mut h, "indexed extension", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&file, t.rev).and_then(|refs| refs.at(kt.rfind("describe").unwrap()))
+            .is_some_and(|r| matches!(r, crate::resolve::Res::Decls(ds)
+                if ds.as_slice() == [(file.clone(), kt.find("describe").unwrap())]))
+    });
+    place_cursor(&mut h, "describe()\n", 1);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    wait(&mut h, "references", |a| a.find_rx.is_none() && !a.found.is_empty());
+    let found = &h.state().found;
+    assert_eq!(found.len(), 2, "{}", h.state().found_title);
+    assert!(found.iter().all(|hit| hit.path == file));
+    assert!(found.iter().any(|hit| hit.text.contains("fun Address.describe()")));
+    assert!(found.iter().any(|hit| hit.text.contains("factory.make().describe()")));
+}
+
+#[test]
+fn e2e_r4_ordinary_recursive_inference_keeps_the_project_extension() {
+    let java = [DEMO_FACTORY_SIMPLE, DEMO_ADDRESS];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().asLocal()?.open()\n";
+    let fixture = maven_fixture("r4inference", &java, Some(&java), kt).unwrap();
+    let defs = fixture.1.with_file_name("Local.kt");
+    std::fs::write(&defs, "package demo.app\nimport demo.lib.Address\nfun Address.asLocal(): Local = Local()\nclass Local { fun open() {} }\nclass Other { fun open() {} }\n").unwrap();
+    let (_f, file, mut h) = returned_harness(Some(fixture));
+    goto_at(&mut h, &file, "open()", 1);
+    assert_eq!(tab(&h).path, defs);
+    assert_eq!(tab(&h).cursor, tab(&h).text.find("open").unwrap());
+}
+
+#[test]
+fn e2e_r4_ordinary_cached_extension_preserves_the_source_scan() {
+    let java = [("demo/lib/ToolsKt.java", "package demo.lib; public class ToolsKt { public static void open(String receiver, String s) {} }")];
+    let cached = [("demo/lib/Tools.kt", "package demo.lib\nfun String.open (s: String) {}\n")];
+    let kt = "package demo.app\nimport demo.lib.open\nfun use() = \"x\".open(\"y\")\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture_with("r4scanned", &java, None, kt, false, Some(&cached)));
+    goto_at(&mut h, &file, "open(\"y\")", 1);
+    assert_eq!(tab(&h).path, file);
+    assert!(h.state().search.is_none());
+    assert_eq!(h.state().fetches.started, 0);
+}
+
+#[test]
+fn e2e_r4_returned_member_lists_inherited_overloads() {
+    let java = [
+        DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address extends Base { public void open(Object x) {} }"),
+        ("demo/lib/Base.java", "package demo.lib; public class Base { public void open(String x) {} }"),
+    ];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open(\"x\")\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r4inherited", &java, Some(&java), kt));
+    let hits = returned_choices(&mut h, &file, "open(\"x\")");
+    for (path, source) in &java[1..] {
+        assert!(hits.iter().any(|hit| hit.path.to_string_lossy().ends_with(path)
+            && hit.offset == source.find("open").unwrap()));
+    }
+    drop(h);
+    drop(_f);
+    let (_f, file, mut h) = returned_harness(maven_fixture("r7stubcache", &java, None, kt));
+    for i in 0..49 {
+        h.state_mut().fetches.chain_stubs.insert(PathBuf::from(format!("old-{i}")), String::new());
+    }
+    for hit in returned_choices(&mut h, &file, "open(\"x\")").to_vec() {
+        h.state_mut().open_file(&hit.path, Some(hit.offset));
+        steps(&mut h, 2);
+        assert_eq!(tab(&h).path, hit.path);
+        assert!(tab(&h).text[tab(&h).cursor..].starts_with("open("));
+    }
+}
+
+#[test]
+fn e2e_r4_returned_java_simple_name_can_be_inherited() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; import other.Address; public class Factory extends Base { public Address make() { return new Address(); } }"),
+        ("demo/lib/Base.java", "package demo.lib; public class Base { public static class Address { public void open() {} } }"),
+        ("other/Address.java", "package other; public class Address { public void open() {} }"),
+    ];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.Base.Address\nfun Address.open() = Unit\nfun use(factory: Factory) = factory.make().open()\n";
+    returned_project_open(maven_fixture("r4inheritedtype", &java, Some(&java), kt));
+}
+
+#[test]
+fn e2e_r4_returned_member_lists_kotlin_overloads() {
+    for (name, binary, members, call, needle) in [
+        ("r4typeargs", "public void open() {} public <T> void open(int marker) {}", "fun open() {}\n    fun <T> open(marker: Int = 0) {}",
+            "fun use(factory: Factory) = factory.make().open<String>()", "open<String>"),
+        ("r4shadowtype", "public void open(String s) {} public void open(Object s) {}", "fun open(s: String) {}\n    fun open(s: Any?) {}",
+            "fun <String> use(factory: Factory, value: String) = factory.make().open(value)", "open(value)"),
+    ] {
+        let binary = format!("package demo.lib; public class Address {{ {binary} }}");
+        let java = [DEMO_FACTORY, ("demo/lib/Address.java", binary.as_str())];
+        let address = format!("package demo.lib\nclass Address {{\n    {members}\n}}");
+        let sources = [java[0], ("demo/lib/Address.kt", &address)];
+        let kt = format!("package demo.app\nimport demo.lib.Factory\n{call}\n");
+        let (_f, file, mut h) = returned_harness(maven_fixture(name, &java, Some(&sources), &kt));
+        let hits = returned_choices(&mut h, &file, needle);
+        for (offset, _) in address.match_indices("open(") {
+            assert!(hits.iter().any(|hit| hit.path.to_string_lossy().ends_with("!/demo/lib/Address.kt")
+                && hit.offset == offset));
+        }
+    }
+}
+
+#[test]
+fn e2e_r4_builtin_member_blocks_the_extension_origin() {
+    let java = [
+        DEMO_OPEN,
+        ("demo/lib/ToolsKt.java", "package demo.lib; public class ToolsKt { public static Address compareTo(String a, String b) { return null; } }"),
+    ];
+    let sources = [java[0], ("demo/lib/Tools.kt", "package demo.lib\nfun String.compareTo(other: String): demo.lib.Address = TODO()\n")];
+    let kt = "package demo.app\nimport demo.lib.compareTo\nfun Int.open() = Unit\nfun use() = \"x\".compareTo(\"y\").open()\n";
+    returned_project_open(maven_fixture("r4builtin", &java, Some(&sources), kt));
+}
+
+#[test]
+fn e2e_r4_returned_imported_factory_alias_keeps_the_earlier_answer() {
+    let java = [
+        ("demo/lib/ToolsKt.java", "package demo.lib; public class ToolsKt { public static Address makeAddress() { return null; } }"),
+        DEMO_OPEN,
+    ];
+    let sources = [java[1], ("demo/lib/Tools.kt", "package demo.lib\nfun makeAddress(): demo.lib.Address = Address()\n")];
+    let kt = "package demo.app\nimport demo.lib.makeAddress as make\nimport demo.lib.Address\nfun Address.open() = Unit\nfun use() = make().open()\n";
+    returned_project_open(maven_fixture("r4factoryalias", &java, Some(&sources), kt));
+}
+
+#[test]
+fn e2e_r4_returned_factory_overloads_keep_the_earlier_answer() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Address make(String s) { return null; } public demo.lib.Other make(boolean b) { return null; } }"),
+        DEMO_OPEN,
+        ("demo/lib/Other.java", "package demo.lib; public class Other { public void open() {} }"),
+    ];
+    let sources = [java[1], java[2], ("demo/lib/Factory.kt", "package demo.lib\nclass Factory {\n    fun make(s: String): demo.lib.Address = TODO()\n    fun make(b: Boolean): demo.lib.Other = TODO()\n}\n")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.Address\nfun Address.open() = Unit\nfun use(factory: Factory) = factory.make(\"x\").open()\n";
+    returned_project_open(maven_fixture("r4factoryoverloads", &java, Some(&sources), kt));
+}
+
+#[test]
+fn e2e_r5_returned_member_keeps_the_project_extension() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(int port) {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.Address\nfun Address.open() = Unit\nfun use(factory: Factory) = factory.make().open()\n";
+    let fixture = maven_fixture("r5projectext", &java, Some(&java), kt).unwrap();
+    std::fs::write(fixture.1.with_file_name("Other.kt"),
+        "package demo.other\nimport demo.lib.Address\nfun Address.open() = Unit\n").unwrap();
+    returned_project_open(Some(fixture));
+}
+
+#[test]
+fn e2e_r5_returned_binary_field_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public int code; public int code() { return 0; } }")];
+    for sources in [None, Some(java.as_slice())] {
+        r5_java_fallback("r5field", &java, sources, "int n = factory.make().code;", "code;");
+    }
+}
+
+#[test]
+fn e2e_r5_returned_java_method_type_parameter_skips_comments() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; import other.Address; public class Factory { public </* note */ Address> Address make(Address a) { return a; } }"),
+        ("real/Address.java", "package real; public class Address { public void open() {} }"),
+        ("other/Address.java", "package other; public class Address { public void open() {} }"),
+    ];
+    r5_java_fallback("r5generic", &java, Some(&java), "factory.make(new real.Address()).open();", "open();");
+    let sources = [("demo/lib/Factory.kt", "package demo.lib\nimport other.Address\nclass Factory { fun </* note */ Address> make(value: Address): Address = value }"), java[1], java[2]];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport real.Address\nfun use(factory: Factory, realAddress: Address) = factory.make(realAddress).open()\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r7generic", &java, Some(&sources), kt));
+    r5_stays_at_use(&mut h, &file, "open()");
+}
+
+fn r5_java_fallback(name: &str, java: &[(&str, &str)], sources: Option<&[(&str, &str)]>, call: &str, needle: &str) {
+    let source = format!("package demo.app;\nimport demo.lib.Factory;\nclass Use {{ void use(Factory factory) {{ {call} }} }}");
+    let (_f, file, mut h) = returned_java_harness(name, java, sources, &source);
+    r5_stays_at_use(&mut h, &file, needle);
+}
+
+fn returned_java_harness(name: &str, java: &[(&str, &str)], sources: Option<&[(&str, &str)]>, source: &str) -> (Fixture, PathBuf, Harness<'static, App>) {
+    let fixture = maven_fixture(name, java, sources, "").unwrap();
+    let file = fixture.1.with_file_name("Use.java");
+    std::fs::write(&file, source).unwrap();
+    let (f, _, h) = returned_harness(Some(fixture));
+    (f, file, h)
+}
+
+fn r5_stays_at_use(h: &mut Harness<'static, App>, file: &Path, needle: &str) {
+    goto_at(h, file, needle, 1);
+    wait(h, "the lookup to finish", |a| a.fetches.started == a.fetches.ended.len() && !a.lib_reading());
+    let t = tab(h);
+    assert_eq!(t.path, file);
+    assert_eq!(t.cursor, t.text.find(needle).unwrap() + 1);
+    assert!(h.state().search.is_none());
+}
+
+#[test]
+fn e2e_r5_returned_ambiguous_supertype_cannot_use_package_default() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Outer.Address make() { return null; } }"),
+        ("demo/lib/Base.java", "package demo.lib; public class Base { public void open() {} }"),
+        ("demo/lib/Outer.java", "package demo.lib; public class Outer { public static class Base { public void open() {} } public static class Address extends Base {} }"),
+    ];
+    let sources = [java[0], ("demo/lib/Outer.kt", "package demo.lib\nopen class Base { fun open() {} }\nclass Outer {\n    open class Base { fun open() {} }\n    class Address : Base() {}\n}\n")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open()\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r5ambigsupers", &java, Some(&sources), kt));
+    r5_stays_at_use(&mut h, &file, "open()");
+}
+
+#[test]
+fn e2e_r5_unqualified_origin_keeps_the_implicit_receiver_answer() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Real make() { return null; } }"),
+        ("demo/lib/Real.java", "package demo.lib; public class Real { public void open() {} }"),
+        ("decoy/Decoy.java", "package decoy; public class Decoy { public void open() {} }"),
+        ("decoy/ToolsKt.java", "package decoy; public class ToolsKt { public static Decoy make() { return null; } }"),
+    ];
+    let sources = [java[0], java[1], java[2], ("decoy/Tools.kt", "package decoy\nfun make(): decoy.Decoy = Decoy()\n")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport decoy.make\nfun use(factory: Factory) = with(factory) { make().open() }\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r5implicit", &java, Some(&sources), kt));
+    r5_stays_at_use(&mut h, &file, "open()");
+}
+
+#[test]
+fn e2e_r5_ordinary_stub_reuses_its_text_after_a_retry() {
+    let (f, _sdk, file) = sdk_fixture("r5stubretry", false).unwrap();
+    std::fs::write(&file, "package demo.app\nimport android.content.Context\nfun use(ctx: Context) = ctx.getString(1)\n").unwrap();
+    let tool = f.config.join("sdkmanager");
+    let fail = |error| std::fs::write(&tool, format!("#!/bin/sh\necho '{error}' >&2\nexit 1\n")).unwrap();
+    fail("offline");
+    std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+    unsafe { std::env::set_var("DROID_LITE_SDKMANAGER", &tool) };
+    let mut h = f.harness();
+    goto_at(&mut h, &file, "getString(1)", 1);
+    wait(&mut h, "offline stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Context.java (no source)"));
+    let (path, original) = (tab(&h).path.clone(), tab(&h).text.clone());
+    assert!(original.contains("getString(int p0)") && original.contains("offline"));
+    let longer = "offline and the SDK repository is still unreachable";
+    fail(longer);
+    for (_, at) in h.state_mut().fetches.ended.values_mut() {
+        *at -= Duration::from_secs(601);
+    }
+    goto_at(&mut h, &file, "getString(1)", 1);
+    wait(&mut h, "retried stub", |a| a.tabs[a.active].path == path);
+    assert_eq!(h.state().fetches.started, 2);
+    assert!(h.state().status.contains("still unreachable"));
+    assert_eq!(tab(&h).text, original);
+    let retry_at = original.find("getString(int p0)").unwrap() + longer.len() - "offline".len();
+    assert_eq!(tab(&h).cursor, retry_at.min(original.len()));
+}
+
+#[test]
+fn e2e_r5_returned_omitted_default_argument_keeps_the_earlier_answer() {
+    let java = [("demo/lib/Factory.java", "package demo.lib; public class Factory { public Address make(int port) { return null; } }"), DEMO_OPEN];
+    let sources = [("demo/lib/Factory.kt", "package demo.lib\nclass Factory { fun make(port: Int = 80): demo.lib.Address = TODO() }\n"), java[1]];
+    let kt = "package demo.app\nimport demo.lib.Factory\nclass Project { fun open() = Unit }\nfun use(factory: Factory) = factory.make().open()\n";
+    returned_project_open(maven_fixture("r5default", &java, Some(&sources), kt));
+}
+
+#[test]
+fn e2e_r6_intermediate_extension_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY, DEMO_WRONG, DEMO_RIGHT,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public demo.lib.Wrong step(int n) { return null; } }"),
+        ("demo/ext/ToolsKt.java", "package demo.ext; public class ToolsKt { public static demo.lib.Right step(demo.lib.Address a, String s) { return null; } public static String toString(demo.lib.Address a) { return null; } }")];
+    let sources = [java[0], java[1], java[2], java[3],
+        ("demo/ext/Tools.kt", "package demo.ext\nimport demo.lib.Address\nfun Address.step(s: String): demo.lib.Right = TODO()\nfun Address.toString() = \"extension\"\n")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.ext.step\nimport demo.ext.toString\nfun use(factory: Factory) = factory.make().step(\"x\").open()\nfun root(factory: Factory) = factory.make().toString()\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r6step", &java, Some(&sources), kt));
+    r5_stays_at_use(&mut h, &file, "open()");
+    r5_stays_at_use(&mut h, &file, "toString()");
+}
+
+#[test]
+fn e2e_r6_inherited_extension_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(int n) {} }")];
+    for (name, usage, scope, needle, target) in [
+        ("r6host", "class Use : Host() { fun use(factory: Factory) = factory.make().open() }",
+            "open class Host { fun Address.open() {} }", "open()", "open() {}"),
+        ("r7lambda", "fun use(factory: Factory) = with(Scope()) { factory.make().open(\"x\") }",
+            "class Scope { fun Address.open(s: String) {} }", "open(\"x\")", "open(s: String)"),
+    ] {
+        let kt = format!("package demo.app\nimport demo.lib.Factory\n{usage}\n");
+        let fixture = maven_fixture(name, &java, Some(&java), &kt).unwrap();
+        let scope_file = fixture.1.with_file_name("Scope.kt");
+        std::fs::write(&scope_file, format!("package demo.app\nimport demo.lib.Address\n{scope}\n")).unwrap();
+        let (_f, file, mut h) = returned_harness(Some(fixture));
+        goto_at(&mut h, &file, needle, 1);
+        wait(&mut h, "project extension", |a| {
+            let t = &a.tabs[a.active];
+            t.path == scope_file && t.text[t.cursor..].starts_with(target)
+        });
+    }
+}
+
+#[test]
+fn e2e_r6_qualified_head_can_be_a_java_field() {
+    let java = [
+        ("demo/Factory.java", "package demo; public class Factory { public static demo.lib.Wrong make() { return null; } }"),
+        ("demo/lib/Holder.java", "package demo.lib; public class Holder { public RealFactory Factory; }"),
+        ("demo/lib/RealFactory.java", "package demo.lib; public class RealFactory { public demo.lib.Right make() { return null; } }"),
+        DEMO_WRONG, DEMO_RIGHT];
+    let (_f, file, mut h) = returned_java_harness("r6head", &java, Some(&java),
+        "package demo.app;\nimport demo.lib.Holder;\nclass Use { Holder demo; void use() { demo.Factory.make().open(); } }");
+    r5_stays_at_use(&mut h, &file, "open();");
+}
+
+#[test]
+fn e2e_r6_java_dotted_return_head_can_be_inherited() {
+    for (name, head, tail, body, decoy) in [
+        ("r6lowercase", "domain", "Address", "extends Base", ("domain/Address.java", "package domain; public class Address { public void open() {} }")),
+        ("r5dotted", "Outer", "Inner", "extends Base", ("other/Outer.java", "package other; public class Outer { public static class Inner { public void open() {} } }")),
+        ("r7samepackage", "domain", "Address", "", ("domain/Address.java", "package domain; public class Address { public void open() {} }")),
+    ] {
+        let import = if head == "Outer" { "import other.Outer;" } else { "" };
+        let factory = format!("package demo.lib; {import} public class Factory {body} {{ public {head}.{tail} make() {{ return null; }} }}");
+        let nested = format!("public static class {tail} {{ public void open() {{}} }}");
+        let base = format!("package demo.lib; public class Base {{ public static class {head} {{ {nested} }} }}");
+        let sibling = format!("package demo.lib; public class domain {{ {nested} }}");
+        let declaring_head = if body.is_empty() { ("demo/lib/domain.java", sibling.as_str()) }
+            else { ("demo/lib/Base.java", base.as_str()) };
+        let java = [("demo/lib/Factory.java", factory.as_str()), declaring_head, decoy];
+        r5_java_fallback(name, &java, Some(&java), "factory.make().open();", "open();");
+    }
+}
+
+#[test]
+fn e2e_r7_returned_smart_cast_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY, DEMO_OPEN,
+        ("demo/lib/SpecialFactory.java", "package demo.lib; public class SpecialFactory extends Factory { public SpecialAddress make() { return null; } }"),
+        ("demo/lib/SpecialAddress.java", "package demo.lib; public class SpecialAddress extends Address { public void open() {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.SpecialFactory\nimport kotlin.contracts.*\n@OptIn(ExperimentalContracts::class)\nfun isSpecial(f: Factory): Boolean {\n    contract { returns(true) implies (f is SpecialFactory) }\n    return f is SpecialFactory\n}\nfun direct(factory: Factory) { if (factory is SpecialFactory) factory.make().open() /* direct */ }\nfun use(factory: Factory) { if (isSpecial(factory)) factory.make().open() /* predicate */ }\nfun guard(factory: Factory) {\n    if (!isSpecial(factory)) return\n    factory.make().open() /* guard */\n}\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r7smartcast", &java, Some(&java), kt));
+    for site in ["open() /* direct */", "open() /* predicate */", "open() /* guard */"] {
+        r5_stays_at_use(&mut h, &file, site);
+    }
+}
+
+#[test]
+fn e2e_r8_returned_java_members_keep_the_earlier_answer() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Address make() { return null; } public static demo.lib.Plain makeAddress() { return null; } public demo.lib.Plain plain() { return null; } public static class ModeFactory { public demo.lib.Mode make() { return null; } } }"),
+        ("demo/lib/Mode.java", "package demo.lib; public enum Mode { ON; public int ordinal(int ignored) { return 0; } }"),
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public String open() { return \"\"; } public void open(boolean flag) {} }"),
+        ("demo/lib/Plain.java", "package demo.lib; public class Plain { public void resolve(String link) {} }")];
+    let sources = [java[0], java[1],
+        ("demo/lib/Address.kt", "package demo.lib\nclass Address {\n    @get:JvmName(\"open\") val label: String = \"\"\n    fun open(flag: Boolean) {}\n}\n"), java[3]];
+    let (_f, file, mut h) = returned_java_harness("r8javamembers", &java, Some(&sources),
+        "package demo.app;\nimport demo.lib.Factory;\nimport demo.lib.Factory.ModeFactory;\nclass Use {\nvoid useMode(ModeFactory factory) { factory.make().ordinal(); }\nvoid use(Factory factory) {\n    factory.make().open();\n    factory.make().open(true);\n    factory.plain().resolve();\n    demo.lib.Factory.makeAddress().resolve(\"x\");\n} }");
+    for call in ["ordinal();", "open();", "open(true);", "resolve();", "resolve(\"x\");"] {
+        r5_stays_at_use(&mut h, &file, call);
+    }
+}
+
+#[test]
+fn e2e_r7_returned_property_opens_the_java_getter() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public String getLabel() { return null; } public String label() { return null; } }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().label\n";
+    for sources in [Some(java.as_slice()), None] {
+        let (_f, file, mut h) = returned_harness(maven_fixture("r7getter", &java, sources, kt));
+        goto_at(&mut h, &file, "label", 1);
+        wait(&mut h, "Address", |a| a.tabs[a.active].path != file);
+        assert!(tab(&h).text[tab(&h).cursor..].starts_with("getLabel()"));
+    }
+}
+
+#[test]
+fn e2e_r6_binary_overloads_are_listed() {
+    for (name, overload, signature) in [
+        ("r6package", "void open(String x) {}", "open(String p0)"),
+        ("r4varargs", "public void open(String... xs) {}", "open(String[] p0)"),
+    ] {
+        let address = format!("package demo.lib; public class Address {{ public void open(Object x) {{}} {overload} }}");
+        let java = [DEMO_FACTORY, ("demo/lib/Address.java", &address)];
+        let (_f, file, mut h) = returned_java_harness(name, &java, None,
+            "package demo.lib;\nimport demo.lib.Factory;\nclass Use { void use(Factory factory) { factory.make().open(\"x\"); } }");
+        let hits = returned_choices(&mut h, &file, "open(\"x\")").to_vec();
+        for signature in ["open(Object p0)", signature] {
+            assert!(hits.iter().any(|hit|
+                hit.path.to_string_lossy().ends_with("Address.java (return chain)")
+                    && h.state().fetches.chain_stubs[&hit.path][hit.offset..].starts_with(signature)));
+        }
+    }
+}
+
+#[test]
+fn e2e_r6_ordinary_and_chain_jumps_use_the_open_stub_offsets() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { void helper() {} public void open() {} }")];
+    let kt = "package demo.app\nimport demo.lib.Address\nimport demo.lib.Factory\nfun use(address: Address, factory: Factory) {\n    factory.make().open()\n    address.open()\n}\n";
+    let chain = "open()\n    address";
+    let ordinary = "open()\n}";
+    for (cached, calls) in [
+        (None, [chain, ordinary]),
+        (None, [ordinary, chain]),
+        (Some(&java[..1]), [ordinary, chain]),
+    ] {
+        let (_f, file, mut h) = returned_harness(maven_fixture_with("r6stub", &java, None, kt, false, cached));
+        for needle in calls {
+            let suffix = if needle == chain { "Address.java (return chain)" } else { "Address.java (no source)" };
+            goto_at(&mut h, &file, needle, 1);
+            wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with(suffix));
+            assert!(tab(&h).text[tab(&h).cursor..].starts_with("open()"));
+            assert_eq!(tab(&h).text.contains("helper()"), needle == chain);
+        }
+        assert_eq!(h.state().tabs.iter().filter(|t| t.path.to_string_lossy().contains("!/demo/lib/Address.java (")).count(), 2);
+    }
+}
+
+#[test]
+fn e2e_r9_returned_supertype_keeps_the_whole_qualified_name() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address extends Outer . Actual {}"),
+        ("demo/lib/Outer.java", "package demo.lib; public class Outer { public void open() {} public static class Actual { public void open() {} } }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open()\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r9super", &java, Some(&java), kt));
+    goto_at(&mut h, &file, "open()", 1);
+    wait(&mut h, "inherited member", |a| a.tabs[a.active].path != file);
+    assert!(tab(&h).path.to_string_lossy().ends_with("!/demo/lib/Outer.java"));
+    assert_eq!(tab(&h).cursor, java[2].1.rfind("open()").unwrap());
+}
+
+#[test]
+fn e2e_r9_returned_incomplete_member_scan_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface Mark {} public class Address { public String @Mark [] open(String s) { return null; } public int open(Object o) { return 0; } }")];
+    let cached = [java[0], (java[1].0, "package demo.lib; public class Address { public int open(Object o) { return 0; } }")];
+    for sources in [&java, &cached] {
+        r5_java_fallback("r9missedoverload", &java, Some(sources), "factory.make().open(\"x\");", "open(\"x\");");
+    }
+}
+
+#[test]
+fn e2e_r9_returned_inherited_callable_property_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Base.java", "package demo.lib; public class Base { public Runnable getDispatch() { return null; } }"),
+        ("demo/lib/Address.java", "package demo.lib; public class Address extends Base { public void dispatch(String s) {} }")];
+    let sources = [java[0],
+        ("demo/lib/Base.kt", "package demo.lib\nopen class Base { val dispatch: (Int) -> Unit = {} }"),
+        ("demo/lib/Address.kt", "package demo.lib\nclass Address : Base() { fun dispatch(s: String) {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().dispatch(1)\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r9callable", &java, Some(&sources), kt));
+    r5_stays_at_use(&mut h, &file, "dispatch(1)");
+}
+
+#[test]
+fn e2e_r9_returned_custom_facade_keeps_the_earlier_answer() {
+    let star = "package demo.app\nimport ext.*";
+    for (annotation, package, arg) in [("@kotlin.Metadata(k=2)", star, "1"),
+        ("@kotlin.Metadata(k=5)", "package ext", "1"), ("", star, "1"),
+        ("@kotlin.Metadata(k=1)", star, "\"x\"")]
+    {
+        let extra = format!("package ext; {annotation} public class Extra {{ public static void open(demo.lib.Address a, int n) {{}} }}");
+        let java = [DEMO_FACTORY,
+            ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(String s) {} }"),
+            ("ext/Extra.java", extra.as_str()),
+            ("kotlin/Metadata.java", "package kotlin; public @interface Metadata { int k() default 1; }")];
+        let kt = format!("{package}\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open({arg})\n");
+        let (_f, file, mut h) = returned_harness(maven_fixture("r9facade", &java, None, &kt));
+        if arg == "1" {
+            r5_stays_at_use(&mut h, &file, "open(1)");
+        } else {
+            goto_at(&mut h, &file, "open(\"x\")", 1);
+            wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
+            assert!(tab(&h).text[tab(&h).cursor..].starts_with("open(String p0)"));
+        }
+    }
+}
+
+#[test]
+fn e2e_r9_goto_project_member_is_synchronous_before_the_file_pass() {
+    let f = Fixture::create("r9synchronous", false);
+    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&file, "class A { fun ping() {} }\nfun use(a: A) { a.ping() }\n").unwrap();
+    let mut h = f.harness();
+    open(&mut h, &file);
+    wait(&mut h, "indexed", |a| a.index.read().definitions("ping", &file).len() == 1);
+    place_cursor(&mut h, "a.ping()", 2);
+    let a = h.state_mut();
+    a.tabs[a.active].rev = new_rev();
+    a.goto_definition();
+    assert!(a.goto_pending.is_none());
+    assert_eq!(a.tabs[a.active].goto, a.tabs[a.active].text.find("ping() {}"));
+    place_cursor(&mut h, "class A", 0);
+    steps(&mut h, 3);
+    assert_eq!(tab(&h).cursor, 0);
+}
+
+#[test]
+fn e2e_r9_returned_static_factory_keeps_the_earlier_answer() {
+    let java = [("demo/lib/Factory.java", "package demo.lib; public class Factory { public static demo.lib.Address make() { return null; } }"), DEMO_OPEN];
+    r5_java_fallback("r9statictype", &java, Some(&java), "Factory.make().open();", "open();");
+}
+
+#[test]
+fn e2e_r10_imported_value_shadows_the_package_head() {
+    let java = [DEMO_RIGHT, DEMO_WRONG,
+        ("tools/ToolsKt.java", "package tools; public class ToolsKt { public static demo.lib.Wrong make() { return null; } }"),
+        ("settings/SettingsKt.java", "package settings; public class SettingsKt { public static Tools getTools() { return null; } }"),
+        ("settings/Tools.java", "package settings; public class Tools { public demo.lib.Right make() { return null; } }")];
+    let sources = [java[0], java[1],
+        ("tools/Tools.kt", "package tools\nfun make(): demo.lib.Wrong = TODO()"),
+        ("settings/Settings.kt", "package settings\nobject Tools { fun make(): demo.lib.Right = TODO() }\nval tools = Tools")];
+    for import in ["settings.tools", "settings.*"] {
+        let kt = format!("package demo.app\nimport {import}\nfun use() = tools.make().open()");
+        let (f, file) = two_lib_fixture_with_sources("r10head", &java, &sources, &["settings/", "demo/lib/Right"], &kt).unwrap();
+        let mut h = f.harness();
+        wait(&mut h, "both libraries", |a| a.libs.artifacts == 2);
+        r5_stays_at_use(&mut h, &file, "open()");
+    }
+}
+
+#[test]
+fn e2e_r10_binary_extension_uses_the_kotlin_name() {
+    // Package metadata for an extension named open, compiled under the JVM name openInt.
+    let metadata = ("kotlin/Metadata.java", "package kotlin; public @interface Metadata { int k(); String[] d1(); String[] d2(); }");
+    let facade = ("ext/ToolsKt.java", r#"package ext; @kotlin.Metadata(k=2, d1={"\000\002\012\000\032\011\020\000\052\000\242\006\002\010\001"}, d2={"open", "openInt"}) public class ToolsKt { public static void openInt(demo.lib.Address a, int n) {} }"#);
+    let mut java = [DEMO_FACTORY, metadata, facade,
+        ("demo/lib/Base.java", "package demo.lib; public class Base {}"),
+        ("demo/lib/Address.java", "package demo.lib; public class Address extends Base { public void open(String s) {} }")];
+    let kt = "package demo.app\nimport ext.*\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open(1)";
+    for key in ["open", "?demo.lib.Base"] {
+        let (_f, file, mut h) = returned_harness(maven_fixture("r10metadata", &java, None, kt));
+        assert!(h.state().libs.competing_packages(key).any(|p| p == "ext"));
+        r5_stays_at_use(&mut h, &file, "open(1)");
+        java[2].1 = "package ext; public class ToolsKt { public static void openInt(demo.lib.Base a, int n) {} }";
+    }
+}
+
+#[test]
+fn e2e_r10_nested_supertype_keeps_the_earlier_answer() {
+    let java = [
+        ("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Outer.Child make() { return null; } }"),
+        ("demo/lib/Outer.java", "package demo.lib; import wrong.Base; public class Outer extends real.Host { public static class Child extends Base {} }"),
+        ("real/Host.java", "package real; public class Host { public static class Base { public void open(int n) {} } }"),
+        ("wrong/Base.java", "package wrong; public class Base { public void open(String s) {} }")];
+    r5_java_fallback("r10nested", &java, Some(&java), "factory.make().open(1);", "open(1);");
+}
+
+#[test]
+fn e2e_r10_parenthesized_refinement_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(String s) {} }"),
+        ("demo/lib/SpecialFactory.java", "package demo.lib; public class SpecialFactory extends Factory { public SpecialAddress make() { return null; } }"),
+        ("demo/lib/SpecialAddress.java", "package demo.lib; public class SpecialAddress extends Address { public void open(int n) {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.SpecialFactory\nfun use(factory: Factory) = when { (factory) is SpecialFactory -> factory.make().open(1); else -> Unit }";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r10refine", &java, Some(&java), kt));
+    r5_stays_at_use(&mut h, &file, "open(1)");
+}
+
+#[test]
+fn e2e_r10_stale_source_return_keeps_the_earlier_answer() {
+    let java = [("demo/lib/Factory.java", "package demo.lib; public class Factory { public demo.lib.Right make() { return null; } }"), DEMO_RIGHT, DEMO_WRONG];
+    let sources = [(java[0].0, "package demo.lib; public class Factory { public demo.lib.Wrong make() { return null; } }"), java[1], java[2]];
+    r5_java_fallback("r10stale", &java, Some(&sources), "factory.make().open();", "open();");
+}
+
+#[test]
+fn e2e_r10_pending_index_edit_waits_for_the_worker() {
+    let f = Fixture::create("r10queued", false);
+    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    let types = file.with_file_name("Types.kt");
+    std::fs::write(&file, "class Other { fun ping() {} }\nfun use(a: NewA) { a.ping() }").unwrap();
+    std::fs::write(&types, "class OldA { fun ping() {} }").unwrap();
+    let mut h = f.harness();
+    open(&mut h, &types);
+    open(&mut h, &file);
+    place_cursor(&mut h, "a.ping()", 2);
+    let index = h.state().index.clone();
+    let reader = index.read();
+    let a = h.state_mut();
+    let edited = a.tabs.iter_mut().find(|t| t.path == types).unwrap();
+    edited.text = edited.text.replace("OldA", "NewA");
+    edited.mark_edited();
+    a.tabs[a.active].rev = new_rev();
+    a.goto_definition();
+    assert!(a.goto_pending.is_some());
+    drop(reader);
+    wait(&mut h, "renamed type's member", |a| a.tabs[a.active].path == types);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("ping() {}"));
+}
+
+#[test]
+fn e2e_r10_ordinary_jump_keeps_type_annotation_parser_behavior() {
+    let java = [
+        ("demo/lib/Mark.java", "package demo.lib; import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @Retention(RetentionPolicy.RUNTIME) public @interface Mark {}"),
+        ("demo/lib/Api.java", "package demo.lib; public class Api { public @Mark String label() { return null; } }")];
+    let kt = "package demo.app\nimport demo.lib.Api\nfun use(api: Api) = api.label()";
+    let (f, file, mut h) = returned_harness(maven_fixture("r10annotation", &java, None, kt));
+    let jar = f.config.join("gradle-home/caches/modules-2/files-2.1/demo.lib/geo/1.0/aaa/geo-1.0.jar");
+    let bytes = crate::libsrc::class_bytes(&jar, "demo/lib/Api.class").unwrap();
+    assert!(crate::classfile::parse(&bytes).is_none());
+    assert!(crate::classfile::parse_chain(&bytes).is_some());
+    assert_eq!(h.state().libs.named("Api").count(), 0);
+    r5_stays_at_use(&mut h, &file, "label()");
+}
+
+#[test]
+fn e2e_r10_unqualified_origin_and_property_receiver_keep_the_earlier_answer() {
+    let java = [DEMO_FACTORY,
+        ("demo/lib/Address.java", "package demo.lib; public class Address { public void open() {} public int getPort() { return 0; } }"),
+        ("demo/lib/ToolsKt.java", "package demo.lib; public class ToolsKt { public static Address makeAddress() { return null; } }")];
+    let sources = [java[0], java[1], ("demo/lib/Tools.kt", "package demo.lib\nfun makeAddress(): demo.lib.Address = TODO()")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nimport demo.lib.makeAddress\nfun first() = makeAddress().open()\nfun second(factory: Factory) = factory.make().port.toString()";
+    let (_f, file, mut h) = returned_harness(maven_fixture("r10minor", &java, Some(&sources), kt));
+    for needle in ["open()", "port.toString()"] {
+        r5_stays_at_use(&mut h, &file, needle);
     }
 }

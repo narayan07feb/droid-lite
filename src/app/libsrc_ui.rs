@@ -52,6 +52,7 @@ pub(super) struct Fetches {
     pub usages_again: Option<(LibCall, String, PathBuf)>,
     /// The stubs shown (their paths name no file): Back, Recent files open them again.
     pub stubs: HashMap<PathBuf, String>,
+    pub(super) chain_stubs: HashMap<PathBuf, String>,
     /// Find usages' searches: a newer one makes an older one stop.
     pub usages_gen: Arc<AtomicU64>,
     /// The project's compile SDK, read once per project root (on a worker).
@@ -61,6 +62,10 @@ pub(super) struct Fetches {
 }
 
 impl Fetches {
+    pub(super) fn stub_text(&self, path: &Path) -> Option<String> {
+        self.stubs.get(path).or_else(|| self.chain_stubs.get(path)).cloned()
+    }
+
     /// Drops a jump still waiting for a download or a lookup (the user went elsewhere).
     /// The compile SDK is read from the build files again at the next lookup.
     pub(super) fn forget_compile_sdk(&mut self) {
@@ -142,6 +147,7 @@ enum Looked {
     Fetch(Fetch, Jump),
     /// No source can be had: a stub (its path, text and the member's offset) and why.
     Stub(PathBuf, String, Option<usize>, String),
+    Chain(Vec<ChainRead>),
     /// Not found: why, and the call with where it was asked (one with a fallback is looked up
     /// by name there).
     NotFound(String, Option<(LibCall, Option<Origin>)>),
@@ -174,6 +180,14 @@ pub(super) struct LookupBase {
     blocked: HashMap<String, Option<String>>,
 }
 
+/// Declarations read from one confirmed source or rendered class file.
+struct ChainRead {
+    path: PathBuf,
+    text: String,
+    members: Vec<libsrc::ChainMember>,
+    stub: bool,
+}
+
 /// One lookup, sent to the worker.
 struct Lookup {
     jump: Jump,
@@ -186,9 +200,9 @@ impl App {
     /// Go to declaration on a library member call ([`crate::resolve::Res::Lib`]).
     pub(super) fn goto_lib_call(&mut self, call: LibCall, at: usize) {
         let jump = Jump {
+            package: call.chain_package.clone().unwrap_or_else(|| self.active_package()),
             call,
             imports: self.active_imports(),
-            package: self.active_package(),
             downloads: 0,
             // the name's start, for the name search if the libraries have nothing
             from: self
@@ -428,6 +442,20 @@ impl App {
             Some(Looked::Fetch(fetch, jump)) => self.start_fetch(fetch, jump, true),
             Some(Looked::Found(hits)) => self.open_found(hits),
             Some(Looked::Stub(path, text, at, why)) => self.open_stub(path, text, at, why),
+            Some(Looked::Chain(reads)) => {
+                let stubs = &mut self.fetches.chain_stubs;
+                if stubs.len() + reads.iter().filter(|r| r.stub && !stubs.contains_key(&r.path)).count() > 50 {
+                    stubs.clear();
+                }
+                let mut hits = Vec::new();
+                for read in reads {
+                    hits.extend(read.members.iter().map(|m| (read.path.clone(), m.offset, line_at(&read.text, m.offset))));
+                    if read.stub {
+                        stubs.insert(read.path, read.text);
+                    }
+                }
+                self.open_found(hits);
+            }
             Some(Looked::NotFound(why, Some((c, Some((path, at, rev))))))
                 if c.fallback
                     && self
@@ -438,7 +466,12 @@ impl App {
                 // not a library member after all (a name of the project's or the standard
                 // library's): the name search, as before (not after an edit: `at` may be stale)
                 self.status = why;
-                self.goto_named(c.member, path, at);
+                if c.fallback_decls.is_empty() {
+                    self.goto_named(c.member, path, at);
+                } else {
+                    let defs = c.fallback_decls.iter().filter_map(|d| self.decl_hit(d)).collect();
+                    self.goto_defs(c.member, path, at, defs);
+                }
             }
             Some(Looked::NotFound(why, _)) => self.status = why,
             Some(Looked::Nothing) | None => {}
@@ -523,10 +556,9 @@ fn declares(info: &crate::classfile::ClassInfo, member: &str) -> bool {
         n.split_once('-')
             .is_some_and(|(base, _)| names.iter().any(|x| x == base))
     };
-    info.methods
-        .iter()
-        .any(|(n, _, _)| names.contains(n) || mangled(n))
-        || info.fields.iter().any(|f| f == member)
+    info.stub_methods()
+        .any(|(n, _, access)| access & 0x0005 != 0 && (names.contains(n) || mangled(n)))
+        || info.fields.iter().any(|(f, access)| f == member && access & 0x1000 == 0 && access & 0x0005 != 0)
 }
 
 /// How a library Find usages came out.
@@ -704,6 +736,9 @@ impl Lookup {
                     api
                 }
             };
+        }
+        if !self.fetch_only && self.jump.call.via.is_some() {
+            return self.run_chain();
         }
         if self.jump.call.builtin {
             // a Kotlin type: a standard library extension (its members have no source to read)
@@ -968,6 +1003,200 @@ impl Lookup {
         }
     }
 
+    fn run_chain(&self) -> Looked {
+        let call = &self.jump.call;
+        match self.chain_link(call, false) {
+            Ok(reads) if !reads.is_empty() && !matches!(reads.as_slice(), [r]
+                if matches!(r.members.as_slice(), [m] if !m.visible || m.arity != call.args.as_ref().map(Vec::len))) => return Looked::Chain(reads),
+            Err(fetch) => return Looked::Fetch(fetch, self.jump.clone()),
+            _ => {}
+        }
+        Looked::NotFound(
+            format!("`{}`: the library return chain is unresolved", call.member),
+            Some((LibCall { fallback: true, via: None, ..call.clone() }, self.jump.from.clone())),
+        )
+    }
+
+    fn chain_package_in_scope(&self, p: &str, call: &LibCall) -> bool {
+        p == self.jump.package || call.stars.iter().any(|star| star == p)
+            || matches!(p, "kotlin" | "kotlin.collections" | "kotlin.ranges" | "kotlin.sequences" |
+                "kotlin.text" | "kotlin.io" | "kotlin.comparisons" | "kotlin.annotation" | "java.lang")
+    }
+
+    fn chain_link(&self, call: &LibCall, intermediate: bool) -> Result<Vec<ChainRead>, Fetch> {
+        if call.fallback || matches!(call.member.as_str(),
+            "equals" | "hashCode" | "toString" | "getClass" | "javaClass" |
+            "clone" | "finalize" | "notify" | "notifyAll" | "wait")
+            || !call.java && (matches!(call.member.as_str(),
+                "to" | "let" | "also" | "apply" | "run" | "with" | "takeIf" | "takeUnless" | "use" |
+                "plus" | "minus" | "times" | "div" | "rem" | "contains" | "get" | "set" | "compareTo" |
+                "invoke" | "iterator" | "map" | "filter" | "fold" | "reduce" | "first" | "last" |
+                "isEmpty" | "isNotEmpty" | "count" | "joinToString" | "listOf" | "setOf" | "mapOf" |
+                "arrayOf" | "sequenceOf" | "require" | "check" | "requireNotNull" | "checkNotNull" |
+                "print" | "println" | "error" | "repeat" | "sorted" | "asSequence" | "toList" | "toSet")
+                || call.top_level.is_none() && self.base.libs.competing_packages(&call.member)
+                    .any(|p| self.chain_package_in_scope(p, call))
+                || self.base.libs.named(&call.member).any(|s| !s.kind.is_type()
+                    && self.chain_package_in_scope(&s.package, call)
+                    && call.top_level.as_ref().is_none_or(|q| s.qualified() != *q)))
+        {
+            return Ok(Vec::new());
+        }
+        if let Some(target) = &call.top_level {
+            return Ok(self.chain_function(call, target)?.into_iter().collect());
+        }
+        let receiver = if let Some(inner) = &call.via {
+            let reads = self.chain_link(inner, true)?;
+            let [ChainRead { members, .. }] = reads.as_slice() else { return Ok(Vec::new()) };
+            let [member] = members.as_slice() else { return Ok(Vec::new()) };
+            if member.arity != inner.args.as_ref().map(Vec::len) { return Ok(Vec::new()) }
+            member.returns.clone()
+        } else {
+            call.qualified.clone()
+        };
+        let mut queue: VecDeque<_> = receiver.into_iter().collect();
+        if !queue.is_empty() {
+            queue.push_back("java.lang.Object".into());
+        }
+        let mut seen = HashSet::new();
+        let mut reads = Vec::new();
+        while let Some(q) = queue.pop_front() {
+            if !seen.insert(q.clone()) {
+                continue;
+            }
+            if seen.len() > MAX_CLASSES {
+                return Ok(Vec::new());
+            }
+            if !call.java && self.base.libs.competing_packages(&format!("?{q}"))
+                .any(|p| self.chain_package_in_scope(p, call))
+            {
+                return Ok(Vec::new());
+            }
+            match q.as_str() {
+                "java.lang.Enum" | "kotlin.Enum" if libsrc::enum_member(&call.member) => return Ok(Vec::new()),
+                "java.lang.Object" | "kotlin.Any" | "java.lang.Record" | "java.lang.Enum" | "kotlin.Enum" => continue,
+                _ => {}
+            }
+            let Some(source) = self.chain_class(&q) else { return Ok(Vec::new()) };
+            let (read, supers) = match source {
+                Source::Text(path) => {
+                    let Some(text) = read_source(&path) else { return Ok(Vec::new()) };
+                    let Some(members) = libsrc::chain_members(&path, &text, Some(&q), call, &self.base.libs) else {
+                        return Ok(Vec::new());
+                    };
+                    let artifact = self.class_symbol(&q).map(|(s, _)| &*s.artifact);
+                    let Some((_, info)) = self.chain_binary(&q, artifact) else { return Ok(Vec::new()) };
+                    if call.args.is_some() && (info.methods.iter().filter(|(name, _, _)| name == &call.member).count() != members.len()
+                        || info.fields.iter().any(|(name, _)| name == &call.member)
+                        || intermediate && members.iter().any(|m| !m.matches_binary(&info, &call.member, false)))
+                    {
+                        return Ok(Vec::new());
+                    }
+                    (ChainRead { path, text, members, stub: false }, info.supers)
+                }
+                Source::Missing(fetch, _) => {
+                    if self.chain_can_fetch(&fetch) {
+                        return Err(fetch);
+                    }
+                    let artifact = self.class_symbol(&q).map(|(s, _)| &*s.artifact);
+                    let Some((archive, info)) = self.chain_binary(&q, artifact)
+                        .filter(|(_, c)| !c.kotlin && !c.generic)
+                    else { return Ok(Vec::new()) };
+                    if info.fields.iter().any(|(name, _)| *name == call.member) {
+                        return Ok(Vec::new());
+                    }
+                    let (text, members) = libsrc::chain_stub(&info, "Signatures from the class file, no source", call);
+                    let path = PathBuf::from(format!("{}!/{}.java (return chain)", archive.display(), q.replace('.', "/")));
+                    (ChainRead { path, text, members, stub: true }, info.supers)
+                }
+            };
+            if !read.members.is_empty() {
+                reads.push(read);
+            }
+            queue.extend(supers);
+        }
+        Ok(reads)
+    }
+
+    fn chain_class(&self, class: &str) -> Option<Source> {
+        let uncertain = outers(class).into_iter().find_map(|q| {
+            let mut candidates = self.base.libs.named(q.rsplit('.').next()?)
+                .filter(|s| s.kind.is_type() && s.qualified() == q);
+            let first = candidates.next()?;
+            Some(first.kind == crate::kotlin::Kind::TypeAlias || candidates.next().is_some() || self.base.libs.ambiguous(&q))
+        });
+        if uncertain == Some(true) { None } else { self.locate(class, false) }
+    }
+
+    fn chain_binary(&self, class: &str, artifact: Option<&str>) -> Option<(PathBuf, crate::classfile::ClassInfo)> {
+        let sdk = libsrc::is_platform(class).then(|| {
+            let sdk = self.base.sdk.as_ref()?;
+            let api = self.base.api?;
+            Some(sdk.join(format!("platforms/android-{api}/android.jar")))
+        }).flatten();
+        let entry = libsrc::class_entry(class);
+        let mut archives = sdk.iter().map(PathBuf::as_path)
+            .chain(artifact.into_iter().flat_map(|a| self.base.libs.archives(a)))
+            .filter(|p| libsrc::has_class(p, &entry));
+        let archive = archives.next()?;
+        if archives.next().is_some() { return None }
+        let info = crate::classfile::parse_chain(&libsrc::class_bytes(archive, &entry)?)?;
+        (info.name.replace(['/', '$'], ".") == class).then(|| (archive.to_path_buf(), info))
+    }
+
+    fn chain_can_fetch(&self, fetch: &Fetch) -> bool {
+        self.jump.downloads < MAX_JUMP_DOWNLOADS
+            && !self.base.blocked.contains_key(&fetch.key()) && !libsrc::already_there(fetch)
+    }
+
+    fn chain_function(&self, call: &LibCall, target: &str) -> Result<Option<ChainRead>, Fetch> {
+        let head = target.split('.').next().unwrap_or("");
+        if self.base.libs.named(head).any(|s| self.chain_package_in_scope(&s.package, call)) {
+            return Ok(None);
+        }
+        let mut candidates = self.base.libs.named(&call.member)
+            .filter(|s| !s.kind.is_type() && s.qualified() == target);
+        let Some(s) = candidates.next() else { return Ok(None) };
+        if candidates.next().is_some() || self.base.libs.ambiguous(target) {
+            return Ok(None);
+        }
+        let source = if s.archive.to_str().is_some_and(|p| p.ends_with("-sources.jar")) {
+            Some(s.archive.to_path_buf())
+        } else {
+            libsrc::cached_sources_jar(&s.artifact).filter(|p| p.is_file())
+        };
+        let Some(jar) = source else {
+            let fetch = Fetch::Maven { coords: s.artifact.to_string(), repos: self.repos() };
+            return if self.chain_can_fetch(&fetch) { Err(fetch) } else { Ok(None) };
+        };
+        let package = target.rsplit_once('.').map_or("", |(p, _)| p);
+        let mut hit = None;
+        let Some(entries) = libsrc::fun_entries(&jar, package, None) else { return Ok(None) };
+        for entry in entries {
+            let path = PathBuf::from(format!("{}!/{entry}", jar.display()));
+            let Some(text) = read_source(&path) else { return Ok(None) };
+            let Some(members) = libsrc::chain_members(&path, &text, None, call, &self.base.libs) else {
+                return Ok(None);
+            };
+            match members.len() {
+                0 => continue,
+                1 if hit.is_none() => {
+                    let Some(stem) = Path::new(&entry).file_stem().and_then(|s| s.to_str()) else { return Ok(None) };
+                    let facade = format!("{package}.{stem}Kt").trim_start_matches('.').to_string();
+                    if !self.chain_binary(&facade, Some(&s.artifact)).is_some_and(|(_, info)| {
+                        info.statics.iter().filter(|(n, _)| n == &call.member).count() == 1
+                            && members[0].matches_binary(&info, &call.member, true)
+                    }) {
+                        return Ok(None);
+                    }
+                    hit = Some(ChainRead { path, text, members, stub: false });
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(hit)
+    }
+
     /// The library's extension functions `fun Receiver.member` for one of `receivers`, read from
     /// the sources of the library functions of that name (the ones the file imports first);
     /// ranked by the arguments. A function whose library's sources are missing is downloaded.
@@ -1001,7 +1230,7 @@ impl Lookup {
                 None => libsrc::cached_sources_jar(&s.artifact)
                     .filter(|j| j.is_file())
                     .map(|jar| {
-                        libsrc::fun_entries(&jar, &s.package, &call.member)
+                        libsrc::fun_entries(&jar, &s.package, Some(&call.member)).unwrap_or_default()
                             .into_iter()
                             .map(|e| PathBuf::from(format!("{}!/{e}", jar.display())))
                             .collect()
@@ -1215,15 +1444,7 @@ impl Lookup {
             // not an SDK class (javax.inject, android.support…): maybe a library one
         }
         // the class, or for a nested class its outer class (whose file holds it)
-        let (s, outer) = outers(q).into_iter().find_map(|o| {
-            let simple = o.rsplit('.').next().unwrap_or(&o).to_string();
-            self.base
-                .libs
-                .named(&simple)
-                .find(|s| s.kind.is_type() && s.qualified() == o)
-                .cloned()
-                .map(|s| (s, o))
-        })?;
+        let (s, outer) = self.class_symbol(q)?;
         let entry = libsrc::class_entry(q);
         if guess && !libsrc::has_class(&s.archive, &entry) {
             return None;
@@ -1249,6 +1470,14 @@ impl Lookup {
             repos: self.repos(),
         };
         Some(Source::Missing(fetch, Some(stub)))
+    }
+
+    fn class_symbol(&self, q: &str) -> Option<(&crate::libs::LibSym, String)> {
+        outers(q).into_iter().find_map(|o| {
+            let s = self.base.libs.named(o.rsplit('.').next()?)
+                .find(|s| s.kind.is_type() && s.qualified() == o)?;
+            Some((s, o))
+        })
     }
 
     /// The class without source as a stub of its public and protected members, from its class
@@ -1337,6 +1566,10 @@ mod tests {
             kind: crate::classfile::ClassKind::Class,
             statics: Vec::new(),
             methods: vec![("setSize-0680j_4".into(), "(F)V".into(), 1)],
+            kotlin: false,
+            extension_names: None,
+            generic: false,
+            uncertain_returns: Vec::new(),
             fields: Vec::new(),
             supers: Vec::new(),
         };
