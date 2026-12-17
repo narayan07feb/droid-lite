@@ -11823,3 +11823,64 @@ fn e2e_returned_local_after_a_call_of_a_plain_project_member_name_still_jumps() 
     wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
     assert!(tab(&h).text[tab(&h).cursor..].starts_with("open()"), "{}", h.state().status);
 }
+
+/// A jump on `needle` that must not follow the library call: wherever it goes, not into the
+/// returned class's stub.
+fn returned_no_chain(name: &str, java: &[(&str, &str)], kt: &str, needle: &str) {
+    let (_f, file, mut h) = returned_harness(maven_fixture(name, java, None, kt));
+    goto_at(&mut h, &file, needle, 1);
+    wait(&mut h, "the lookup to finish", |a| a.fetches.started == a.fetches.ended.len() && !a.lib_reading());
+    steps(&mut h, 3);
+    assert!(!tab(&h).path.to_string_lossy().ends_with("(return chain)"), "{name}: {}", h.state().status);
+}
+
+fn returned_chain_jumps(name: &str, java: &[(&str, &str)], kt: &str, needle: &str) {
+    let (_f, file, mut h) = returned_harness(maven_fixture(name, java, None, kt));
+    goto_at(&mut h, &file, needle, 1);
+    wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
+}
+
+#[test]
+fn e2e_returned_inside_a_lambda_keeps_the_earlier_answer_but_a_block_still_jumps() {
+    let java = [DEMO_FACTORY, DEMO_OPEN];
+    let kt = |body: &str| format!("package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) {{\n    {body}\n}}\n");
+    // a lambda's receiver or `it` may give the member another meaning
+    returned_no_chain("rlambda", &java, &kt("listOf(1).forEach { factory.make().open() }"), "open()");
+    returned_chain_jumps("rifblock", &java, &kt("if (factory.hashCode() > 0) { factory.make().open() }"), "open()");
+}
+
+#[test]
+fn e2e_returned_in_a_class_with_a_supertype_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY, DEMO_OPEN];
+    let kt = |sup: &str| format!("package demo.app\nimport demo.lib.Factory\nclass User{sup} {{\n    fun use(factory: Factory) = factory.make().open()\n}}\n");
+    // an inherited member extension may be the one called
+    returned_no_chain("rsuper", &java, &kt(" : Runnable"), "open()");
+    returned_chain_jumps("rnosuper", &java, &kt(""), "open()");
+}
+
+#[test]
+fn e2e_returned_local_extension_function_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(String s) {} }")];
+    let kt = |ext: &str| format!("package demo.app\nimport demo.lib.Factory\nimport demo.lib.Address\nfun use(factory: Factory) {{\n{ext}    factory.make().open(1)\n}}\n");
+    returned_no_chain("rlocalext", &java, &kt("    fun Address.open(n: Int) {}\n"), "open(1)");
+    returned_chain_jumps("rnolocalext", &java, &kt(""), "open(1)");
+}
+
+#[test]
+fn e2e_returned_find_references_before_the_file_pass_keeps_the_resolver_answer() {
+    let java = [("demo/web/Address.java", ADDRESS_JAVA), ("demo/web/FactoriesKt.java", FACTORIES_JAVA)];
+    let sources = [("demo/web/Address.kt", ADDRESS_KT), ("demo/web/Factories.kt", FACTORIES_KT)];
+    let (_f, file, mut h) = returned_harness(maven_fixture("rrefsworker", &java, Some(&sources), ADDRESS_USE));
+    goto_at(&mut h, &file, "resolve(url)\n", 1);
+    wait(&mut h, "Address.kt", |a| a.tabs[a.active].path != file);
+    open(&mut h, &file);
+    place_cursor(&mut h, "resolve(url)\n", 1);
+    // a new revision: the worker answers this one name, as Find usages asks (no return chain)
+    let ctx = h.ctx.clone();
+    let a = h.state_mut();
+    a.tabs[a.active].rev = new_rev();
+    a.find_references(&ctx);
+    assert!(a.goto_pending.is_some());
+    wait(&mut h, "references", |a| a.goto_pending.is_none() && a.find_rx.is_none());
+    assert!(!h.state().found_title.contains("(library)"), "{}", h.state().found_title);
+}
