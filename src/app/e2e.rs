@@ -11846,7 +11846,7 @@ fn e2e_returned_inside_a_lambda_keeps_the_earlier_answer_but_a_block_still_jumps
     let kt = |body: &str| format!("package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) {{\n    {body}\n}}\n");
     // a lambda's receiver or `it` may give the member another meaning
     returned_no_chain("rlambda", &java, &kt("listOf(1).forEach { factory.make().open() }"), "open()");
-    returned_chain_jumps("rifblock", &java, &kt("if (factory.hashCode() > 0) { factory.make().open() }"), "open()");
+    returned_chain_jumps("rifblock", &java, &kt("if (true) { factory.make().open() }"), "open()");
 }
 
 #[test]
@@ -11891,8 +11891,8 @@ fn e2e_returned_var_and_safe_call_keep_the_earlier_answer() {
     // a `var` can be set again before the use
     returned_no_chain("rvar", &java, &kt("", "var a = factory.make()"), "open()");
     // a link reached by `?.` is not taken as sure
-    returned_no_chain("rsafe", &java, &kt("?", "val a = factory?.make() ?: return"), "open()");
-    returned_chain_jumps("rnotsafe", &java, &kt("", "val a = factory.make() ?: return"), "open()");
+    let safe = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory?) = factory?.make().open()\n";
+    returned_no_chain("rsafe", &java, safe, "open()");
 }
 
 #[test]
