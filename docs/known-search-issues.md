@@ -77,6 +77,10 @@ Android Studio scores a short name once and orders the items of that name by the
 inside the group (`processByNames`). Droid Lite scores each item of a qualified query (`ui.Main`)
 with its package, so two `Main` classes in other packages can be apart in the list, with a
 different name between them.
+The qualifier's gap and length also come before the nearer-first order: with `a/W.kt`
+(`package a.ui`) and an open `longer/W.kt` (`package longer.ui`), the query `ui.Widget` lists
+`a.ui.Widget` first, where Android Studio lists the open file's `longer.ui.Widget` first (proximity
+right after an exact match, `DefaultChooseByNameItemProvider`). Master does the same.
 
 ## 12. Go to: items of one name do not use the query's match on the qualified name
 
@@ -113,3 +117,11 @@ in one file and `class B { class Y { class Widget } }` in another. Android Studi
 `p.A.Z.Widget` first; Droid Lite lists `p.B.Y.Widget` first (`Y` before `Z`). A fix records every
 outer class in the scanner, from its brace stack; a guess from the names in the file fails on a
 class name used twice.
+
+## 15. Go to: a query of only `*` lists the first files by path
+
+A query of only stars (`*`, `**`) is empty once the stars are dropped, so `rank` takes the first
+items in path order with no score and no order of its own (`rank`'s empty-query return). Android
+Studio orders those items as any other equal-score items (by name, then nearer first). Repro: two
+`Widget` classes in `z/W.kt` (open) and `a/W.kt`; the query `*` lists `a/W.kt` first. Master does
+the same.
