@@ -845,6 +845,7 @@ pub(crate) mod tests {
                 ("demo/ui/qZ\u{e9}.java", "package demo.ui; public interface qZ\\u00e9 {}"),
                 ("demo/ui/WA\u{e9}.java", "package demo.ui; public interface WA\\u00e9 {}"),
                 ("demo/ui/YA\u{e9}.java", "package demo.ui; public interface YA\\u00e9 {}"),
+                ("demo/ui/R\u{e9}.java", "package demo.ui; public interface R\\u00e9 {}"),
                 ("demo/ui/Knob.java", "package demo.ui; public interface Knob {}"),
                 ("demo/ui/Card.java", "package demo.ui; public interface Card {}"),
             ],

@@ -2878,7 +2878,11 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     // `wZé` and `WAé` here, the library has `WAé` alone
     write("app/src/main/java/com/demo/ui/Wa.kt", "package com.demo.ui\n\nclass wZ\u{e9}\n");
     write("app/src/main/java/com/demo/ui/Wb.kt", "package com.demo.ui\n\nclass WA\u{e9}\n");
-    // `yZé` here, the library has `YAé`
+    // `yZé` here, the library has `YAé`; `Rı` here, the library has `Ré`
+    write("app/src/main/java/com/demo/ui/Ra.kt", "package com.demo.ui\n\nclass R\u{131}\n");
+    // `Knobs` here and a `Knob` of another package: worse matches of `ui.Knob` than the library's
+    write("app/src/main/java/com/demo/ui/Knobs.kt", "package com.demo.ui\n\nclass Knobs\n");
+    write("app/src/main/java/com/demo/ui/extra/Knob.kt", "package com.demo.ui.extra\n\nclass Knob\n");
     write("app/src/main/java/com/demo/ui/Ya.kt", "package com.demo.ui\n\nclass yZ\u{e9}\n");
     // a `Modifier` of another package
     let extra = "package com.demo.ui.extra\n\nclass Modifier\n";
@@ -3036,6 +3040,26 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     }
     assert_eq!(names(&h, &["yZ\u{e9}", "YA\u{e9}"]), ["yZ\u{e9}", "YA\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
+    // across the parts the names compare as Java's `compareToIgnoreCase`: `ı` as `i`, before `é`
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "R");
+    if !h.state().search.as_ref().unwrap().wide.on {
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    }
+    assert_eq!(names(&h, &["R\u{131}", "R\u{e9}"]), ["R\u{131}", "R\u{e9}"]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // a qualified query gives one name other scores in the parts: the list stays by score
+    for q in ["ui.Knob", "ui.Modifier"] {
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+        type_text(&mut h, q);
+        if !h.state().search.as_ref().unwrap().wide.on {
+            key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+        }
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().map(|x| (x.name.clone(), x.score, x.path.starts_with(&f.root))).collect();
+        assert!(v.windows(2).all(|w| w[0].1 >= w[1].1), "{q}: {v:?}");
+        key(&mut h, Modifiers::NONE, Key::Escape);
+    }
     // a library item in the project's folder is still no module's (no file: the same, as null)
     for p in ["app/libs/x.jar", "app/libs/x.jar!/a/B.java"] {
         assert_eq!(h.state().near()(&f.path(p))[3], 2, "{p}");
@@ -3057,7 +3081,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     if !h.state().search.as_ref().unwrap().wide.on {
         key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
     }
-    assert_eq!(names(&h, &["Knob", "AKnob"]), ["Knob", "AKnob"]);
+    assert_eq!(names(&h, &["Knob", "AKnob"]), ["Knob", "Knob", "AKnob"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // two library `Card`s: the one with its source first (`demo.zed`), before the name order
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
