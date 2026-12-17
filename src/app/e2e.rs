@@ -11885,6 +11885,17 @@ fn e2e_returned_typed_local_keeps_its_declared_type() {
 }
 
 #[test]
+fn e2e_returned_var_and_safe_call_keep_the_earlier_answer() {
+    let java = [DEMO_FACTORY, DEMO_OPEN];
+    let kt = |param: &str, local: &str| format!("package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory{param}) {{\n    {local}\n    a.open()\n}}\n");
+    // a `var` can be set again before the use
+    returned_no_chain("rvar", &java, &kt("", "var a = factory.make()"), "open()");
+    // a link reached by `?.` is not taken as sure
+    returned_no_chain("rsafe", &java, &kt("?", "val a = factory?.make() ?: return"), "open()");
+    returned_chain_jumps("rnotsafe", &java, &kt("", "val a = factory.make() ?: return"), "open()");
+}
+
+#[test]
 fn e2e_returned_find_references_before_the_file_pass_keeps_the_resolver_answer() {
     let java = [("demo/web/Address.java", ADDRESS_JAVA), ("demo/web/FactoriesKt.java", FACTORIES_JAVA)];
     let sources = [("demo/web/Address.kt", ADDRESS_KT), ("demo/web/Factories.kt", FACTORIES_KT)];
