@@ -753,17 +753,20 @@ impl Xref {
         path: PathBuf,
         open: HashMap<PathBuf, Arc<str>>,
         at: usize,
-        wait_for_edits: bool,
+        goto: bool,
         reply: impl FnOnce(Res) + Send + 'static,
     ) {
         self.submit("resolve-one", move |s, stale| {
-            while wait_for_edits && !s.index.flush() {
+            while goto && !s.index.flush() {
                 if stale() { return }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let texts = Texts::new(open);
             let cache = Cache::default();
-            let res = s.resolve(&texts, &cache, |r| r.file(&path).map(|fi| r.resolve(&fi, at)));
+            // Go to declaration also follows a value a library call returned
+            let res = s.resolve(&texts, &cache, |r| {
+                r.file(&path).map(|fi| if goto { r.resolve_for_goto(&fi, at) } else { r.resolve(&fi, at) })
+            });
             if !stale() {
                 reply(res.unwrap_or(Res::None));
                 if let Some(c) = &s.ctx {

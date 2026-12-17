@@ -57,6 +57,8 @@ pub enum ClassKind {
 struct R<'a> {
     b: &'a [u8],
     at: usize,
+    /// How deep [`element_value`] is: a bad class file could nest values until the stack ends.
+    depth: u32,
 }
 
 impl R<'_> {
@@ -87,7 +89,7 @@ pub fn parse_chain(bytes: &[u8]) -> Option<ClassInfo> {
 }
 
 fn read(bytes: &[u8], chain: bool) -> Option<ClassInfo> {
-    let mut r = R { b: bytes, at: 0 };
+    let mut r = R { b: bytes, at: 0, depth: 0 };
     if r.u4()? != 0xCAFE_BABE {
         return None;
     }
@@ -173,6 +175,7 @@ fn read(bytes: &[u8], chain: bool) -> Option<ClassInfo> {
                 let mut a = R {
                     b: bytes.get(..end)?,
                     at: r.at,
+                    depth: 0,
                 };
                 for _ in 0..a.u2()? {
                     let ty = annotation(&mut a, &text)?;
@@ -210,7 +213,7 @@ fn read(bytes: &[u8], chain: bool) -> Option<ClassInfo> {
             if attribute == "Signature" && len == 2 {
                 generic = text(r.u2()?).is_some_and(|s| s.starts_with('<'));
             } else if annotations(&attribute) {
-                let mut a = R { b: bytes.get(..end)?, at: r.at };
+                let mut a = R { b: bytes.get(..end)?, at: r.at, depth: 0 };
                 for _ in 0..a.u2()? {
                     if raw(a.u2()?)? == b"Lkotlin/Metadata;" {
                         extension_names = extension_metadata(&mut a, &raw, &integers);
@@ -371,7 +374,11 @@ fn proto_fields(mut bytes: &[u8]) -> Option<Vec<(usize, usize, &[u8])>> {
 }
 
 fn element_value(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<()> {
-    match r.u1()? {
+    r.depth += 1;
+    if r.depth > 64 {
+        return None;
+    }
+    let v = match r.u1()? {
         b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' | b'c' => r.skip(2),
         b'e' => r.skip(4),
         b'@' => annotation(r, text).map(|_| ()),
@@ -382,13 +389,28 @@ fn element_value(r: &mut R, text: &dyn Fn(u16) -> Option<String>) -> Option<()> 
             Some(())
         }
         _ => None,
-    }
+    };
+    r.depth -= 1;
+    v
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn deeply_nested_annotation_values_stop_without_overflow() {
+        // `[`, one element, 100,000 times: no stack overflow, no value
+        let b: Vec<u8> = [b'[', 0, 1].repeat(100_000);
+        let mut r = R { b: &b, at: 0, depth: 0 };
+        assert_eq!(element_value(&mut r, &|_| None), None);
+        // 64 levels still read
+        let mut b = [b'[', 0, 1].repeat(63);
+        b.extend([b'Z', 0, 0]);
+        let mut r = R { b: &b, at: 0, depth: 0 };
+        assert_eq!(element_value(&mut r, &|_| None), Some(()));
+    }
 
     /// Compiles Java sources with javac into `dir`; returns the class files, or None without a JDK.
     pub fn javac(dir: &Path, sources: &[(&str, &str)]) -> Option<Vec<(String, Vec<u8>)>> {

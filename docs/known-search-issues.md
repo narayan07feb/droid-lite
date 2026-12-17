@@ -134,3 +134,13 @@ the backticks (`src/kotlin.rs`, the `class` arm). The query matches and scores t
 a match at the name's start is one letter in, and a query with a space or other text inside the
 backticks matches the stored text, not the name Android Studio shows. The order inside one name
 drops the backticks (`same_name_order`). Master does the same. (Traced in the code, not run.)
+
+## 17. Go to declaration: a member of a value from an unqualified library call
+
+A chain starts only from a call with a receiver (`factory.make().open()`) or a full package name
+(`demo.lib.makeAddress().open()`). An unqualified call of an imported library function
+(`import demo.lib.makeAddress`, then `makeAddress().open()` or `val a = makeAddress()` and
+`a.open()`) keeps the resolver's earlier answer, which finds no declaration when the project has no
+`open`. An earlier review round made this fall back on purpose (the test
+`e2e_r10_unqualified_origin_and_property_receiver_keep_the_earlier_answer`). Android Studio opens
+`Address.open()`. Master does the same as this branch (no declaration found).

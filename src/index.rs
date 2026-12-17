@@ -106,10 +106,6 @@ impl Shared {
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Index> {
         self.index.read().unwrap_or_else(|e| e.into_inner())
     }
-    pub fn read_current(&self) -> Option<std::sync::RwLockReadGuard<'_, Index>> {
-        let index = self.index.try_read().ok()?;
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty().then_some(index)
-    }
     /// Queues a change and applies it now when nothing reads the index.
     pub fn change(&self, f: impl FnOnce(&mut Index) + Send + 'static) {
         self.queue(Of::Any, Box::new(f));

@@ -1721,6 +1721,9 @@ impl App {
         if self.goto_android_reference(&word, at) {
             return;
         }
+        if self.wait_for_resolver(&word, at, false) {
+            return;
+        }
         let tab = &self.tabs[self.active];
         if self.one_res.is_none()
             && let Some(call) = self.xref.for_file(&path, tab.rev).and_then(|r| r.chains.get(&at))
@@ -1730,24 +1733,7 @@ impl App {
         }
         // what the name means here, from the worker's reading of the file; until that is ready,
         // the declarations of that name, imported and nearby ones first
-        let mut resolved = self.resolved_at(at);
-        if self.unread_member(at, false) {
-            let texts = crate::resolve::Texts::new(self.open_texts(true));
-            let answer = self.index.read_current().map(|index| {
-                let cache = crate::resolve::Cache::default();
-                let resolver = crate::resolve::Resolver::with(&index, &texts, &cache);
-                resolver.file(&path).map(|f| resolver.resolve_for_goto(&f, at))
-            });
-            let Some(answer) = answer else {
-                self.wait_for_resolver(&word, at, false);
-                return;
-            };
-            resolved = answer;
-            if matches!(resolved, Some(crate::resolve::Res::Lib(_))) {
-                self.status = format!("Reading `{word}`…");
-            }
-        }
-        let defs = match resolved {
+        let defs = match self.resolved_at(at) {
             Some(crate::resolve::Res::Decls(v)) => v.iter().filter_map(|d| self.decl_hit(d)).collect(),
             Some(crate::resolve::Res::Local(o)) => {
                 self.open_file(&path, Some(o));
@@ -1806,8 +1792,9 @@ impl App {
     /// A member name (`x.name`), or for Find usages any name that may be a local one, in a project
     /// source the resolver has not read in this version yet: the name alone could be any class's
     /// member (a project function of the same name), so the resolver answers for this one name
-    /// first (it does not wait for the file's whole pass).
-    fn unread_member(&self, at: usize, refs: bool) -> bool {
+    /// first (it does not wait for the file's whole pass). True when the jump (or Find usages)
+    /// waits for that answer.
+    fn wait_for_resolver(&mut self, word: &str, at: usize, refs: bool) -> bool {
         let Some(t) = self.tabs.get(self.active) else {
             return false;
         };
@@ -1827,17 +1814,15 @@ impl App {
             let file = index.files.get(&t.path);
             !file.is_some_and(|f| f.decls.iter().any(|d| d.offset == at))
         };
-        t.text[..at].trim_end().ends_with('.') || (refs && maybe_local())
-    }
-
-    /// True when the jump (or Find usages) waits for the resolver's answer for this one name.
-    fn wait_for_resolver(&mut self, word: &str, at: usize, refs: bool) -> bool {
-        if !self.unread_member(at, refs) {
+        if !t.text[..at].trim_end().ends_with('.') && !(refs && maybe_local()) {
             return false;
         }
-        let t = &self.tabs[self.active];
         let (path, rev) = (t.path.clone(), t.rev);
-        let open = self.open_texts(true);
+        let open: HashMap<PathBuf, std::sync::Arc<str>> = self
+            .tabs
+            .iter()
+            .map(|t| (t.path.clone(), std::sync::Arc::from(t.text.as_str())))
+            .collect();
         let (tx, rx) = channel();
         self.xref.resolve_one(path.clone(), open, at, !refs, move |res| {
             let _ = tx.send(res);

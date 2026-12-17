@@ -447,6 +447,16 @@ impl App {
                 if stubs.len() + reads.iter().filter(|r| r.stub && !stubs.contains_key(&r.path)).count() > 50 {
                     stubs.clear();
                 }
+                // one member: open it with the text the worker read, not a second archive read
+                if let [read] = reads.as_slice() && let [m] = read.members.as_slice() {
+                    let (path, at, text) = (read.path.clone(), m.offset, read.text.clone());
+                    if read.stub {
+                        stubs.insert(path.clone(), text.clone());
+                    }
+                    self.fetches.from = None;
+                    self.open_file_text(&path, Some(at), Some(super::Preread { text, readonly: true }));
+                    return;
+                }
                 let mut hits = Vec::new();
                 for read in reads {
                     hits.extend(read.members.iter().map(|m| (read.path.clone(), m.offset, line_at(&read.text, m.offset))));

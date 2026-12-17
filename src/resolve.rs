@@ -4415,11 +4415,11 @@ impl<'a> Resolver<'a> {
             return self.lib_value(f, a + 1, last);
         }
         if a == last {
-            let l = f.local(f.name(a), f.start(a))?;
+            let l = f.local(f.name(a), f.start(a), false, None)?;
             let decl = f.tok_at(l.at)?;
             if l.ty.as_ref().is_some_and(|t| !t.is_empty())
                 || decl == 0 || f.t(decl - 1) != "val" || l.component.is_some()
-                || f.chain_may_refine(a, l.at)
+                || self.local_may_refine(f, a, l.at)
             {
                 return None;
             }
@@ -4447,8 +4447,8 @@ impl<'a> Resolver<'a> {
             call.via = Some(Box::new(inner));
             return Some(call);
         }
-        if dot == a + 1 && let Some(l) = f.local(f.name(a), f.start(a)) {
-            if !matches!(resolved, Res::Lib(c) if !c.fallback) || f.chain_may_refine(a, l.at) {
+        if dot == a + 1 && let Some(l) = f.local(f.name(a), f.start(a), false, None) {
+            if !matches!(resolved, Res::Lib(c) if !c.fallback) || self.local_may_refine(f, a, l.at) {
                 return None;
             }
             call.qualified = Some(f.chain_type(l.ty.as_deref()?, l.at)?);
@@ -4484,9 +4484,31 @@ impl<'a> Resolver<'a> {
             fallback: !f.java && (any_receiver_scope_fn(name) || named.contains_key(name)
                 || f.local_extension_in_scope(name, i)
                 || !self.extensions(f, name, None, None, f.start(i)).is_empty()
-                || f.chain_dispatch_competes(i, |d| f.receiver_text(d).is_some())),
+                || f.chain_dispatch_competes(i, |d| f.receiver_text(d).is_some())
+                || self.member_extension(name)),
             ..Default::default()
         })
+    }
+
+    /// A project extension of this name declared in a class: an implicit receiver (an extension
+    /// function or a scope of that class) may bring it into scope from another file.
+    fn member_extension(&self, name: &str) -> bool {
+        self.index.named(name).any(|(p, _, d)| {
+            d.container.is_some() && self.file(p).is_some_and(|g| g.receiver_text(d).is_some())
+        })
+    }
+
+    /// The local's type may be narrowed before this use: a cast or check (`chain_may_refine`), or
+    /// an earlier call on it to a project extension function (its contract can imply a subclass).
+    fn local_may_refine(&self, f: &FileInfo, site: usize, declaration: usize) -> bool {
+        let from = f.toks.partition_point(|t| t.range.start <= declaration);
+        f.chain_may_refine(site, declaration)
+            || (from..site).any(|k| {
+                f.name(k) == f.name(site) && f.t(k + 1) == "." && f.ident(k + 2)
+                    && self.index.named(f.name(k + 2)).any(|(p, _, d)| {
+                        d.kind == Kind::Fun && self.file(p).is_some_and(|g| g.receiver_text(d).is_some())
+                    })
+            })
     }
 
     fn chain_head_is_bound(&self, f: &FileInfo, i: usize) -> bool {
@@ -4494,7 +4516,7 @@ impl<'a> Resolver<'a> {
         let imports = f.read_imports(true);
         !imports.stars.is_empty() || imports.named.contains_key(name)
             || imports.named.values().flatten().any(|p| p.rsplit('.').next() == Some(name))
-            || f.local(name, f.start(i)).is_some() || !matches!(self.resolve_tok(f, i), Res::None)
+            || f.local(name, f.start(i), false, None).is_some() || !matches!(self.resolve_tok(f, i), Res::None)
             || f.chain_dispatch_competes(i, |d| d.kind == Kind::Property)
             || self.index.named(name).any(|(_, _, d)| d.kind == Kind::Property)
     }

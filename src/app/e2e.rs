@@ -11631,22 +11631,21 @@ fn e2e_r9_returned_custom_facade_keeps_the_earlier_answer() {
 }
 
 #[test]
-fn e2e_r9_goto_project_member_is_synchronous_before_the_file_pass() {
-    let f = Fixture::create("r9synchronous", false);
-    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
-    std::fs::write(&file, "class A { fun ping() {} }\nfun use(a: A) { a.ping() }\n").unwrap();
-    let mut h = f.harness();
+fn e2e_r9_goto_before_the_file_pass_asks_the_worker_for_the_chain() {
+    let java = [("demo/web/Address.java", ADDRESS_JAVA), ("demo/web/FactoriesKt.java", FACTORIES_JAVA)];
+    let sources = [("demo/web/Address.kt", ADDRESS_KT), ("demo/web/Factories.kt", FACTORIES_KT)];
+    let (_f, file, mut h) = returned_harness(maven_fixture("r9worker", &java, Some(&sources), ADDRESS_USE));
+    goto_at(&mut h, &file, "resolve(url)\n", 1);
+    wait(&mut h, "Address.kt", |a| a.tabs[a.active].path != file);
     open(&mut h, &file);
-    wait(&mut h, "indexed", |a| a.index.read().definitions("ping", &file).len() == 1);
-    place_cursor(&mut h, "a.ping()", 2);
+    place_cursor(&mut h, "resolve(url)\n", 1);
+    // a new revision: the file pass has not run, so the worker answers this one name
     let a = h.state_mut();
     a.tabs[a.active].rev = new_rev();
     a.goto_definition();
-    assert!(a.goto_pending.is_none());
-    assert_eq!(a.tabs[a.active].goto, a.tabs[a.active].text.find("ping() {}"));
-    place_cursor(&mut h, "class A", 0);
-    steps(&mut h, 3);
-    assert_eq!(tab(&h).cursor, 0);
+    assert!(a.goto_pending.is_some());
+    wait(&mut h, "Address.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/web/Address.kt"));
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("resolve(link: String)"), "{}", h.state().status);
 }
 
 #[test]
@@ -11769,4 +11768,58 @@ fn e2e_r10_unqualified_origin_and_property_receiver_keep_the_earlier_answer() {
     for needle in ["open()", "port.toString()"] {
         r5_stays_at_use(&mut h, &file, needle);
     }
+}
+
+/// A jump that must keep the earlier answer: the project declaration in `other` (`(name, text)`)
+/// opens, not the library's member.
+fn returned_opens_project(name: &str, java: &[(&str, &str)], kt: &str, other: (&str, &str), needle: &str) {
+    let fixture = maven_fixture(name, java, Some(java), kt).unwrap();
+    let decl = fixture.1.with_file_name(other.0);
+    std::fs::write(&decl, other.1).unwrap();
+    let (_f, file, mut h) = returned_harness(Some(fixture));
+    goto_at(&mut h, &file, needle, 1);
+    wait(&mut h, "the project declaration", |a| a.tabs[a.active].path == decl);
+}
+
+#[test]
+fn e2e_returned_member_extension_of_an_implicit_receiver_keeps_the_project_answer() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(String s) {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun Scope.use(factory: Factory) {\n    factory.make().open(1)\n}\n";
+    let scope = "package demo.app\nimport demo.lib.Address\nclass Scope {\n    fun Address.open(n: Int) {}\n}\n";
+    returned_opens_project("rmext", &java, kt, ("Scope.kt", scope), "open(1)");
+}
+
+#[test]
+fn e2e_returned_local_after_a_project_call_on_it_keeps_the_project_answer() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public void open(String s) {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) {\n    val a = factory.make()\n    a.ensureSpecial()\n    a.open(1)\n}\n";
+    let special = "package demo.app\nimport demo.lib.Address\nclass SpecialAddress : Address() {\n    fun open(n: Int) {}\n}\nfun Address.ensureSpecial() {}\n";
+    returned_opens_project("rcontract", &java, kt, ("Special.kt", special), "open(1)");
+}
+
+#[test]
+fn e2e_returned_binary_nullable_return_keeps_the_earlier_answer() {
+    for (name, ann) in [("rbinnull", "@demo.ann.Nullable "), ("rbinsure", "")] {
+        let factory = format!("package demo.lib; public class Factory {{ public {ann}demo.lib.Address make() {{ return null; }} }}");
+        let java = [("demo/lib/Factory.java", factory.as_str()), DEMO_OPEN,
+            ("demo/ann/Nullable.java", "package demo.ann; public @interface Nullable {}")];
+        let kt = "package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().open()\n";
+        let (_f, file, mut h) = returned_harness(maven_fixture(name, &java, None, kt));
+        if ann.is_empty() {
+            goto_at(&mut h, &file, "open()", 1);
+            wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
+        } else {
+            r5_stays_at_use(&mut h, &file, "open()");
+        }
+    }
+}
+
+#[test]
+fn e2e_returned_local_after_a_call_of_a_plain_project_member_name_still_jumps() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public void open() {} public void close() {} }")];
+    let kt = "package demo.app\nimport demo.lib.Factory\nclass Other { fun close() {} }\nfun use(factory: Factory) {\n    val a = factory.make()\n    a.close()\n    a.open()\n}\n";
+    let (_f, file, mut h) = returned_harness(maven_fixture("rplainclose", &java, None, kt));
+    goto_at(&mut h, &file, "open()\n", 1);
+    wait(&mut h, "Address stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("open()"), "{}", h.state().status);
 }
