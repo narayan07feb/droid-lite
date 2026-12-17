@@ -2960,8 +2960,8 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
         key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
         type_text(h, "Modifier");
         let s = h.state().search.as_ref().unwrap();
-        let v: Vec<_> = s.hits.iter().filter(|x| x.name == "Modifier").map(|x| x.path.clone());
-        let v = v.collect::<Vec<_>>();
+        let v = s.hits.iter().filter(|x| x.name == "Modifier").map(|x| x.path.clone());
+        let v: Vec<_> = v.collect();
         key(h, Modifiers::NONE, Key::Escape);
         v
     };

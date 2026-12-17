@@ -1548,7 +1548,7 @@ pub fn near<'a>(
     known: impl Fn(&Path, &str) -> bool,
 ) -> Near {
     let m = module(p);
-    let same = here.map(module).unwrap_or(None) == m;
+    let same = here.map(&module).unwrap_or(None) == m;
     let mut n = [0, 1, 0, if same { 2 } else { m.is_some() as u8 }, 0, 0, 1];
     // a source root is one of a module's (a `src` above the module's folder is none)
     let root_of = |p: &Path| {
