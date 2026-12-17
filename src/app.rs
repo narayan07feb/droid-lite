@@ -3278,13 +3278,14 @@ impl App {
                     })
                     .is_lt()
             };
-            // a library item waits for a project item of its name and score still to come, and
-            // goes right after the last one, so one name stays together
+            // a library item waits for a project item of its name still to come, and goes right
+            // after the last one, so one name stays together (a name has one score in both parts
+            // but for a qualified exact match, which no other name can come between)
             let (mut i, mut j) = (0, 0);
             let mut v = Vec::with_capacity(project.len() + lib.len());
             while i < project.len() && j < lib.len() {
                 let (a, b) = (&project[i], &lib[j]);
-                let of = |x: &Hit| x.name == b.name && x.score == b.score;
+                let of = |x: &Hit| x.name == b.name;
                 let waits = !of(a) && project[i..].iter().any(of);
                 let joins = !of(a) && v.last().is_some_and(of);
                 if joins || (first(b, a) && !waits) {
