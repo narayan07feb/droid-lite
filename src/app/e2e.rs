@@ -11867,6 +11867,24 @@ fn e2e_returned_local_extension_function_keeps_the_earlier_answer() {
 }
 
 #[test]
+fn e2e_returned_member_named_like_a_scope_function_keeps_the_earlier_answer() {
+    let java = [DEMO_FACTORY, ("demo/lib/Address.java", "package demo.lib; public class Address { public void run(int n) {} public void open(int n) {} }")];
+    let kt = |m: &str| format!("package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) = factory.make().{m}(1)\n");
+    // `run` may be the standard library's scope function
+    returned_no_chain("rscopefn", &java, &kt("run"), "run(1)");
+    returned_chain_jumps("rnoscopefn", &java, &kt("open"), "open(1)");
+}
+
+#[test]
+fn e2e_returned_typed_local_keeps_its_declared_type() {
+    let java = [DEMO_FACTORY, DEMO_OPEN];
+    let kt = |ty: &str| format!("package demo.app\nimport demo.lib.Factory\nfun use(factory: Factory) {{\n    val a{ty} = factory.make()\n    a.open()\n}}\n");
+    // the declared type wins over the call's, even when the resolver cannot read it
+    returned_no_chain("rtyped", &java, &kt(": Wider"), "open()");
+    returned_chain_jumps("rnottyped", &java, &kt(""), "open()");
+}
+
+#[test]
 fn e2e_returned_find_references_before_the_file_pass_keeps_the_resolver_answer() {
     let java = [("demo/web/Address.java", ADDRESS_JAVA), ("demo/web/FactoriesKt.java", FACTORIES_JAVA)];
     let sources = [("demo/web/Address.kt", ADDRESS_KT), ("demo/web/Factories.kt", FACTORIES_KT)];
