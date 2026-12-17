@@ -2880,6 +2880,14 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
         write(p, "");
     }
     write("app/src/freeDebug/java/editor/Here.kt", "package editor\n");
+    // a module with a Groovy build file only, which names the set `paidRelease`
+    let settings = "rootProject.name = \"Demo\"\ninclude(\":app\")\ninclude(\":lib\")\n";
+    write("settings.gradle.kts", settings);
+    write("lib/build.gradle", "dependencies { paidReleaseImplementation 'x:y:1' }\n");
+    for p in ["lib/src/main/java/a/pr.txt", "lib/src/paidRelease/java/z/pr.txt"] {
+        write(p, "");
+    }
+    write("lib/src/paidRelease/java/editor/There.kt", "package editor\n");
     // no build file at the root: a file outside the modules is still the root module's
     std::fs::remove_file(f.path("build.gradle.kts")).unwrap();
     write("app/nf.txt", "");
@@ -2958,9 +2966,15 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     assert_eq!(names(&h, &["qZ\u{e9}", "QA\u{e9}"]), ["qZ\u{e9}", "QA\u{e9}"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // one name: by the qualified name without case with no tab (`ui.extra.Modifier` before
-    // `ui.Modifier`: `e` before `m`), the open file first
-    let modifier = |h: &mut Harness<'static, App>| {
-        key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    // `ui.Modifier`: `e` before `m`), the open file first, in Go to Class, Symbol and Search
+    // Everywhere
+    let windows = [
+        (Modifiers::COMMAND | Modifiers::SHIFT, Key::T),
+        (Modifiers::COMMAND | Modifiers::ALT, Key::O),
+        (Modifiers::COMMAND, Key::Num3),
+    ];
+    let modifier = |h: &mut Harness<'static, App>, w: usize| {
+        key(h, windows[w].0, windows[w].1);
         type_text(h, "Modifier");
         let s = h.state().search.as_ref().unwrap();
         let v = s.hits.iter().filter(|x| x.name == "Modifier").map(|x| x.path.clone());
@@ -2970,10 +2984,14 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     };
     let extra = f.path("app/src/main/java/com/demo/ui/extra/Modifier.kt");
     let ui_mod = f.path("app/src/main/java/com/demo/ui/Mod.kt");
-    assert_eq!(modifier(&mut h), [extra.clone(), ui_mod.clone()]);
+    for w in 0..3 {
+        assert_eq!(modifier(&mut h, w), [extra.clone(), ui_mod.clone()], "window {w}");
+    }
     h.state_mut().open_file(&ui_mod, None);
     steps(&mut h, 2);
-    assert_eq!(modifier(&mut h), [ui_mod, extra]);
+    for w in 0..3 {
+        assert_eq!(modifier(&mut h, w), [ui_mod.clone(), extra.clone()], "window {w}");
+    }
     // the file in the same folder as the editor's first, before one in its source root (`ui`
     // after `data` by path)
     h.state_mut().open_file(&f.path("app/src/main/java/com/demo/ui/UserCard.kt"), None);
@@ -3003,6 +3021,12 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     let fd = [f.path("app/src/freeDebug/java/z/fd.txt"), f.path("app/src/main/java/a/fd.txt")];
     let v: Vec<_> = files(&mut h, "fd").into_iter().filter(|p| fd.contains(p)).collect();
     assert_eq!(v, fd);
+    // and of the set `paidRelease`, named in a Groovy build file
+    h.state_mut().open_file(&f.path("lib/src/paidRelease/java/editor/There.kt"), None);
+    steps(&mut h, 2);
+    let pr = [f.path("lib/src/paidRelease/java/z/pr.txt"), f.path("lib/src/main/java/a/pr.txt")];
+    let v: Vec<_> = files(&mut h, "pr").into_iter().filter(|p| pr.contains(p)).collect();
+    assert_eq!(v, pr);
 }
 
 #[test]

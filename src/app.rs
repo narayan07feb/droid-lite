@@ -3184,9 +3184,16 @@ impl App {
         // each module's build file, read once for this search, in lower case
         let builds = std::cell::RefCell::new(HashMap::<PathBuf, String>::new());
         let known = move |m: &Path, set: &str| {
+            if index::known_set(set, "") {
+                return true;
+            }
             let mut b = builds.borrow_mut();
             if !b.contains_key(m) {
-                let file = |f| std::fs::read_to_string(m.join(f)).ok();
+                // a regular file only: a pipe or a device could block the search
+                let file = |f| {
+                    let p = m.join(f);
+                    p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
+                };
                 let text = file("build.gradle.kts").or_else(|| file("build.gradle"));
                 b.insert(m.to_path_buf(), index::lower(&text.unwrap_or_default()));
             }

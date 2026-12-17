@@ -1583,9 +1583,9 @@ fn source_root(p: &Path) -> Option<(PathBuf, u8)> {
     Some((p.iter().take(3).collect(), kind))
 }
 
-/// `s` in lower case letter by letter (the same in a word and alone: no final `ς`).
+/// `s` in lower case, with the final `ς` as `σ` (the same in a word, alone and at its end).
 pub fn lower(s: &str) -> String {
-    s.chars().flat_map(char::to_lowercase).collect()
+    s.to_lowercase().replace('ς', "σ")
 }
 
 /// Whether a source set is one Gradle registers (docs/known-search-issues.md section 13): a
@@ -1603,10 +1603,14 @@ pub fn known_set(set: &str, build: &str) -> bool {
 /// An item's qualified name as its parts: package, container, name.
 pub type Qualified<'a> = [&'a str; 3];
 
-/// The chars of `package.container.name` without the empty parts (no String for each compare).
+/// The chars of `package.container.name` without the empty parts (no String for each compare),
+/// and without the backticks of an escaped Kotlin name (`` `Z` `` is `Z`).
 fn qualified_chars(q: Qualified<'_>) -> impl Iterator<Item = char> + '_ {
     let parts = q.into_iter().filter(|s| !s.is_empty()).enumerate();
-    parts.flat_map(|(i, s)| (i > 0).then_some('.').into_iter().chain(s.chars()))
+    fn chars(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().filter(|&c| c != '`')
+    }
+    parts.flat_map(|(i, s)| (i > 0).then_some('.').into_iter().chain(chars(s)))
 }
 
 /// Android Studio's order of items with an equal score: by name without case (the names list's
@@ -3011,6 +3015,13 @@ mod tests {
         let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/u")).collect();
         let want = [5, 1, 0, 2, 3, 4].map(|n| PathBuf::from(format!("/u/{n}/W.kt")));
         assert_eq!(v, want);
+        // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
+        // other way)
+        i.update(Path::new("/b/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");
+        i.update(Path::new("/b/a/Z.kt"), "package p\nclass `Z` {\n    class Widget\n}\n");
+        let v = i.find("Widget", true, 40, true, &|_| Near::default());
+        let v: Vec<_> = v.into_iter().map(|h| h.path).filter(|p| p.starts_with("/b")).collect();
+        assert_eq!(v, ["/b/z/A.kt", "/b/a/Z.kt"].map(PathBuf::from));
         // one qualified name in 8 files, equally near: by path (else the map's own order)
         let dup: Vec<_> = (0..8).map(|n| PathBuf::from(format!("/q/{n}/Dup.kt"))).collect();
         for p in dup.iter().rev() {
@@ -3089,6 +3100,10 @@ mod tests {
         assert!(!known_set("releaseDebug", "") && !known_set("mainDebug", ""));
         assert!(!known_set("testMain", "") && known_set("testFixturesRelease", ""));
         assert!(known_set("\u{39f}\u{3a3}", &lower("\u{39f}\u{3a3}Implementation")));
+        // a folder `ος` (a final sigma) and `ΟΣ` in the build file
+        assert!(known_set("\u{3bf}\u{3c2}", &lower("\u{39f}\u{3a3}Implementation")));
+        // `debug` and `release` with no build file text
+        assert!(known_set("debug", "") && known_set("release", ""));
         // `src` deeper in the module's folder is no source root
         assert_eq!(at("/p/app/docs/src/main/java/n.txt", false)[4], 0);
         // `src` above the module's folder is no source root
