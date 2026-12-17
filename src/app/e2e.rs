@@ -3005,10 +3005,14 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     // ⇧⌘T twice (library items too): the project's `Modifier` and the library's
     let modifiers = |h: &mut Harness<'static, App>| {
         key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+        type_text(h, "Modifier");
         if !h.state().search.as_ref().unwrap().wide.on {
             key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
         }
         let v = paths(h);
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
     // no file in the editor: as Android Studio with no context, the library's first
     let v = modifiers(&mut h);
     assert!(!v[0].starts_with(&f.root) && v[1].starts_with(&f.root), "{v:?}");
@@ -3030,6 +3034,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     type_text(&mut h, "Knob");
     if !h.state().search.as_ref().unwrap().wide.on {
         key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    }
     assert_eq!(names(&h, &["Knob", "AKnob"]), ["Knob", "AKnob"]);
     key(&mut h, Modifiers::NONE, Key::Escape);
     // one name: by the qualified name without case with no tab (`ui.extra.Modifier` before
@@ -3061,6 +3066,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     }
     // a file of the project in the editor: the project's first
     h.state_mut().open_file(&f.path("app/src/main/java/com/demo/data/User.kt"), None);
+    steps(&mut h, 2);
     let v = modifiers(&mut h);
     assert!(v[0].starts_with(&f.root) && !v[2].starts_with(&f.root), "{v:?}");
     // an exact qualified match before one of a higher nearness: the library's `demo.ui.Modifier`
@@ -3069,6 +3075,7 @@ fn e2e_go_to_orders_items_of_one_name_as_android_studio() {
     type_text(&mut h, "ui.Modifier");
     if !h.state().search.as_ref().unwrap().wide.on {
         key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    }
     let v = paths(&h);
     let extra = f.path("app/src/main/java/com/demo/ui/extra/Modifier.kt");
     assert!(!v[1].starts_with(&f.root) && v[2] == extra, "{v:?}");

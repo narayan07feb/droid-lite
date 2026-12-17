@@ -77,11 +77,12 @@ impl App {
 /// one name, one with its source first. The SDK term (`SdkOrLibraryWeigher`) splits none: the
 /// library list has no class of the SDK (`android.jar`).
 fn lib_order(a: &LibSym, b: &LibSym, near: &dyn Fn(&Path) -> index::Near) -> Ordering {
-    let at = |s: &LibSym| {
-        let p = s.source_path().unwrap_or_else(|| s.archive.to_path_buf());
-        (hit_near(&p, near), [&*s.package, "", &*s.name])
+    let n = |s: &LibSym| {
+        hit_near(&s.source_path().unwrap_or_else(|| s.archive.to_path_buf()), near)
     };
-    index::same_name_order(&a.name, &b.name, || (at(a), at(b)))
+    index::same_name_order(&a.name, &b.name, || {
+        ((n(a), [&*a.package, "", &*a.name]), (n(b), [&*b.package, "", &*b.name]))
+    })
 }
 
 /// [`index::Near`] of a hit's path: a library class without its source is no source
