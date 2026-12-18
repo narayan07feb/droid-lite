@@ -3403,9 +3403,16 @@ impl App {
                 let top = match name.contains('/') {
                     true => Vec::new(),
                     false => {
-                        // a file gone from the disk is not listed (IntelliJ's `isValid`)
-                        let live = |p: &&PathBuf| libs_ui::is_lib_path(p) || p.exists();
-                        files(name, &mut self.recent.iter().filter(|p| Some(*p) != editor).filter(live), 15, true)
+                        let recent = &mut self.recent.iter().filter(|p| Some(*p) != editor);
+                        let mut top = files(name, recent, MAX_RECENT, true);
+                        // a file gone from the disk (IntelliJ's `isValid`) or a jar without sources
+                        // (never in an editor there) is not listed; only the matches are checked
+                        let live = |p: &Path| {
+                            libs_ui::is_lib_path(p) || p.exists() && !libs_ui::is_binary_archive(p)
+                        };
+                        top.retain(|h| live(&h.path));
+                        top.truncate(15);
+                        top
                     }
                 };
                 // a file listed on top is not listed again, and does not count in the 15
