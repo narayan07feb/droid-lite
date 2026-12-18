@@ -1229,9 +1229,6 @@ impl App {
 
     fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<Preread>) {
         self.select_merged_manifest(None);
-        self.recent.retain(|p| p != path);
-        self.recent.insert(0, path.to_path_buf());
-        self.recent.truncate(MAX_RECENT);
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active = i;
         } else {
@@ -1267,6 +1264,10 @@ impl App {
                 self.start_lsp();
             }
         }
+        // only a file shown in a tab is recent (Android Studio's editor history)
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
         let tab = &mut self.tabs[self.active];
         tab.goto = Some(offset.unwrap_or(tab.cursor));
     }
@@ -3405,16 +3406,9 @@ impl App {
                     false => {
                         let recent = &mut self.recent.iter().filter(|p| Some(*p) != editor);
                         let mut top = files(name, recent, MAX_RECENT, true);
-                        // a file gone from the disk (IntelliJ's `isValid`) or a jar without sources
-                        // (never in an editor there) is not listed; only the matches are checked
-                        let live = |p: &Path| match libs_ui::is_lib_path(p) {
-                            // a library file: its archive is still there
-                            true => {
-                                let s = p.to_string_lossy();
-                                s.find("!/").is_some_and(|i| Path::new(&s[..i]).is_file())
-                            }
-                            false => p.is_file() && !libs_ui::is_binary_archive(p),
-                        };
+                        // a file gone from the disk is not listed (IntelliJ's `isValid`), a library
+                        // file while its archive is there; only the matches are checked
+                        let live = |p: &Path| libs_ui::lib_archive(p).unwrap_or_else(|| p.into()).is_file();
                         top.retain(|h| live(&h.path));
                         top.truncate(15);
                         top

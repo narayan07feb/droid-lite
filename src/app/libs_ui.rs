@@ -116,9 +116,14 @@ pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
 
 /// A file in a library archive (`x.jar!/a/B.java`); a project folder named `z!` is not.
 pub(super) fn is_lib_path(p: &Path) -> bool {
+    lib_archive(p).is_some()
+}
+
+/// The archive of a file in a library archive (`x.jar` of `x.jar!/a/B.java`).
+pub(super) fn lib_archive(p: &Path) -> Option<PathBuf> {
     let s = p.to_string_lossy();
-    let archive = |i: usize| [".jar", ".aar", ".zip"].iter().any(|e| s[..i].ends_with(e));
-    s.match_indices("!/").any(|(i, _)| archive(i))
+    let archive = |&i: &usize| [".jar", ".aar", ".zip"].iter().any(|e| s[..i].ends_with(e));
+    s.match_indices("!/").map(|(i, _)| i).find(archive).map(|i| PathBuf::from(&s[..i]))
 }
 
 /// A library file opened from a hit: archives without sources are not opened as text.

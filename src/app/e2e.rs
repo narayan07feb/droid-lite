@@ -12147,6 +12147,12 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     open(&mut h, "Qa2");
     open(&mut h, "Zq19");
     assert_eq!(list(&mut h, "Qa"), ["Qa2.kt", "Qa1.kt"]);
+    // Go to File keeps its name order
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "Qa");
+    let v: Vec<_> = h.state().search.as_ref().unwrap().hits.iter().map(|x| x.name.clone()).collect();
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(v, ["Qa1.kt", "Qa2.kt"]);
     // an empty query lists the recent files, newest first
     assert_eq!(list(&mut h, "")[..2], ["Qa2.kt", "Qa1.kt"]);
     // a `/` in the query matches paths, and the recent files only by name: none on top
@@ -12179,13 +12185,22 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     h.state_mut().open_file(&f.path("Wq.jar"), None);
     steps(&mut h, 2);
     assert_eq!(list(&mut h, "")[0], "Zq15.kt");
-    // a library file is listed while its archive is there; a folder is not a file
+    // a file that cannot be read opens no tab and is not recent
+    std::fs::write(f.path("Wb.kt"), [0xff, 0xfe]).unwrap();
+    h.state_mut().open_file(&f.path("Wb.kt"), None);
+    steps(&mut h, 2);
+    assert!(list(&mut h, "Wb").is_empty());
+    // a library file is listed while its archive is there (also under a folder named `x!`); a
+    // folder is not a file
+    std::fs::create_dir_all(f.path("dm!")).unwrap();
+    std::fs::write(f.path("dm!/Wq.jar"), "").unwrap();
+    std::fs::create_dir_all(f.path("Zd.kt")).unwrap();
     let r = &mut h.state_mut().recent;
     r.insert(0, f.path("Wq.jar!/a/Qz.kt"));
-    r.insert(0, f.path("gone.jar!/a/Qz.kt"));
-    std::fs::create_dir_all(f.path("Zd.kt")).unwrap();
+    r.insert(0, f.path("gone.jar!/a/Qzz.kt"));
+    r.insert(0, f.path("dm!/Wq.jar!/a/Qx.kt"));
     r.insert(0, f.path("Zd.kt"));
-    let qz = list(&mut h, "Qz");
-    assert_eq!(qz, ["Qz.kt"]);
+    assert_eq!(list(&mut h, "Qz"), ["Qz.kt"]);
+    assert_eq!(list(&mut h, "Qx"), ["Qx.kt"]);
     assert!(list(&mut h, "Zd").is_empty());
 }
