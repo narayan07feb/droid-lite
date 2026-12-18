@@ -12161,7 +12161,9 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     // one recent file on top (Zq19, once another file is in the editor), then the Files part's
     // 15 of the other 34 (not 16)
     open(&mut h, "Qa1");
-    assert_eq!(list(&mut h, "Zq").len(), 16);
+    let v = list(&mut h, "Zq");
+    assert_eq!((v.len(), v[0].as_str()), (16, "Zq19.kt"), "{v:?}");
+    assert_eq!(v.iter().filter(|n| *n == "Zq19.kt").count(), 1);
     // 15 recent files at most, newest first; the Files part still gives its own 15 after them
     let zq: Vec<String> = (0..17).map(|i| format!("Zq{i:02}")).collect();
     for n in &zq {
@@ -12176,19 +12178,20 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let rest: Vec<String> = [0, 1].into_iter().chain(17..30).map(|i| format!("Zq{i:02}.kt")).collect();
     assert_eq!(v[15..], rest[..], "{v:?}");
     // a recent file deleted from the disk is not on top
-    for n in ["Zq16", "Zq15"] {
+    for n in ["Zq16", "Zq15", "Zq14"] {
         std::fs::remove_file(f.path(&format!("{dir}/{n}.kt"))).unwrap();
     }
     let v = list(&mut h, "Zq");
-    // and still 15 on top: Zq14 down to Zq00
-    let newest: Vec<String> = (0..15).rev().map(|i| format!("Zq{i:02}.kt")).collect();
+    // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (not a Files part name)
+    let newest: Vec<String> =
+        (0..14).rev().chain([19]).map(|i| format!("Zq{i:02}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
     // a jar without sources (it opens no tab) is not on top
     std::fs::write(f.path("Wq.jar"), "").unwrap();
     h.state_mut().open_file(&f.path("Wq.jar"), None);
     steps(&mut h, 2);
     assert!(!h.state().recent.contains(&f.path("Wq.jar")));
-    assert_eq!(list(&mut h, "")[0], "Zq14.kt");
+    assert_eq!(list(&mut h, "")[0], "Zq13.kt");
     // a file that cannot be read opens no tab and is not recent
     std::fs::write(f.path("Wb.kt"), [0xff, 0xfe]).unwrap();
     h.state_mut().open_file(&f.path("Wb.kt"), None);
