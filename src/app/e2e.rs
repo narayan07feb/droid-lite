@@ -12112,3 +12112,44 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
     // Go to File has no recent part
     assert_eq!(list(&mut h, file.0, file.1), files_before);
 }
+
+#[test]
+fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
+    let f = Fixture::new("recentorder");
+    let dir = "app/src/main/java/com/demo/zq";
+    std::fs::create_dir_all(f.path(dir)).unwrap();
+    for n in ["Qa1", "Qa2"].iter().map(|s| s.to_string()).chain((0..20).map(|i| format!("Zq{i:02}"))) {
+        std::fs::write(f.path(&format!("{dir}/{n}.kt")), "").unwrap();
+    }
+    let mut h = f.harness();
+    let list = |h: &mut Harness<'static, App>, q: &str| {
+        key(h, Modifiers::COMMAND, Key::Num3);
+        type_text(h, q);
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().map(|x| x.name.clone()).collect();
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let open = |h: &mut Harness<'static, App>, n: &str| {
+        h.state_mut().open_file(&f.path(&format!("{dir}/{n}.kt")), None);
+        steps(h, 2);
+    };
+    // equal scores: the newest first (Qa2 before Qa1), not the name order of the Files part
+    assert_eq!(list(&mut h, "Qa"), ["Qa1.kt", "Qa2.kt"]);
+    open(&mut h, "Qa1");
+    open(&mut h, "Qa2");
+    open(&mut h, "Zq19");
+    assert_eq!(list(&mut h, "Qa"), ["Qa2.kt", "Qa1.kt"]);
+    // a `/` in the query matches paths, and the recent files only by name: none on top
+    assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
+    // 15 recent files at most, newest first; the Files part still gives its own 15 after them
+    let zq: Vec<String> = (0..17).map(|i| format!("Zq{i:02}")).collect();
+    for n in &zq {
+        open(&mut h, n);
+    }
+    open(&mut h, "Qa1");
+    let v = list(&mut h, "Zq");
+    let newest: Vec<String> = zq.iter().rev().take(15).map(|n| format!("{n}.kt")).collect();
+    assert_eq!(v[..15], newest[..], "{v:?}");
+    assert_eq!(v.len(), 20, "{v:?}");
+}

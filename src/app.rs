@@ -3395,14 +3395,22 @@ impl App {
                 let mut v = merge(sym, false, v, lib.unwrap_or_default());
                 // the files keep their own order (by name without the extension), after the
                 // symbols of an equal score as on master
-                v.extend(files(
-                    &index::goto_name(q, None),
-                    &mut self.project.iter().flat_map(|p| p.files.iter()),
-                    15,
-                    false,
-                ));
+                // Android Studio's recent files on top (`RecentFilesSEContributor`, on by
+                // `search.everywhere.recent.at.top`): the history newest first without the file in
+                // the editor, by score, then that order; matched on the name only, so a `/` finds none
+                let name = &index::goto_name(q, None);
+                let editor = self.tabs.get(self.active).map(|t| &t.path);
+                let top = match name.contains('/') {
+                    true => Vec::new(),
+                    false => files(name, &mut self.recent.iter().filter(|p| Some(*p) != editor), 15, true),
+                };
+                // a file listed on top is not listed again, and does not count in the 15
+                let mut f = files(name, &mut self.project.iter().flat_map(|p| p.files.iter()), 15 + top.len(), false);
+                f.retain(|h| !top.iter().any(|r| r.path == h.path));
+                f.truncate(15);
+                v.extend(f);
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
-                v
+                top.into_iter().chain(v).collect()
             }
             SearchKind::Structure => {
                 let Some(t) = self.tabs.get(self.active) else {
