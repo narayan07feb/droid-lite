@@ -12142,6 +12142,8 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     assert_eq!(list(&mut h, "Qa"), ["Qa2.kt", "Qa1.kt"]);
     // a `/` in the query matches paths, and the recent files only by name: none on top
     assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
+    // one recent file on top, then the Files part's 15 of the other 21 (not 16)
+    assert_eq!(list(&mut h, "Zq").len(), 16);
     // 15 recent files at most, newest first; the Files part still gives its own 15 after them
     let zq: Vec<String> = (0..17).map(|i| format!("Zq{i:02}")).collect();
     for n in &zq {
