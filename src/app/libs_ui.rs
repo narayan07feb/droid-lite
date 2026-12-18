@@ -116,14 +116,25 @@ pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
 
 /// A file in a library archive (`x.jar!/a/B.java`); a project folder named `z!` is not.
 pub(super) fn is_lib_path(p: &Path) -> bool {
-    lib_archive(p).is_some()
+    let s = p.to_string_lossy();
+    let archive = |i: usize| [".jar", ".aar", ".zip"].iter().any(|e| s[..i].ends_with(e));
+    s.match_indices("!/").any(|(i, _)| archive(i))
 }
 
-/// The archive of a file in a library archive (`x.jar` of `x.jar!/a/B.java`).
+/// The archive of a file in a library archive (`x.jar` of `x.jar!/a/B.java`), the first part
+/// named so with more after it; the folders before it keep their bytes.
 pub(super) fn lib_archive(p: &Path) -> Option<PathBuf> {
-    let s = p.to_string_lossy();
-    let archive = |&i: &usize| [".jar", ".aar", ".zip"].iter().any(|e| s[..i].ends_with(e));
-    s.match_indices("!/").map(|(i, _)| i).find(archive).map(|i| PathBuf::from(&s[..i]))
+    let mut at = PathBuf::new();
+    for c in p.components() {
+        at.push(c);
+        let name = c.as_os_str().to_str().and_then(|n| n.strip_suffix('!'));
+        if let Some(n) = name.filter(|n| [".jar", ".aar", ".zip"].iter().any(|e| n.ends_with(e)))
+            && at != p
+        {
+            return Some(at.with_file_name(n));
+        }
+    }
+    None
 }
 
 /// A library file opened from a hit: archives without sources are not opened as text.

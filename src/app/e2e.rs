@@ -12182,7 +12182,8 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
         std::fs::remove_file(f.path(&format!("{dir}/{n}.kt"))).unwrap();
     }
     let v = list(&mut h, "Zq");
-    // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (not a Files part name)
+    // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (where the Files part would
+    // list Zq15)
     let newest: Vec<String> =
         (0..14).rev().chain([19]).map(|i| format!("Zq{i:02}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
@@ -12210,4 +12211,13 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     assert_eq!(list(&mut h, "Qz"), ["Qz.kt"]);
     assert_eq!(list(&mut h, "Qx"), ["Qx.kt"]);
     assert!(list(&mut h, "Zd").is_empty());
+    // a full history of 50: the 35 newest are gone, so the 15 on top come from its very end
+    let r = &mut h.state_mut().recent;
+    r.clear();
+    r.extend((b'A'..=b'G').map(char::from).flat_map(|l| (0..5).map(move |i| format!("Zq{l}{i}"))).map(|n| f.path(&format!("{dir}/{n}.kt"))));
+    r.extend((20..35).rev().map(|i| f.path(&format!("{dir}/Zq{i}.kt"))));
+    assert_eq!(h.state().recent.len(), 50);
+    let v = list(&mut h, "Zq");
+    let oldest: Vec<String> = (20..35).rev().map(|i| format!("Zq{i}.kt")).collect();
+    assert_eq!(v[..15], oldest[..], "{v:?}");
 }
