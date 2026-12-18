@@ -12107,6 +12107,11 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
     assert_eq!(after[0], ("UserCard.kt".into(), card.clone()), "{after:?}");
     // the file in the editor is not lifted with it: the rest keeps the earlier first hit
     assert_eq!(after[1], before[0], "{after:?}");
+    // in the recent group the better match first, before the newer one
+    h.state_mut().open_file(&f.path("build.gradle.kts"), None);
+    steps(&mut h, 2);
+    let v = list(&mut h, everywhere.0, everywhere.1);
+    assert_eq!(v[..2], [("User.kt".into(), user.clone()), ("UserCard.kt".into(), card.clone())], "{v:?}");
     // the recent file is listed once
     assert_eq!(after.iter().filter(|x| x.1 == card && x.0 == "UserCard.kt").count(), 1);
     // Go to File has no recent part
@@ -12118,7 +12123,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let f = Fixture::new("recentorder");
     let dir = "app/src/main/java/com/demo/zq";
     std::fs::create_dir_all(f.path(dir)).unwrap();
-    for n in ["Qa1", "Qa2"].iter().map(|s| s.to_string()).chain((0..20).map(|i| format!("Zq{i:02}"))) {
+    for n in ["Qa1", "Qa2"].iter().map(|s| s.to_string()).chain((0..35).map(|i| format!("Zq{i:02}"))) {
         std::fs::write(f.path(&format!("{dir}/{n}.kt")), "").unwrap();
     }
     let mut h = f.harness();
@@ -12145,7 +12150,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     // a `/` in the query matches paths, and the recent files only by name: none on top
     assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
     // one recent file on top (Zq19, once another file is in the editor), then the Files part's
-    // 15 of the other 19 (not 16)
+    // 15 of the other 34 (not 16)
     open(&mut h, "Qa1");
     assert_eq!(list(&mut h, "Zq").len(), 16);
     // 15 recent files at most, newest first; the Files part still gives its own 15 after them
@@ -12157,9 +12162,10 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let v = list(&mut h, "Zq");
     let newest: Vec<String> = zq.iter().rev().take(15).map(|n| format!("{n}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
-    assert_eq!(v.len(), 20, "{v:?}");
-    // after them the Files part in its name order, with the 3 older recent files (not on top)
-    assert_eq!(v[15..], ["Zq00.kt", "Zq01.kt", "Zq17.kt", "Zq18.kt", "Zq19.kt"], "{v:?}");
+    assert_eq!(v.len(), 30, "{v:?}");
+    // after them the Files part's 15 in its name order, with the 3 older recent files (not on top)
+    let rest: Vec<String> = [0, 1].into_iter().chain(17..30).map(|i| format!("Zq{i:02}.kt")).collect();
+    assert_eq!(v[15..], rest[..], "{v:?}");
     // a recent file deleted from the disk is not on top
     std::fs::remove_file(f.path(&format!("{dir}/Zq16.kt"))).unwrap();
     let v = list(&mut h, "Zq");

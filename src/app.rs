@@ -3407,8 +3407,13 @@ impl App {
                         let mut top = files(name, recent, MAX_RECENT, true);
                         // a file gone from the disk (IntelliJ's `isValid`) or a jar without sources
                         // (never in an editor there) is not listed; only the matches are checked
-                        let live = |p: &Path| {
-                            libs_ui::is_lib_path(p) || p.exists() && !libs_ui::is_binary_archive(p)
+                        let live = |p: &Path| match libs_ui::is_lib_path(p) {
+                            // a library file: its archive is still there
+                            true => {
+                                let s = p.to_string_lossy();
+                                s.find("!/").is_some_and(|i| Path::new(&s[..i]).is_file())
+                            }
+                            false => p.is_file() && !libs_ui::is_binary_archive(p),
                         };
                         top.retain(|h| live(&h.path));
                         top.truncate(15);
