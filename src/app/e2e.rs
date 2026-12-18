@@ -12076,3 +12076,39 @@ fn e2e_returned_find_references_before_the_file_pass_keeps_the_resolver_answer()
     wait(&mut h, "references", |a| a.goto_pending.is_none() && a.find_rx.is_none());
     assert!(!h.state().found_title.contains("(library)"), "{}", h.state().found_title);
 }
+
+#[test]
+fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_order() {
+    // Android Studio's All tab puts the recent files that match above the other results, except
+    // the file in the editor (`RecentFilesSEContributor`, `search.everywhere.recent.at.top` on)
+    let f = Fixture::new("recenttop");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let list = |h: &mut Harness<'static, App>, mods, k| {
+        key(h, mods, k);
+        type_text(h, "User");
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().map(|x| (x.name.clone(), x.path.clone())).collect();
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let everywhere = (Modifiers::COMMAND, Key::Num3);
+    let file = (Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    let files_before = list(&mut h, file.0, file.1);
+    let before = list(&mut h, everywhere.0, everywhere.1);
+    assert_ne!(before[0], ("UserCard.kt".into(), card.clone()), "{before:?}");
+    // UserCard.kt is recent; User.kt is in the editor
+    h.state_mut().open_file(&card, None);
+    steps(&mut h, 2);
+    h.state_mut().open_file(&user, None);
+    steps(&mut h, 2);
+    let after = list(&mut h, everywhere.0, everywhere.1);
+    assert_eq!(after[0], ("UserCard.kt".into(), card.clone()), "{after:?}");
+    // the file in the editor is not lifted with it
+    assert_ne!(after[1], ("User.kt".into(), user.clone()), "{after:?}");
+    // the recent file is listed once
+    assert_eq!(after.iter().filter(|x| x.1 == card && x.0 == "UserCard.kt").count(), 1);
+    // Go to File has no recent part
+    assert_eq!(list(&mut h, file.0, file.1), files_before);
+}
