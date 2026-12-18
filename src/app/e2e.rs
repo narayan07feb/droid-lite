@@ -12122,6 +12122,17 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
 }
 
 #[test]
+fn e2e_search_everywhere_a_recent_file_keeps_the_automatic_library_hits() {
+    let java = [("demo/geo/ZqFlint.java", "package demo.geo; public class ZqFlint {}")];
+    let (f, _, mut h) = returned_harness(maven_fixture("recentlib", &java, None, ""));
+    let path = f.config.join("ZqFlint.kt");
+    std::fs::write(&path, "").unwrap();
+    h.state_mut().recent.insert(0, path);
+    let hits = h.state().goto_hits(SearchKind::Everywhere, "ZqFlint", &mut Wide::default());
+    assert_eq!(hits.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["ZqFlint.kt", "ZqFlint"]);
+}
+
+#[test]
 fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let f = Fixture::new("recentorder");
     let dir = "app/src/main/java/com/demo/zq";
@@ -12158,6 +12169,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     assert_eq!(list(&mut h, "")[..2], ["Qa2.kt", "Qa1.kt"]);
     // a `/` in the query matches paths, and the recent files only by name: none on top
     assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
+    assert_eq!(list(&mut h, "Qa:12/3"), ["Qa1.kt", "Qa2.kt"]);
     // one recent file on top (Zq19, once another file is in the editor), then the Files part's
     // 15 of the other 34 (not 16)
     open(&mut h, "Qa1");
@@ -12181,6 +12193,14 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     for n in ["Zq16", "Zq15", "Zq14"] {
         std::fs::remove_file(f.path(&format!("{dir}/{n}.kt"))).unwrap();
     }
+    // Search before the watcher gets a turn, with the deleted files still in the project list.
+    let a = h.state_mut();
+    let stale: Vec<_> = (14..=16).map(|i| f.path(&format!("{dir}/Zq{i}.kt"))).collect();
+    let files = &mut a.project.as_mut().unwrap().files;
+    files.retain(|p| !stale.contains(p));
+    files.extend(stale.iter().cloned());
+    let hits = a.goto_hits(SearchKind::Everywhere, "Zq", &mut Wide::default());
+    assert!(!hits.iter().any(|x| stale.contains(&x.path)));
     let v = list(&mut h, "Zq");
     // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (where the Files part would
     // list another name)
