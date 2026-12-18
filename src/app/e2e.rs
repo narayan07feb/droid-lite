@@ -12189,7 +12189,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     std::fs::write(f.path("Wb.kt"), [0xff, 0xfe]).unwrap();
     h.state_mut().open_file(&f.path("Wb.kt"), None);
     steps(&mut h, 2);
-    assert!(list(&mut h, "Wb").is_empty());
+    assert!(!h.state().recent.contains(&f.path("Wb.kt")));
     // a library file is listed while its archive is there (also under a folder named `x!`); a
     // folder is not a file
     std::fs::create_dir_all(f.path("dm!")).unwrap();
