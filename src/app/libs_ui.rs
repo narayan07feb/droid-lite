@@ -4,7 +4,8 @@
 use super::App;
 use crate::index::{self, Hit};
 use crate::libs::{self, LibSym};
-use std::path::PathBuf;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
 impl App {
@@ -59,16 +60,43 @@ impl App {
             .syms
             .iter()
             .filter(|s| !types_only || s.kind.is_type());
-        let equal = |_: &&LibSym, _: &&LibSym| std::cmp::Ordering::Equal;
+        let near = self.near();
+        let tie = |a: &&LibSym, b: &&LibSym| lib_order(a, b, &near);
         let named = items.clone().map(|s| (&*s.package, None, &*s.name, s));
         qualified
-            .then(|| index::rank_qualified(q, named, limit, equal))
+            .then(|| index::rank_qualified(q, named, limit, tie))
             .flatten()
-            .unwrap_or_else(|| index::rank_by(q, items, |s| &s.name, limit))
+            .unwrap_or_else(|| index::rank_by_tie(q, items, |s| &s.name, limit, tie))
             .into_iter()
             .map(|(score, s)| lib_hit(s, score))
             .collect()
     }
+}
+
+/// Android Studio's order of library items with an equal score ([`index::same_name_order`]): of
+/// one name, one with its source first. The SDK term (`SdkOrLibraryWeigher`) splits none: the
+/// library list has no class of the SDK (`android.jar`).
+fn lib_order(a: &LibSym, b: &LibSym, near: &dyn Fn(&Path) -> index::Near) -> Ordering {
+    let n = |s: &LibSym| {
+        hit_near(&s.source_path().unwrap_or_else(|| s.archive.to_path_buf()), near)
+    };
+    index::same_name_order(&a.name, &b.name, || {
+        ((n(a), [&*a.package, "", &*a.name]), (n(b), [&*b.package, "", &*b.name]))
+    })
+}
+
+/// [`index::Near`] of a hit's path: a library class without its source is no source
+/// (the last term of [`index::Near`], `isCompiledWithoutSource`); the same key in the library part and in the merge.
+pub(super) fn hit_near(p: &Path, near: &dyn Fn(&Path) -> index::Near) -> index::Near {
+    let mut n = near(p);
+    let binary = is_binary_archive(p);
+    if binary {
+        // a class hit in an archive is no module's, even when the archive is in the project
+        // (Go to File lists the archive itself as a project file)
+        n[3] = near(&PathBuf::from(format!("{}!/", p.display())))[3];
+    }
+    n[6] = !binary as u8;
+    n
 }
 
 pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
@@ -86,7 +114,45 @@ pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
     }
 }
 
+/// A file in a library archive (`x.jar!/a/B.java`); a project folder named `z!` is not.
+pub(super) fn is_lib_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let archive = |i: usize| [".jar", ".aar", ".zip"].iter().any(|e| s[..i].ends_with(e));
+    s.match_indices("!/").any(|(i, _)| archive(i))
+}
+
 /// A library file opened from a hit: archives without sources are not opened as text.
 pub(super) fn is_binary_archive(path: &std::path::Path) -> bool {
     !libs::is_archive_path(path) && path.extension().is_some_and(|e| e == "jar" || e == "aar")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_items_of_one_name_go_with_source_first() {
+        let sym = |package: &str, name: &str, source: bool| LibSym {
+            name: name.into(),
+            package: package.into(),
+            kind: crate::kotlin::Kind::Class,
+            composable: false,
+            archive: Path::new("/c/x.jar").into(),
+            entry: source.then(|| format!("{}/{name}.java", package.replace('.', "/")).into()),
+            artifact: "x".into(),
+        };
+        let near = |_: &Path| [0, 1, 0, 0, 0, 0, 1];
+        // a package of the SDK's is no SDK class: with source first
+        let (javax, lib) = (sym("javax.inject", "Inject", false), sym("zz.ui", "Inject", true));
+        assert_eq!(lib_order(&javax, &lib, &near), Ordering::Greater);
+        // with its source before without, before the qualified name
+        let (with, without) = (sym("demo.x", "Card", true), sym("demo.a", "Card", false));
+        assert_eq!(lib_order(&with, &without, &near), Ordering::Less);
+        // else the qualified name
+        let (a, b) = (sym("demo.a", "Card", true), sym("demo.b", "Card", true));
+        assert_eq!(lib_order(&a, &b, &near), Ordering::Less);
+        // the nearer before the qualified name: an open source file first
+        let open = |p: &Path| [p.to_string_lossy().contains("demo/b/") as u8, 1, 0, 0, 0, 0, 1];
+        assert_eq!(lib_order(&a, &b, &open), Ordering::Greater);
+    }
 }

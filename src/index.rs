@@ -698,7 +698,7 @@ impl Index {
         };
         type Item<'x> = (&'x PathBuf, &'x FileSyms, &'x Decl);
         fn parts<'x>(x: &Item<'x>) -> Qualified<'x> {
-            [x.1.package.as_str(), x.2.container.as_deref().unwrap_or(""), x.2.name.as_str()]
+            [x.1.package.as_str(), x.2.outer.as_deref().unwrap_or(""), x.2.name.as_str()]
         }
         let by_path = |a: &Item, b: &Item| {
             let at = || ((near(a.0), parts(a)), (near(b.0), parts(b)));
@@ -1383,6 +1383,32 @@ pub fn rank_paths<'a, T>(
     Some(ranked.into_iter().map(|(s, x)| (s, x.3)).collect())
 }
 
+/// A star query as `rank` matches it. As IntelliJ: one `* ` at the end goes (`foo * ` is `foo `,
+/// the name ends there), then stars at the end take the rest of the name with the spaces before
+/// them (`foo *`); a star inside is a space.
+fn star_query(query: &str) -> String {
+    let q = query.trim_start_matches('*');
+    let q = q.strip_suffix("* ").unwrap_or(q);
+    let q = if q.ends_with('*') { q.trim_end_matches(['*', ' ']) } else { q };
+    q.replace('*', " ")
+}
+
+/// The case term of a Go to list (`qualified`: ranked by [`rank_qualified`], which ranks the part
+/// after the last `.` or `#`): `name` is not written as the query is.
+pub fn other_case(query: &str, qualified: bool, name: &str) -> bool {
+    let dotted = query.strip_prefix('@').unwrap_or(query).replace('#', ".");
+    let query = match dotted.rsplit_once('.') {
+        Some((_, n)) if qualified && !n.is_empty() && n.is_ascii()
+            && !query.contains(['!', '^', '\'', '$', '\\']) => n,
+        _ => query,
+    };
+    let query = query.char_indices().nth(1000).map_or(query, |(i, _)| &query[..i]);
+    let star = query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
+    let query = if star { star_query(query) } else { query.to_string() };
+    let ascii = query.is_ascii() && name.is_ascii();
+    !name.starts_with(if ascii { query.trim() } else { &query })
+}
+
 fn rank<T>(
     query: &str,
     case: CaseMatching,
@@ -1404,12 +1430,7 @@ fn rank<T>(
     let star = goto && query.contains('*') && !query.contains(['!', '^', '\'', '$', '\\']);
     let starred;
     let query = if star {
-        // as IntelliJ: one `* ` at the end goes (`foo * ` is `foo `, the name ends there), then
-        // stars at the end take the rest of the name with the spaces before them (`foo *`)
-        let q = query.trim_start_matches('*');
-        let q = q.strip_suffix("* ").unwrap_or(q);
-        let q = if q.ends_with('*') { q.trim_end_matches(['*', ' ']) } else { q };
-        starred = q.replace('*', " ");
+        starred = star_query(query);
         starred.as_str()
     } else {
         query
@@ -1540,8 +1561,8 @@ pub type Near = [u8; 7];
 
 /// [`Near`] of `p` with `here` the file in the editor (`open`: in a tab; `module`: the module's
 /// folder, none for a library). No file: as Android Studio with no context, every item in the same
-/// folder and an item of no module in the same module (`null == null`). Library hits do not use
-/// it yet: they keep their place after the project's.
+/// folder and an item of no module in the same module (`null == null`). Library hits use it too
+/// (a library path is no module's), in their own order and where they join the project's.
 pub fn near<'a>(
     p: &Path,
     here: Option<&Path>,
@@ -2983,6 +3004,32 @@ mod tests {
     }
 
     #[test]
+    fn other_case_reads_the_query_as_rank_does() {
+        let (z, a) = ("yZ\u{e9}", "YA\u{e9}");
+        // a star is any text (`y*`, `*y`), `* ` at the end goes
+        for q in ["y", "y*", "*y", "y**", "*y*"] {
+            assert!(!other_case(q, false, z) && other_case(q, false, a), "{q}");
+        }
+        // the space stays for a name outside ASCII, goes for an ASCII one (`y * ` is `y `)
+        for q in ["y ", "y * "] {
+            assert!(other_case(q, false, z) && other_case(q, false, a), "{q}");
+            assert!(!other_case(q, false, "yb") && other_case(q, false, "Yb"), "{q}");
+        }
+        // a query outside ASCII against an ASCII name, a space kept
+        assert!(other_case("\u{e9} ", false, "\u{e9}x") && !other_case("\u{e9}", false, "\u{e9}x"));
+        // only the first 1000 characters count
+        let long = "y".repeat(1001);
+        assert!(!other_case(&long, false, &long[..1000]));
+        // a qualified list ranks the part after the last `.` or `#`, `@` dropped
+        for q in ["ui.y", "ui#y", "@ui.y", "a.b.y*"] {
+            assert!(!other_case(q, true, z) && other_case(q, true, a), "{q}");
+            assert!(other_case(q, false, z), "{q}");
+        }
+        // not a qualified list: nucleo's syntax, an empty or non-ASCII last part
+        assert!(other_case("ui.y$", true, z) && other_case("ui.", true, z) && other_case("y.\u{e9}", true, "\u{e9}"));
+    }
+
+    #[test]
     fn go_to_orders_items_of_one_name_as_android_studio() {
         let hit = |h: Hit| {
             let package = h.detail.split_whitespace().nth(1).unwrap_or("").to_string();
@@ -3025,12 +3072,16 @@ mod tests {
         i.update(Path::new("/s/a/B.kt"), "package p\nclass `A-B` {\n    class Widget\n}\n");
         i.update(Path::new("/s/y/C.kt"), "package p.a\nclass Wx\n");
         i.update(Path::new("/s/b/D.kt"), "package `p-a`\nclass Wx\n");
+        i.update(Path::new("/s/z/N.kt"), "package p\nclass A { class Z { class Nw } }\n");
+        i.update(Path::new("/s/a/N.kt"), "package p\nclass B { class Y { class Nw } }\n");
         let under = |q: &str| -> Vec<PathBuf> {
             let v = i.find(q, true, 40, true, &|_| Near::default()).into_iter();
             v.map(|h| h.path).filter(|p| p.starts_with("/s")).collect()
         };
         assert_eq!(under("Widget"), ["/s/z/A.kt", "/s/a/B.kt"].map(PathBuf::from));
         assert_eq!(under("Wx"), ["/s/y/C.kt", "/s/b/D.kt"].map(PathBuf::from));
+        // every outer class: p.A.Z.Widget before p.B.Y.Widget (only the innermost: `Y` before `Z`)
+        assert_eq!(under("Nw"), ["/s/z/N.kt", "/s/a/N.kt"].map(PathBuf::from));
         // an escaped name without its backticks: p.A.Widget before p.`Z`.Widget (the path the
         // other way)
         i.update(Path::new("/b/z/A.kt"), "package p\nclass A {\n    class Widget\n}\n");

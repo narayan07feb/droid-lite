@@ -840,6 +840,14 @@ pub(crate) mod tests {
                     "demo/ui/Modifier.java",
                     "package demo.ui; public interface Modifier {}",
                 ),
+                ("demo/ui/Qaa.java", "package demo.ui; public interface Qaa {}"),
+                ("demo/ui/QA\u{e9}.java", "package demo.ui; public interface QA\\u00e9 {}"),
+                ("demo/ui/qZ\u{e9}.java", "package demo.ui; public interface qZ\\u00e9 {}"),
+                ("demo/ui/WA\u{e9}.java", "package demo.ui; public interface WA\\u00e9 {}"),
+                ("demo/ui/YA\u{e9}.java", "package demo.ui; public interface YA\\u00e9 {}"),
+                ("demo/ui/R\u{e9}.java", "package demo.ui; public interface R\\u00e9 {}"),
+                ("demo/ui/Knob.java", "package demo.ui; public interface Knob {}"),
+                ("demo/ui/Card.java", "package demo.ui; public interface Card {}"),
             ],
         ) else {
             return false;
@@ -866,7 +874,7 @@ pub(crate) mod tests {
                 ("AndroidManifest.xml".into(), b"<manifest/>".to_vec()),
             ],
         );
-        jar(&c.join("demo.lib/core/2.0/ccc/core-2.0-sources.jar"), &[("demo/core/Repo.kt".into(), b"package demo.core\ninterface Repo { fun load(): Int }\n@Composable\nfun CoreButton() {}\ninternal fun hidden() {}\n".to_vec())]);
+        jar(&c.join("demo.lib/core/2.0/ccc/core-2.0-sources.jar"), &[("demo/core/Repo.kt".into(), b"package demo.core\ninterface Repo { fun load(): Int }\n@Composable\nfun CoreButton() {}\ninternal fun hidden() {}\n".to_vec()), ("demo/zed/Card.kt".into(), b"package demo.zed\nclass Card\n".to_vec())]);
         jar(&c.join("demo.lib/core/2.0/ccc/core-2.0.jar"), &[]);
         jar(&c.join("demo.lib/core/1.0/ddd/core-1.0.jar"), &[]);
         true
