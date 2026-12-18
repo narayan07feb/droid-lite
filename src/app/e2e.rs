@@ -12107,7 +12107,9 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
     assert_eq!(after[0], ("UserCard.kt".into(), card.clone()), "{after:?}");
     // the file in the editor is not lifted with it: the rest keeps the earlier first hit
     assert_eq!(after[1], before[0], "{after:?}");
-    // in the recent group the better match first, before the newer one
+    // in the recent group the better match first, before the newer one (UserCard.kt)
+    h.state_mut().open_file(&card, None);
+    steps(&mut h, 2);
     h.state_mut().open_file(&f.path("build.gradle.kts"), None);
     steps(&mut h, 2);
     let v = list(&mut h, everywhere.0, everywhere.1);
@@ -12177,4 +12179,13 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     h.state_mut().open_file(&f.path("Wq.jar"), None);
     steps(&mut h, 2);
     assert_eq!(list(&mut h, "")[0], "Zq15.kt");
+    // a library file is listed while its archive is there; a folder is not a file
+    let r = &mut h.state_mut().recent;
+    r.insert(0, f.path("Wq.jar!/a/Qz.kt"));
+    r.insert(0, f.path("gone.jar!/a/Qz.kt"));
+    std::fs::create_dir_all(f.path("Zd.kt")).unwrap();
+    r.insert(0, f.path("Zd.kt"));
+    let qz = list(&mut h, "Qz");
+    assert_eq!(qz, ["Qz.kt"]);
+    assert!(list(&mut h, "Zd").is_empty());
 }
