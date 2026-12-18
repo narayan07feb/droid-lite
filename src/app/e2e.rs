@@ -12105,8 +12105,8 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
     steps(&mut h, 2);
     let after = list(&mut h, everywhere.0, everywhere.1);
     assert_eq!(after[0], ("UserCard.kt".into(), card.clone()), "{after:?}");
-    // the file in the editor is not lifted with it
-    assert_ne!(after[1], ("User.kt".into(), user.clone()), "{after:?}");
+    // the file in the editor is not lifted with it: the rest keeps the earlier first hit
+    assert_eq!(after[1], before[0], "{after:?}");
     // the recent file is listed once
     assert_eq!(after.iter().filter(|x| x.1 == card && x.0 == "UserCard.kt").count(), 1);
     // Go to File has no recent part
@@ -12140,6 +12140,8 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     open(&mut h, "Qa2");
     open(&mut h, "Zq19");
     assert_eq!(list(&mut h, "Qa"), ["Qa2.kt", "Qa1.kt"]);
+    // an empty query lists the recent files, newest first
+    assert_eq!(list(&mut h, "")[..2], ["Qa2.kt", "Qa1.kt"]);
     // a `/` in the query matches paths, and the recent files only by name: none on top
     assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
     // one recent file on top, then the Files part's 15 of the other 21 (not 16)
@@ -12154,4 +12156,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let newest: Vec<String> = zq.iter().rev().take(15).map(|n| format!("{n}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
     assert_eq!(v.len(), 20, "{v:?}");
+    // a recent file deleted from the disk is not on top
+    std::fs::remove_file(f.path(&format!("{dir}/Zq16.kt"))).unwrap();
+    assert_eq!(list(&mut h, "Zq")[0], "Zq15.kt");
 }

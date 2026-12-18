@@ -3402,7 +3402,11 @@ impl App {
                 let editor = self.tabs.get(self.active).map(|t| &t.path);
                 let top = match name.contains('/') {
                     true => Vec::new(),
-                    false => files(name, &mut self.recent.iter().filter(|p| Some(*p) != editor), 15, true),
+                    false => {
+                        // a file gone from the disk is not listed (IntelliJ's `isValid`)
+                        let live = |p: &&PathBuf| libs_ui::is_lib_path(p) || p.exists();
+                        files(name, &mut self.recent.iter().filter(|p| Some(*p) != editor).filter(live), 15, true)
+                    }
                 };
                 // a file listed on top is not listed again, and does not count in the 15
                 let mut f = files(name, &mut self.project.iter().flat_map(|p| p.files.iter()), 15 + top.len(), false);
