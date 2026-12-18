@@ -122,16 +122,18 @@ pub(super) fn is_lib_path(p: &Path) -> bool {
 }
 
 /// The archive of a file in a library archive (`x.jar` of `x.jar!/a/B.java`), the first part
-/// named so with more after it; the folders before it keep their bytes.
+/// named so with more after it; every name keeps its bytes.
 pub(super) fn lib_archive(p: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let mut at = PathBuf::new();
     for c in p.components() {
         at.push(c);
-        let name = c.as_os_str().to_str().and_then(|n| n.strip_suffix('!'));
-        if let Some(n) = name.filter(|n| [".jar", ".aar", ".zip"].iter().any(|e| n.ends_with(e)))
+        let name = c.as_os_str().as_bytes().strip_suffix(b"!");
+        let archive = |n: &&[u8]| [&b".jar"[..], b".aar", b".zip"].iter().any(|e| n.ends_with(e));
+        if let Some(n) = name.filter(archive)
             && at != p
         {
-            return Some(at.with_file_name(n));
+            return Some(at.with_file_name(std::ffi::OsStr::from_bytes(n)));
         }
     }
     None

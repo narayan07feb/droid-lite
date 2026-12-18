@@ -12183,7 +12183,7 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     }
     let v = list(&mut h, "Zq");
     // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (where the Files part would
-    // list Zq15)
+    // list another name)
     let newest: Vec<String> =
         (0..14).rev().chain([19]).map(|i| format!("Zq{i:02}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
@@ -12201,12 +12201,12 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     // a library file is listed while its archive is there (also under a folder named `x!`); a
     // folder is not a file
     std::fs::create_dir_all(f.path("dm!")).unwrap();
-    std::fs::write(f.path("dm!/Wq.jar"), "").unwrap();
+    std::fs::write(f.path("dm!/Wn.jar"), "").unwrap();
     std::fs::create_dir_all(f.path("Zd.kt")).unwrap();
     let r = &mut h.state_mut().recent;
     r.insert(0, f.path("Wq.jar!/a/Qz.kt"));
     r.insert(0, f.path("gone.jar!/a/Qzz.kt"));
-    r.insert(0, f.path("dm!/Wq.jar!/a/Qx.kt"));
+    r.insert(0, f.path("dm!/Wn.jar!/a/Qx.kt"));
     r.insert(0, f.path("Zd.kt"));
     assert_eq!(list(&mut h, "Qz"), ["Qz.kt"]);
     assert_eq!(list(&mut h, "Qx"), ["Qx.kt"]);
