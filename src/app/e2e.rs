@@ -12158,6 +12158,8 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let newest: Vec<String> = zq.iter().rev().take(15).map(|n| format!("{n}.kt")).collect();
     assert_eq!(v[..15], newest[..], "{v:?}");
     assert_eq!(v.len(), 20, "{v:?}");
+    // after them the Files part in its name order, with the 3 older recent files (not on top)
+    assert_eq!(v[15..], ["Zq00.kt", "Zq01.kt", "Zq17.kt", "Zq18.kt", "Zq19.kt"], "{v:?}");
     // a recent file deleted from the disk is not on top
     std::fs::remove_file(f.path(&format!("{dir}/Zq16.kt"))).unwrap();
     assert_eq!(list(&mut h, "Zq")[0], "Zq15.kt");
