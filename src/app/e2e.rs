@@ -12076,3 +12076,168 @@ fn e2e_returned_find_references_before_the_file_pass_keeps_the_resolver_answer()
     wait(&mut h, "references", |a| a.goto_pending.is_none() && a.find_rx.is_none());
     assert!(!h.state().found_title.contains("(library)"), "{}", h.state().found_title);
 }
+
+#[test]
+fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_order() {
+    // Android Studio's All tab puts the recent files that match above the other results, except
+    // the file in the editor (`RecentFilesSEContributor`, `search.everywhere.recent.at.top` on)
+    let f = Fixture::new("recenttop");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let list = |h: &mut Harness<'static, App>, mods, k| {
+        key(h, mods, k);
+        type_text(h, "User");
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().map(|x| (x.name.clone(), x.path.clone())).collect();
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let everywhere = (Modifiers::COMMAND, Key::Num3);
+    let file = (Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    let files_before = list(&mut h, file.0, file.1);
+    let before = list(&mut h, everywhere.0, everywhere.1);
+    assert_ne!(before[0], ("UserCard.kt".into(), card.clone()), "{before:?}");
+    // UserCard.kt is recent; User.kt is in the editor
+    h.state_mut().open_file(&card, None);
+    steps(&mut h, 2);
+    h.state_mut().open_file(&user, None);
+    steps(&mut h, 2);
+    let after = list(&mut h, everywhere.0, everywhere.1);
+    assert_eq!(after[0], ("UserCard.kt".into(), card.clone()), "{after:?}");
+    // the file in the editor is not lifted with it: the rest keeps the earlier first hit
+    assert_eq!(after[1], before[0], "{after:?}");
+    // in the recent group the better match first, before the newer one (UserCard.kt)
+    h.state_mut().open_file(&card, None);
+    steps(&mut h, 2);
+    h.state_mut().open_file(&f.path("build.gradle.kts"), None);
+    steps(&mut h, 2);
+    assert_eq!(h.state().recent[1..3], [card.clone(), user.clone()]);
+    let v = list(&mut h, everywhere.0, everywhere.1);
+    assert_eq!(v[..2], [("User.kt".into(), user.clone()), ("UserCard.kt".into(), card.clone())], "{v:?}");
+    // the recent file is listed once
+    assert_eq!(after.iter().filter(|x| x.1 == card && x.0 == "UserCard.kt").count(), 1);
+    // Go to File has no recent part
+    assert_eq!(list(&mut h, file.0, file.1), files_before);
+}
+
+#[test]
+fn e2e_search_everywhere_a_recent_file_keeps_the_automatic_library_hits() {
+    let java = [("demo/geo/ZqFlint.java", "package demo.geo; public class ZqFlint {}")];
+    let (f, _, mut h) = returned_harness(maven_fixture("recentlib", &java, None, ""));
+    let path = f.config.join("ZqFlint.kt");
+    std::fs::write(&path, "").unwrap();
+    h.state_mut().recent.insert(0, path);
+    let hits = h.state().goto_hits(SearchKind::Everywhere, "ZqFlint", &mut Wide::default());
+    assert_eq!(hits.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["ZqFlint.kt", "ZqFlint"]);
+}
+
+#[test]
+fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
+    let f = Fixture::new("recentorder");
+    let dir = "app/src/main/java/com/demo/zq";
+    std::fs::create_dir_all(f.path(dir)).unwrap();
+    for n in ["Qa1", "Qa2"].iter().map(|s| s.to_string()).chain((0..35).map(|i| format!("Zq{i:02}"))) {
+        std::fs::write(f.path(&format!("{dir}/{n}.kt")), "").unwrap();
+    }
+    let mut h = f.harness();
+    let list = |h: &mut Harness<'static, App>, q: &str| {
+        key(h, Modifiers::COMMAND, Key::Num3);
+        type_text(h, q);
+        let s = h.state().search.as_ref().unwrap();
+        let v: Vec<_> = s.hits.iter().map(|x| x.name.clone()).collect();
+        key(h, Modifiers::NONE, Key::Escape);
+        v
+    };
+    let open = |h: &mut Harness<'static, App>, n: &str| {
+        h.state_mut().open_file(&f.path(&format!("{dir}/{n}.kt")), None);
+        steps(h, 2);
+    };
+    // equal scores: the newest first (Qa2 before Qa1), not the name order of the Files part
+    assert_eq!(list(&mut h, "Qa"), ["Qa1.kt", "Qa2.kt"]);
+    open(&mut h, "Qa1");
+    open(&mut h, "Qa2");
+    open(&mut h, "Zq19");
+    assert_eq!(list(&mut h, "Qa"), ["Qa2.kt", "Qa1.kt"]);
+    // Go to File keeps its name order
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "Qa");
+    let v: Vec<_> = h.state().search.as_ref().unwrap().hits.iter().map(|x| x.name.clone()).collect();
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(v, ["Qa1.kt", "Qa2.kt"]);
+    // an empty query lists the recent files, newest first
+    assert_eq!(list(&mut h, "")[..2], ["Qa2.kt", "Qa1.kt"]);
+    // a `/` in the query matches paths, and the recent files only by name: none on top
+    assert_eq!(list(&mut h, "zq/Qa"), ["Qa1.kt", "Qa2.kt"]);
+    assert_eq!(list(&mut h, "Qa:12/3"), ["Qa1.kt", "Qa2.kt"]);
+    // one recent file on top (Zq19, once another file is in the editor), then the Files part's
+    // 15 of the other 34 (not 16)
+    open(&mut h, "Qa1");
+    let v = list(&mut h, "Zq");
+    assert_eq!((v.len(), v[0].as_str()), (16, "Zq19.kt"), "{v:?}");
+    assert_eq!(v.iter().filter(|n| *n == "Zq19.kt").count(), 1);
+    // 15 recent files at most, newest first; the Files part still gives its own 15 after them
+    let zq: Vec<String> = (0..17).map(|i| format!("Zq{i:02}")).collect();
+    for n in &zq {
+        open(&mut h, n);
+    }
+    open(&mut h, "Qa1");
+    let v = list(&mut h, "Zq");
+    let newest: Vec<String> = zq.iter().rev().take(15).map(|n| format!("{n}.kt")).collect();
+    assert_eq!(v[..15], newest[..], "{v:?}");
+    assert_eq!(v.len(), 30, "{v:?}");
+    // after them the Files part's 15 in its name order, with the 3 older recent files (not on top)
+    let rest: Vec<String> = [0, 1].into_iter().chain(17..30).map(|i| format!("Zq{i:02}.kt")).collect();
+    assert_eq!(v[15..], rest[..], "{v:?}");
+    // a recent file deleted from the disk is not on top
+    for n in ["Zq16", "Zq15", "Zq14"] {
+        std::fs::remove_file(f.path(&format!("{dir}/{n}.kt"))).unwrap();
+    }
+    // Search before the watcher gets a turn, with the deleted files still in the project list.
+    let a = h.state_mut();
+    let stale: Vec<_> = (14..=16).map(|i| f.path(&format!("{dir}/Zq{i}.kt"))).collect();
+    let files = &mut a.project.as_mut().unwrap().files;
+    files.retain(|p| !stale.contains(p));
+    files.extend(stale.iter().cloned());
+    let hits = a.goto_hits(SearchKind::Everywhere, "Zq", &mut Wide::default());
+    assert!(!hits.iter().any(|x| stale.contains(&x.path)));
+    let v = list(&mut h, "Zq");
+    // and still 15 on top: Zq13 down to Zq00, then the older Zq19 (where the Files part would
+    // list another name)
+    let newest: Vec<String> =
+        (0..14).rev().chain([19]).map(|i| format!("Zq{i:02}.kt")).collect();
+    assert_eq!(v[..15], newest[..], "{v:?}");
+    // a jar without sources (it opens no tab) is not on top
+    std::fs::write(f.path("Wq.jar"), "").unwrap();
+    h.state_mut().open_file(&f.path("Wq.jar"), None);
+    steps(&mut h, 2);
+    assert!(!h.state().recent.contains(&f.path("Wq.jar")));
+    assert_eq!(list(&mut h, "")[0], "Zq13.kt");
+    // a file that cannot be read opens no tab and is not recent
+    std::fs::write(f.path("Wb.kt"), [0xff, 0xfe]).unwrap();
+    h.state_mut().open_file(&f.path("Wb.kt"), None);
+    steps(&mut h, 2);
+    assert!(!h.state().recent.contains(&f.path("Wb.kt")));
+    // a library file is listed while its archive is there (also under a folder named `x!`); a
+    // folder is not a file
+    std::fs::create_dir_all(f.path("dm!")).unwrap();
+    std::fs::write(f.path("dm!/Wn.jar"), "").unwrap();
+    std::fs::create_dir_all(f.path("Zd.kt")).unwrap();
+    let r = &mut h.state_mut().recent;
+    r.insert(0, f.path("Wq.jar!/a/Qz.kt"));
+    r.insert(0, f.path("gone.jar!/a/Qzz.kt"));
+    r.insert(0, f.path("dm!/Wn.jar!/a/Qx.kt"));
+    r.insert(0, f.path("Zd.kt"));
+    assert_eq!(list(&mut h, "Qz"), ["Qz.kt"]);
+    assert_eq!(list(&mut h, "Qx"), ["Qx.kt"]);
+    assert!(list(&mut h, "Zd").is_empty());
+    // a full history of 50: the 35 newest are gone, so the 15 on top come from its very end
+    let r = &mut h.state_mut().recent;
+    r.clear();
+    r.extend((b'A'..=b'G').map(char::from).flat_map(|l| (0..5).map(move |i| format!("Zq{l}{i}"))).map(|n| f.path(&format!("{dir}/{n}.kt"))));
+    r.extend((20..35).rev().map(|i| f.path(&format!("{dir}/Zq{i}.kt"))));
+    assert_eq!(h.state().recent.len(), 50);
+    let v = list(&mut h, "Zq");
+    let oldest: Vec<String> = (20..35).rev().map(|i| format!("Zq{i}.kt")).collect();
+    assert_eq!(v[..15], oldest[..], "{v:?}");
+}

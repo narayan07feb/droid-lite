@@ -121,6 +121,24 @@ pub(super) fn is_lib_path(p: &Path) -> bool {
     s.match_indices("!/").any(|(i, _)| archive(i))
 }
 
+/// The archive of a file in a library archive (`x.jar` of `x.jar!/a/B.java`), the first part
+/// named so with more after it; every name keeps its bytes.
+pub(super) fn lib_archive(p: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut at = PathBuf::new();
+    for c in p.components() {
+        at.push(c);
+        let name = c.as_os_str().as_bytes().strip_suffix(b"!");
+        let archive = |n: &&[u8]| [&b".jar"[..], b".aar", b".zip"].iter().any(|e| n.ends_with(e));
+        if let Some(n) = name.filter(archive)
+            && at != p
+        {
+            return Some(at.with_file_name(std::ffi::OsStr::from_bytes(n)));
+        }
+    }
+    None
+}
+
 /// A library file opened from a hit: archives without sources are not opened as text.
 pub(super) fn is_binary_archive(path: &std::path::Path) -> bool {
     !libs::is_archive_path(path) && path.extension().is_some_and(|e| e == "jar" || e == "aar")

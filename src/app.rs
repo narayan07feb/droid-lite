@@ -1229,9 +1229,6 @@ impl App {
 
     fn show_file_text(&mut self, path: &Path, offset: Option<usize>, read: Option<Preread>) {
         self.select_merged_manifest(None);
-        self.recent.retain(|p| p != path);
-        self.recent.insert(0, path.to_path_buf());
-        self.recent.truncate(MAX_RECENT);
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active = i;
         } else {
@@ -1267,6 +1264,10 @@ impl App {
                 self.start_lsp();
             }
         }
+        // only a file shown in a tab is recent (Android Studio's editor history)
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
         let tab = &mut self.tabs[self.active];
         tab.goto = Some(offset.unwrap_or(tab.cursor));
     }
@@ -3155,10 +3156,12 @@ impl App {
         } else {
             (every && chose(SearchKind::Class)).then_some(true)
         };
+        // Recent files stay above the results and do not prevent an automatic library search.
+        let mut top = Vec::new();
+        let mut hits = self.search_hits(kind, q, lib, &mut top);
         if !libs {
-            return self.search_hits(kind, q, lib);
+            return hits;
         }
-        let hits = self.search_hits(kind, q, lib);
         // a `/command ` at the start is not part of the pattern (Java's `^/\S+\s*`)
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
         let pattern = match q.strip_prefix('/') {
@@ -3171,11 +3174,14 @@ impl App {
             wide.set(kind, true);
             wide.not_found = Some(pattern.to_string());
             // the project part is empty: the wide list is the library part alone
-            let mut v = self.lib_part(kind, q, false);
-            v.sort_by_key(|h| std::cmp::Reverse(h.score));
-            return v;
+            hits = self.lib_part(kind, q, false);
+            hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         }
-        hits
+        if top.is_empty() {
+            return hits;
+        }
+        top.extend(hits);
+        top
     }
 
     /// [`index::near`] with the active tab as Android Studio's context (the file in the editor).
@@ -3237,7 +3243,7 @@ impl App {
 
     /// `lib`: with the library items (Android Studio's "include non-project items"), in Search
     /// Everywhere only the classes when `Some(true)`.
-    fn search_hits(&self, kind: SearchKind, q: &str, lib: Option<bool>) -> Vec<Hit> {
+    fn search_hits(&self, kind: SearchKind, q: &str, lib: Option<bool>, top: &mut Vec<Hit>) -> Vec<Hit> {
         let root = self
             .project
             .as_ref()
@@ -3393,14 +3399,29 @@ impl App {
                 let v = self.index.read().find(sym, false, 30, false, &near);
                 let lib = lib.map(|types| self.lib_part(kind, q, types));
                 let mut v = merge(sym, false, v, lib.unwrap_or_default());
+                // Android Studio's recent files on top (`RecentFilesSEContributor`, on by
+                // `search.everywhere.recent.at.top`): the history newest first without the file in
+                // the editor, by score, then that order; matched on the name only, so a `/` finds none
+                let name = &index::goto_name(q, None);
+                let editor = self.tabs.get(self.active).map(|t| &t.path);
+                let mut checked = Vec::new();
+                if !q.contains('/') {
+                    let recent = &mut self.recent.iter().filter(|p| Some(*p) != editor);
+                    // a file gone from the disk is not listed (IntelliJ's `isValid`), a library
+                    // file while its archive is there; only the matches are checked
+                    let live = |h: &Hit| {
+                        checked.push(h.path.clone());
+                        libs_ui::lib_archive(&h.path).as_deref().unwrap_or(&h.path).is_file()
+                    };
+                    top.extend(files(name, recent, MAX_RECENT, true).into_iter().filter(live).take(15));
+                }
+                // Neither a file on top nor a stale project entry counts in the Files part's 15.
+                let mut f = files(name, &mut self.project.iter().flat_map(|p| p.files.iter()), 15 + checked.len(), false);
+                f.retain(|h| !checked.contains(&h.path));
+                f.truncate(15);
                 // the files keep their own order (by name without the extension), after the
                 // symbols of an equal score as on master
-                v.extend(files(
-                    &index::goto_name(q, None),
-                    &mut self.project.iter().flat_map(|p| p.files.iter()),
-                    15,
-                    false,
-                ));
+                v.extend(f);
                 v.sort_by_key(|h| std::cmp::Reverse(h.score));
                 v
             }
