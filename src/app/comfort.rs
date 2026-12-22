@@ -410,6 +410,7 @@ impl App {
             "tree_view": self.tree_view.name(),
             "variant": self.variant,
             "structure": self.show_structure,
+            "recent": self.recent.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         });
         let text = v.to_string();
         let h = hash(&text);
@@ -478,6 +479,34 @@ impl App {
             self.active = a;
         }
         self.history.clear();
+    }
+
+    /// Recent files of the last session of this project in their saved order (reopening the tabs
+    /// put those first), after `opened`: files opened before the project was ready. A file that
+    /// is gone is not listed, a library file while its archive is there (as Search Everywhere).
+    pub(super) fn restore_recent(&mut self, opened: Vec<PathBuf>) {
+        let Some(v) = self
+            .project
+            .as_ref()
+            .and_then(|p| session_file(&p.root))
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            return;
+        };
+        let Some(saved) = v["recent"].as_array() else {
+            return; // a session file from before: the reopened tabs stay recent
+        };
+        let live = |p: &PathBuf| super::libs_ui::lib_archive(p).as_deref().unwrap_or(p).is_file();
+        let saved = saved.iter().filter_map(Value::as_str).map(PathBuf::from).filter(live);
+        let mut recent = opened;
+        for p in saved.chain(std::mem::take(&mut self.recent)) {
+            if !recent.contains(&p) {
+                recent.push(p);
+            }
+        }
+        recent.truncate(super::MAX_RECENT);
+        self.recent = recent;
     }
 
     /// Saves every edited tab, as IntelliJ does when the window loses focus (and on quit). A tab
