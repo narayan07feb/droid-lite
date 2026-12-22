@@ -10356,6 +10356,30 @@ class Use {
     }
 
     #[test]
+    fn a_local_used_as_a_receiver_in_a_condition_still_chains() {
+        // a contract narrows only what is passed to its function (`returns(true) implies (v is T)`):
+        // `a.hashCode()` / `a.toString()` in a condition (`f*`) chains; the local as an argument, under
+        // a project or library extension or a property (a getter may have such a contract on its
+        // receiver, Kotlin 2.2.20) keeps the earlier answer (`k*`)
+        let kt = "package demo.app\nimport demo.lib.Factory\nfun Any.isOk() = true\nfun f1(api: Factory) {\n    val a = api.make()\n    if (a.hashCode() > 0) { a.open() }\n}\nfun f2(api: Factory) {\n    val a = api.make()\n    println(a.hashCode())\n    a.open()\n}\nfun f3(api: Factory) {\n    val a = api.make()\n    if (a?.hashCode() == 0) {}\n    a.open()\n}\nfun kp(api: Factory) {\n    val a = api.make()\n    if (check(a.size)) { a.open() }\n}\nfun f5(api: Factory) {\n    val a = api.make()\n    while (a.hashCode() > 0) { a.open() }\n}\nfun f7(api: Factory) {\n    val a = api.make()\n    if (a.toString().isNotEmpty()) { a.open() }\n}\nfun k1(api: Factory) {\n    val a = api.make()\n    if (check(a)) { a.open() }\n}\nfun k2(api: Factory) {\n    val a = api.make()\n    println(a)\n    a.open()\n}\nfun k3(api: Factory) {\n    val a = api.make()\n    if (a.isOk()) { a.open() }\n}\nfun k4(api: Factory) {\n    val a = api.make()\n    if (check(1, a)) { a.open() }\n}\nfun k5(api: Factory) {\n    val a = api.make()\n    if (a is Comparable<*>) { a.open() }\n}\nfun k6(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial()) { a.open() }\n}\nfun k7(api: Factory) {\n    val a = api.make()\n    if (a?.isSpecial<Any>() == true) { a.open() }\n}\nfun kq(api: Factory) {\n    val a = api.make()\n    if (a.size < 3 && a.ok) { a.open() }\n}\nfun k8(api: Factory) {\n    val a = api.make()\n    if (a.equals(\"x\", ignoreCase = true)) { a.open() }\n}\nfun k9(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial<((String) -> Unit)?>()) { a.open() }\n}\nfun ka(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial test@ { true }) { a.open() }\n}\nfun kb(api: Factory) {\n    val a = api.make()\n    if (a.toString() { true }) { a.open() }\n}\nfun kc(api: Factory) {\n    val a = api.make()\n    if (a.size < limit) { a.open() }\n}\nfun kd(api: Factory) {\n    val a = api.make()\n    a.requireSpecial()\n    println(a.size)\n    a.open()\n}\nfun ke(api: Factory) {\n    val a = api.make()\n    if (a.toString() test@ { true }) { a.open() }\n}\nfun kf(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial @Marker { true }) { a.open() }\n}\nfun kg(api: Factory) {\n    val a = api.make()\n    (a).requireSpecial()\n    println(a.size)\n    a.open()\n}\nfun kh(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial static@ { true }) { a.open() }\n}\n";
+        let (i, t) = project(&[("/p/Use.kt", kt)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/Use.kt")).unwrap();
+        let mut seen = 0;
+        for (at, _) in kt.match_indices("open()") {
+            let fun = &kt[kt[..at].rfind("fun ").unwrap() + 4..][..2];
+            let got = r.resolve_for_goto(&f, at);
+            let chained = matches!(&got, Res::Lib(c) if c.via.as_ref().is_some_and(|c| c.member == "make"));
+            assert_eq!(chained, fun.starts_with('f'), "{fun}: {got:?}");
+            if !chained {
+                assert_eq!(got, r.resolve(&f, at), "{fun}");
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 24);
+    }
+
+    #[test]
     fn only_a_whole_library_value_is_chained() {
         let kt = "package app\nimport demo.web.Address.Companion.toAddressOrNull\nimport demo.web.Address.Companion.now\nimport demo.time.Instant\nimport demo.lib.Factory\nfun f(api: Factory, xs: List<String>, key: String, t: Instant) {\n    val u = xs.firstOrNull() ?: return\n    u.save()\n    val w = key.padStart(3)\n    w.keep()\n    val p = key to \"x\".toAddressOrNull()\n    p.second\n    val c = \"x\".toAddressOrNull() as Any\n    c.hashCode()\n    (api.maybeA() ?: api.makeB()).open()\n    val target = api.maybeA() ?: api.makeB()\n    target.open()\n    t.now()\n}\n";
         let (i, tx) = project(&[("/p/app/Use.kt", kt)]);
