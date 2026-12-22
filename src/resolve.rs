@@ -503,6 +503,29 @@ impl FileInfo {
             }
         }
         let from = self.toks.partition_point(|t| t.range.start <= declaration);
+        // Every earlier use of the local is a plain `a.hashCode()` / `a.toString()` (a member of
+        // `Any` wins over an extension, unless the file imports one by that name): nothing passed
+        // it to a contract. Any other use keeps the rule below: an argument, `(a)`, another call or
+        // even a property read (a library extension, also a getter, may have a contract on its
+        // receiver, `this@f is T`).
+        let imported = self.read_imports(true).named;
+        let shown = |i: usize| {
+            let dot = match (self.t(i + 1), self.t(i + 2)) {
+                (".", _) => i + 1,
+                ("?", ".") => i + 2,
+                _ => return false,
+            };
+            let (name, open) = (dot + 1, dot + 2);
+            let after = open + 2;
+            matches!(self.t(name), "hashCode" | "toString")
+                && !imported.contains_key(self.t(name))
+                && self.t(open) == "(" && self.t(open + 1) == ")"
+                && !matches!(self.t(after), "{" | "@") && !self.ident(after) && self.t(after + 1) != "@"
+                && self.kind(after) != Some(Tok::Annotation)
+        };
+        if (from..site).filter(|&i| self.name(i) == self.name(site)).all(shown) {
+            return false;
+        }
         (from..site).filter(|&i| self.name(i) == self.name(site)).any(|i| {
             // An earlier argument may be passed to a contract, including in a condition or guard.
             (from..i).rev().any(|k| self.t(k) == "(" && !self.newline_before(k)
