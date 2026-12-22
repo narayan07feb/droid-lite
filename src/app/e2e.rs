@@ -12122,6 +12122,76 @@ fn e2e_search_everywhere_lists_a_recent_file_first_but_go_to_file_keeps_its_orde
 }
 
 #[test]
+fn e2e_recent_files_are_kept_across_restarts_per_project() {
+    // Android Studio keeps a project's editor history (Recent Files) when the IDE starts again
+    let f = Fixture::new("recentkeep");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let user = f.path("app/src/main/java/com/demo/data/User.kt");
+    let gradle = f.path("build.gradle.kts");
+    let gone = f.path("app/src/main/java/com/demo/Gone.kt");
+    std::fs::write(&gone, "package com.demo\nclass Gone\n").unwrap();
+    {
+        let mut h = f.harness();
+        for p in [&gone, &card, &gradle, &user] {
+            open(&mut h, p);
+        }
+        // a closed tab stays recent; a file shown again goes to the top
+        for p in [&gone, &card] {
+            let i = h.state().tabs.iter().position(|t| t.path == *p).unwrap();
+            h.state_mut().close_tab(i);
+        }
+        open(&mut h, &gradle);
+        let want = [gradle.clone(), user.clone(), card.clone(), gone.clone()];
+        assert_eq!(h.state().recent, want);
+        h.state_mut().save_session(true);
+    }
+    std::fs::remove_file(&gone).unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "session", |a| a.tabs.len() == 2);
+    // the saved order, not the order the tabs opened in; the deleted file is not listed
+    assert_eq!(h.state().recent, [gradle.clone(), user.clone(), card.clone()]);
+    // a library file is kept while its archive is there; at most 50 are kept
+    std::fs::write(f.path("Wq.jar"), "").unwrap();
+    let (lib, lib_gone) = (f.path("Wq.jar!/a/Qz.kt"), f.path("gone.jar!/a/Qzz.kt"));
+    let many: Vec<PathBuf> = (0..60)
+        .map(|i| {
+            let p = f.path(&format!("app/n{i}.txt"));
+            std::fs::write(&p, "x\n").unwrap();
+            p
+        })
+        .collect();
+    h.state_mut().recent = [lib.clone(), lib_gone].into_iter().chain(many.clone()).collect();
+    h.state_mut().save_session(true);
+    drop(h);
+    // a file opened at the start (`DROID_LITE_OPEN`) goes on top of the saved list
+    // SAFETY: the SERIAL lock is held (the fixture), so no other test reads the environment.
+    unsafe { std::env::set_var("DROID_LITE_OPEN", &card) };
+    let mut h = f.harness();
+    unsafe { std::env::remove_var("DROID_LITE_OPEN") };
+    wait(&mut h, "ready", |a| a.indexing.is_none() && a.project.is_some());
+    let want: Vec<PathBuf> = [card.clone(), lib].into_iter().chain(many[..48].iter().cloned()).collect();
+    assert_eq!(h.state().recent, want);
+    // each project has its own list, also when the switch comes within a second of a change
+    let a = f.root.clone();
+    let b = other_project("recentkeep");
+    let b_kt = b.join("app/src/main/java/b/B.kt");
+    let ctx = h.ctx.clone();
+    let switch = |h: &mut Harness<'static, App>, to: &Path| {
+        h.state_mut().open_project(to, &ctx);
+        wait(h, "switch", |s| {
+            s.indexing.is_none() && s.project.as_ref().is_some_and(|p| p.root == to)
+        });
+    };
+    switch(&mut h, &b);
+    assert!(h.state().recent.is_empty(), "{:?}", h.state().recent);
+    open(&mut h, &b_kt);
+    switch(&mut h, &a);
+    assert_eq!(h.state().recent, want);
+    switch(&mut h, &b);
+    assert_eq!(h.state().recent, [b_kt]);
+}
+
+#[test]
 fn e2e_search_everywhere_a_recent_file_keeps_the_automatic_library_hits() {
     let java = [("demo/geo/ZqFlint.java", "package demo.geo; public class ZqFlint {}")];
     let (f, _, mut h) = returned_harness(maven_fixture("recentlib", &java, None, ""));

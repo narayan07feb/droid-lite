@@ -1046,6 +1046,8 @@ impl App {
         self.copy_error = None;
         self.drop_after_saves("another project opened");
         self.backups_kept(&[]);
+        self.save_session(true); // also a change of the last second (the save waits a second)
+        self.session_saved.0 = 0; // the next project's first save writes, also when it looks the same
         for t in std::mem::take(&mut self.tabs) {
             self.forget_tab(&t);
         }
@@ -1152,9 +1154,11 @@ impl App {
         self.load_avds(ctx);
         self.load_plugins(ctx);
         self.start_lib_index(ctx);
+        let opened = self.recent.clone();
         if self.tabs.is_empty() {
             self.restore_session();
         }
+        self.restore_recent(opened);
         self.recover_unsaved();
         if self.tabs.iter().any(|t| is_code(&t.path)) {
             self.start_lsp();
