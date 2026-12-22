@@ -503,6 +503,29 @@ impl FileInfo {
             }
         }
         let from = self.toks.partition_point(|t| t.range.start <= declaration);
+        // Every earlier use of the local is a plain `a.hashCode()` / `a.toString()` (a member of
+        // `Any` wins over an extension, unless the file imports one by that name): nothing passed
+        // it to a contract. Any other use keeps the rule below: an argument, `(a)`, another call or
+        // even a property read (a library extension, also a getter, may have a contract on its
+        // receiver, `this@f is T`).
+        let imported = self.read_imports(true).named;
+        let shown = |i: usize| {
+            let dot = match (self.t(i + 1), self.t(i + 2)) {
+                (".", _) => i + 1,
+                ("?", ".") => i + 2,
+                _ => return false,
+            };
+            let (name, open) = (dot + 1, dot + 2);
+            let after = open + 2;
+            matches!(self.t(name), "hashCode" | "toString")
+                && !imported.contains_key(self.t(name))
+                && self.t(open) == "(" && self.t(open + 1) == ")"
+                && !matches!(self.t(after), "{" | "@") && !self.ident(after) && self.t(after + 1) != "@"
+                && self.kind(after) != Some(Tok::Annotation)
+        };
+        if (from..site).filter(|&i| self.name(i) == self.name(site)).all(shown) {
+            return false;
+        }
         (from..site).filter(|&i| self.name(i) == self.name(site)).any(|i| {
             // An earlier argument may be passed to a contract, including in a condition or guard.
             (from..i).rev().any(|k| self.t(k) == "(" && !self.newline_before(k)
@@ -10353,6 +10376,30 @@ class Use {
         let use_at = kt.rfind("open").unwrap();
         let earlier = Res::Decls(vec![(f.path.clone(), kt.find("open").unwrap())]);
         assert_eq!(r.resolve_for_goto(&f, use_at), earlier);
+    }
+
+    #[test]
+    fn a_local_used_as_a_receiver_in_a_condition_still_chains() {
+        // a contract narrows only what is passed to its function (`returns(true) implies (v is T)`):
+        // `a.hashCode()` / `a.toString()` in a condition (`f*`) chains; the local as an argument, under
+        // a project or library extension or a property (a getter may have such a contract on its
+        // receiver, Kotlin 2.2.20) keeps the earlier answer (`k*`)
+        let kt = "package demo.app\nimport demo.lib.Factory\nfun Any.isOk() = true\nfun f1(api: Factory) {\n    val a = api.make()\n    if (a.hashCode() > 0) { a.open() }\n}\nfun f2(api: Factory) {\n    val a = api.make()\n    println(a.hashCode())\n    a.open()\n}\nfun f3(api: Factory) {\n    val a = api.make()\n    if (a?.hashCode() == 0) {}\n    a.open()\n}\nfun kp(api: Factory) {\n    val a = api.make()\n    if (check(a.size)) { a.open() }\n}\nfun f5(api: Factory) {\n    val a = api.make()\n    while (a.hashCode() > 0) { a.open() }\n}\nfun f7(api: Factory) {\n    val a = api.make()\n    if (a.toString().isNotEmpty()) { a.open() }\n}\nfun k1(api: Factory) {\n    val a = api.make()\n    if (check(a)) { a.open() }\n}\nfun k2(api: Factory) {\n    val a = api.make()\n    println(a)\n    a.open()\n}\nfun k3(api: Factory) {\n    val a = api.make()\n    if (a.isOk()) { a.open() }\n}\nfun k4(api: Factory) {\n    val a = api.make()\n    if (check(1, a)) { a.open() }\n}\nfun k5(api: Factory) {\n    val a = api.make()\n    if (a is Comparable<*>) { a.open() }\n}\nfun k6(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial()) { a.open() }\n}\nfun k7(api: Factory) {\n    val a = api.make()\n    if (a?.isSpecial<Any>() == true) { a.open() }\n}\nfun kq(api: Factory) {\n    val a = api.make()\n    if (a.size < 3 && a.ok) { a.open() }\n}\nfun k8(api: Factory) {\n    val a = api.make()\n    if (a.equals(\"x\", ignoreCase = true)) { a.open() }\n}\nfun k9(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial<((String) -> Unit)?>()) { a.open() }\n}\nfun ka(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial test@ { true }) { a.open() }\n}\nfun kb(api: Factory) {\n    val a = api.make()\n    if (a.toString() { true }) { a.open() }\n}\nfun kc(api: Factory) {\n    val a = api.make()\n    if (a.size < limit) { a.open() }\n}\nfun kd(api: Factory) {\n    val a = api.make()\n    a.requireSpecial()\n    println(a.size)\n    a.open()\n}\nfun ke(api: Factory) {\n    val a = api.make()\n    if (a.toString() test@ { true }) { a.open() }\n}\nfun kf(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial @Marker { true }) { a.open() }\n}\nfun kg(api: Factory) {\n    val a = api.make()\n    (a).requireSpecial()\n    println(a.size)\n    a.open()\n}\nfun kh(api: Factory) {\n    val a = api.make()\n    if (a.isSpecial static@ { true }) { a.open() }\n}\n";
+        let (i, t) = project(&[("/p/Use.kt", kt)]);
+        let r = Resolver::new(&i, &t);
+        let f = r.file(Path::new("/p/Use.kt")).unwrap();
+        let mut seen = 0;
+        for (at, _) in kt.match_indices("open()") {
+            let fun = &kt[kt[..at].rfind("fun ").unwrap() + 4..][..2];
+            let got = r.resolve_for_goto(&f, at);
+            let chained = matches!(&got, Res::Lib(c) if c.via.as_ref().is_some_and(|c| c.member == "make"));
+            assert_eq!(chained, fun.starts_with('f'), "{fun}: {got:?}");
+            if !chained {
+                assert_eq!(got, r.resolve(&f, at), "{fun}");
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 24);
     }
 
     #[test]
