@@ -4918,9 +4918,6 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     h.state_mut()
         .open_file(&f.path("app/src/main/java/com/demo/data/User.kt"), None);
     steps(&mut h, 2);
-    // the results scroll in their own part now (the panel keeps its height)
-    h.get_by_label("step 1  button missing").scroll_to_me();
-    steps(&mut h, 2);
     h.get_by_label("step 1  button missing").click();
     steps(&mut h, 3);
     assert!(tab(&h).path.ends_with("flows/login.yaml"));
