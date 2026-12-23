@@ -2553,11 +2553,16 @@ impl App {
     /// Panel `i` (0 bottom, 1 left, 2 right; `id` = its egui id) keeps the stored size. Only the end of a
     /// drag on its own edge handle changes it. Otherwise egui's copy is set back to it, so a size cut by a
     /// small window comes back when the window grows (egui clamps it to the window each frame).
-    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, rect: Option<egui::Rect>) {
+    /// A drag that closes the panel (below its minimum) keeps the size it had; a drag-to-open released
+    /// during the opening glide reopens at the stored size (egui ignores that drag's width).
+    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, open: bool, rect: Option<egui::Rect>) {
         let handle = id.with("__resize"); // egui's own id for the edge handle (panel.rs `resize_widget_id`)
         let axis = usize::from(i != 0) ^ 1; // bottom: y, sides: x
         let state = egui::PanelState::load(ctx, id);
         if ctx.drag_stopped_id() == Some(handle) {
+            if !open {
+                return;
+            }
             // closed panels have no rect: egui stored the released size when it showed the panel again
             if let Some(size) = rect.or(state.map(|s| s.outer_rect)).map(|r| r.size()[axis])
                 && (size - self.settings.panels[i]).abs() >= 0.5
@@ -5907,7 +5912,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_bottom = open; // dragged closed, or open again
             }
-            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), open, r.map(|r| r.response.rect));
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
@@ -5921,7 +5926,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_project = open;
             }
-            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), open, r.map(|r| r.response.rect));
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
@@ -5965,7 +5970,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_right = open;
             }
-            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), open, r.map(|r| r.response.rect));
         });
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)
