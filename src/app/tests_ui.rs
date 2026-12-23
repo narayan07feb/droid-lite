@@ -1457,11 +1457,11 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
             ui.label(RichText::new(icon).color(color));
             ui.strong(&l.title);
         });
-        // many live rows scroll in about three rows: the results and the log keep their room
+        // many live rows scroll in at most three rows and a quarter of the room: results and log keep the rest
         let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .id_salt("plugin-live")
-            .max_height(row * 3.0)
+            .max_height((row * 3.0).min(ui.available_height() * 0.25).max(row))
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
