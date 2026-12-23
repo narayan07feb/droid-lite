@@ -221,8 +221,6 @@ pub fn style(ctx: &egui::Context) {
 
 /// Draws `add` in exactly the space left in `ui`. egui sizes a panel to its contents and keeps that
 /// size, so a short tab shrank the panel and a wide one grew it; now only its drag handle does.
-/// Contents taller than the panel scroll (a scroll area inside gets the visible height, so the
-/// panels' own lists still fill it and this one does not move).
 pub fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let rect = ui.available_rect_before_wrap();
     let mut child = ui.new_child(
@@ -232,32 +230,34 @@ pub fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
             .layout(*ui.layout()),
     );
     child.shrink_clip_rect(rect);
-    let r = egui::ScrollArea::vertical()
-        .id_salt("pinned_scroll")
-        .auto_shrink([false, false])
-        .min_scrolled_height(0.0)
-        .show(&mut child, add)
-        .inner;
+    let r = add(&mut child);
     ui.advance_cursor_after_rect(rect);
     r
 }
 
-/// An empty tab's message (and its buttons) in the middle of the space left, by the content's height
-/// of the last frame. Taller than the panel, it scrolls with the panel (`pinned`).
+/// An empty tab's message (and its buttons) in the middle of the space left; it scrolls when the
+/// panel is lower than the content. Centred by the content's height of the last frame.
 pub fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let h = ui.available_height();
     let id = ui.scope_id().with("centred");
     let last: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
-    if h.is_finite() {
-        ui.add_space(((h - last) / 2.0).max(0.0));
-    }
-    let r = ui.vertical_centered(add);
-    let now = r.response.rect.height();
-    if (now - last).abs() > 0.5 {
-        ui.ctx().data_mut(|d| d.insert_temp(id, now));
-        ui.ctx().request_repaint(); // once, when the content's height changes
-    }
-    r.inner
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if h.is_finite() {
+                ui.add_space(((h - last) / 2.0).max(0.0));
+            }
+            let r = ui.vertical_centered(add);
+            let now = r.response.rect.height();
+            if (now - last).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(id, now));
+                ui.ctx().request_repaint(); // once, when the content's height changes
+            }
+            r.inner
+        })
+        .inner
 }
 
 /// Tool window title, like "Project": the icon dimmed, the name in normal case.

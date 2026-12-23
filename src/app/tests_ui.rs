@@ -1121,17 +1121,24 @@ impl App {
         if let (false, Some(why)) = (p.m.allowed, &p.m.broken) {
             ui.colored_label(crate::highlight::ERROR, why);
         } else if !p.m.allowed {
-            if let Some(e) = &p.error {
-                ui.colored_label(crate::highlight::ERROR, e);
-            }
-            ui.label(RichText::new(p.m.approval_text()).strong());
-            ui.label("It comes with the project's files. Allow it only if you trust what it runs; a change to any file in its folder asks again.");
-            if ui
-                .add_enabled(p.allowing.is_none(), egui::Button::new("Allow"))
-                .clicked()
-            {
-                click = Some(Click::Allow);
-            }
+            // scrolls: the bottom panel keeps its height, and a long command list would hide Allow
+            egui::ScrollArea::vertical()
+                .id_salt("plugin_approval")
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    if let Some(e) = &p.error {
+                        ui.colored_label(crate::highlight::ERROR, e);
+                    }
+                    ui.label(RichText::new(p.m.approval_text()).strong());
+                    ui.label("It comes with the project's files. Allow it only if you trust what it runs; a change to any file in its folder asks again.");
+                    if ui
+                        .add_enabled(p.allowing.is_none(), egui::Button::new("Allow"))
+                        .clicked()
+                    {
+                        click = Some(Click::Allow);
+                    }
+                });
         } else {
             click = self.tests_lists(ui, active, click);
         }
@@ -1458,7 +1465,13 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
             ui.label(format!("Running {title}…"));
         });
     }
-    entries(ui, &p.results, &mut click);
+    // the panel keeps its height: many results scroll in their own part, and the log keeps the rest
+    egui::ScrollArea::vertical()
+        .id_salt("plugin-results")
+        .max_height(ui.available_height() * 0.6)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| entries(ui, &p.results, &mut click));
     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
     egui::ScrollArea::both()
         .id_salt("plugin-log")

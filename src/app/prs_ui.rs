@@ -198,11 +198,15 @@ impl App {
                     ui.spinner();
                 }
                 let t = RichText::new(text);
-                ui.label(if *error {
-                    t.color(crate::highlight::WARN)
-                } else {
-                    t
-                });
+                // wraps: a long note (a file path) must not widen the panel past Check out
+                ui.add(
+                    egui::Label::new(if *error {
+                        t.color(crate::highlight::WARN)
+                    } else {
+                        t
+                    })
+                    .wrap(),
+                );
             });
             ui.separator();
         }

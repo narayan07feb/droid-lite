@@ -5673,7 +5673,14 @@ impl App {
             }
             Bottom::Logcat => self.logcat_panel(ui),
             Bottom::Tests => self.tests_panel(ui),
-            Bottom::Performance => self.perf_panel(ui),
+            // the panel keeps its height now: the graph and the list scroll instead of growing it
+            Bottom::Performance => {
+                egui::ScrollArea::vertical()
+                    .id_salt("perf_scroll")
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.perf_panel(ui));
+            }
             Bottom::Find => {
                 let root = self
                     .project
