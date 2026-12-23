@@ -81,7 +81,7 @@ impl Settings {
                 })
                 .unwrap_or_default(),
             panels: match v["panels"].as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
-                Some(&[Some(b), Some(l), Some(r)]) if [b, l, r].iter().all(|x| x.is_finite()) => [b as f32, l as f32, r as f32],
+                Some(&[Some(b), Some(l), Some(r)]) if [b, l, r].iter().all(|x| (1.0..1e4).contains(x)) => [b as f32, l as f32, r as f32],
                 _ => d.panels,
             },
         }

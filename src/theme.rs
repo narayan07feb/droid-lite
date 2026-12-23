@@ -234,14 +234,28 @@ pub fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// An empty tab's message (and its buttons) in the middle of the space left.
-/// shortcut: centred for about two lines of content; measure the content if a taller one comes.
+/// An empty tab's message (and its buttons) in the middle of the space left; it scrolls when the
+/// panel is lower than the content. Centred by the content's height of the last frame.
 pub fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let h = ui.available_height();
-    if h.is_finite() {
-        ui.add_space(((h - 48.0) / 2.0).max(0.0));
-    }
-    ui.vertical_centered(add).inner
+    let id = ui.id().with("centred");
+    let last: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if h.is_finite() {
+                ui.add_space(((h - last) / 2.0).max(0.0));
+            }
+            let r = ui.vertical_centered(add);
+            let now = r.response.rect.height();
+            if (now - last).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(id, now));
+                ui.ctx().request_repaint(); // once, when the content's height changes
+            }
+            r.inner
+        })
+        .inner
 }
 
 /// Tool window title, like "Project": the icon dimmed, the name in normal case.

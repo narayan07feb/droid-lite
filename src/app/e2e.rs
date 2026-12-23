@@ -5784,14 +5784,33 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!((moved.0 - first.0 - 60.0).abs() < 2.0, "{first:?} -> {moved:?}");
     let saved = std::fs::read_to_string(f.config.join("settings.json")).unwrap();
     assert!(saved.contains("\"panels\""), "{saved}");
-    // a restart keeps all three sizes
+    // a narrow window caps the left panel; wide again, a drag that did not start on an edge saves nothing
+    h.set_size(egui::vec2(700.0, 900.0));
+    steps(&mut h, 4);
+    h.set_size(egui::vec2(1440.0, 900.0));
+    steps(&mut h, 4);
+    let from = egui::pos2(800.0, 300.0);
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    steps(&mut h, 1);
+    h.event(Event::PointerMoved(from + egui::vec2(0.0, 40.0)));
+    steps(&mut h, 1);
+    h.event(Event::PointerButton { pos: from + egui::vec2(0.0, 40.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    steps(&mut h, 4);
+    assert!((h.state().settings.panels[1] - left).abs() < 0.5, "the capped width was not saved: {:?}", h.state().settings.panels);
+    // a restart keeps all three sizes (bottom and right set as a drag would)
+    h.state_mut().settings.panels = [200.0, left, 380.0];
+    h.state().settings.save();
     drop(h);
     let mut h = f.harness();
     open(&mut h, &card);
     h.state_mut().show_bottom = true;
     h.state_mut().show_right = true;
     steps(&mut h, 4);
-    assert_eq!(edges(&h), moved, "after a restart");
+    let after = edges(&h);
+    assert!((after.0 - moved.0).abs() < 1.0, "left after a restart: {moved:?} -> {after:?}");
+    assert!((first.1 - after.1 - 40.0).abs() < 1.0, "right after a restart: {first:?} -> {after:?}");
+    assert!((first.2 - after.2 - 40.0).abs() < 1.0, "bottom after a restart: {first:?} -> {after:?}");
     // a small window caps the panels, and the cut size is not saved as the user's
     drop(h);
     let root = f.root.clone();
@@ -5808,6 +5827,10 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!(x <= 700.0 * 0.4 + 1.0, "the left panel is capped: edge at {x}");
     click_at(&mut h, egui::pos2(500.0, 200.0), egui::PointerButton::Primary);
     assert!((h.state().settings.panels[1] - left).abs() < 0.5, "a small window kept the stored width");
+    // the bottom panel at its smallest still reaches every button of an empty tab (it scrolls)
+    h.state_mut().bottom = Bottom::Tests;
+    steps(&mut h, 4);
+    assert!(h.query_by_label_contains("Reload").is_some(), "Reload is there");
 }
 
 #[test]
