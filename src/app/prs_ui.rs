@@ -158,7 +158,8 @@ impl App {
         };
         let filter = *self.prs.filter.get_or_insert(PrFilter::Mine);
         let mut refresh = false;
-        ui.horizontal(|ui| {
+        // wraps instead of widening the panel past its stored width (it would hide Check out)
+        ui.horizontal_wrapped(|ui| {
             let mut tabs = crate::theme::Tabs::new(ui, "pr-filter");
             for f in [PrFilter::Mine, PrFilter::Review, PrFilter::Approved] {
                 if tabs.tab(ui, filter == f, f.label()).clicked() {
@@ -166,17 +167,15 @@ impl App {
                 }
             }
             tabs.finish(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.prs.list_rx.is_some() {
-                    ui.spinner();
-                } else if ui
-                    .add(egui::Button::new(ic::ARROW_COUNTER_CLOCKWISE).frame(false))
-                    .on_hover_text("Refresh")
-                    .clicked()
-                {
-                    refresh = true;
-                }
-            });
+            if self.prs.list_rx.is_some() {
+                ui.spinner();
+            } else if ui
+                .add(egui::Button::new(ic::ARROW_COUNTER_CLOCKWISE).frame(false))
+                .on_hover_text("Refresh")
+                .clicked()
+            {
+                refresh = true;
+            }
         });
         let filter = self.prs.filter.unwrap_or(PrFilter::Mine);
         if refresh {

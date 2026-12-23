@@ -5858,7 +5858,11 @@ impl eframe::App for App {
                     egui::Frame::side_top_panel(ui.style())
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
-                .show(ui, |ui| self.top_bar(ui))
+                .show(ui, |ui| {
+                    // the toolbar stays flat: control borders are for panels and dialogs
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    self.top_bar(ui)
+                })
         });
         // focus mode, and the welcome screen before a project opens, show no side panels
         let hidden = self.panels_hidden();
