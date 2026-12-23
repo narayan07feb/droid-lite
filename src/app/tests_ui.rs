@@ -1444,37 +1444,41 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
     if let Some(e) = &p.watch_error {
         ui.colored_label(crate::highlight::ERROR, e);
     }
-    if let Some(l) = &p.live {
-        ui.horizontal(|ui| {
-            let (icon, color) = status_look(l.status);
-            ui.label(RichText::new(icon).color(color));
-            ui.strong(&l.title);
-        });
-        egui::Grid::new("live").num_columns(2).show(ui, |ui| {
-            for (k, v) in &l.rows {
-                ui.weak(k);
-                ui.add(egui::Label::new(v).truncate());
-                ui.end_row();
-            }
-        });
-        ui.separator();
-    }
-    if let Some((_, title, _)) = &p.run {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(format!("Running {title}…"));
-        });
-    }
-    // the panel keeps its height: many results scroll in their own part, and the log keeps the rest
+    // the panel keeps its height: live state, the run and the results scroll in one part (at most
+    // 60 %), and the log keeps the rest
     egui::ScrollArea::vertical()
         .id_salt("plugin-results")
         .max_height(ui.available_height() * 0.6)
         .min_scrolled_height(0.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| entries(ui, &p.results, &mut click));
+        .show(ui, |ui| {
+            if let Some(l) = &p.live {
+                ui.horizontal(|ui| {
+                    let (icon, color) = status_look(l.status);
+                    ui.label(RichText::new(icon).color(color));
+                    ui.strong(&l.title);
+                });
+                egui::Grid::new("live").num_columns(2).show(ui, |ui| {
+                    for (k, v) in &l.rows {
+                        ui.weak(k);
+                        ui.add(egui::Label::new(v).truncate());
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+            }
+            if let Some((_, title, _)) = &p.run {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Running {title}…"));
+                });
+            }
+            entries(ui, &p.results, &mut click);
+        });
     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
     egui::ScrollArea::both()
         .id_salt("plugin-log")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show_rows(ui, row_h, p.log.len(), |ui, range| {

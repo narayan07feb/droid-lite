@@ -193,7 +193,14 @@ impl App {
         }
         ui.separator();
         if let Some((text, error)) = &self.prs.note {
-            ui.horizontal(|ui| {
+            // a long note (many unsaved files) scrolls in at most a third of the panel; the list keeps the rest
+            let most = ui.available_height() / 3.0;
+            egui::ScrollArea::vertical()
+                .id_salt("pr-note")
+                .max_height(most)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| ui.horizontal(|ui| {
                 if self.prs.checkout.is_some() {
                     ui.spinner();
                 }
@@ -207,7 +214,7 @@ impl App {
                     })
                     .wrap(),
                 );
-            });
+            }));
             ui.separator();
         }
         let list = match self.prs.lists.get(&filter) {
