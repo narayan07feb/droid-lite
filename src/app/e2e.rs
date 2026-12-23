@@ -5803,7 +5803,9 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     h.state_mut().show_bottom = true;
     h.state_mut().show_right = true;
     steps(&mut h, 4);
-    assert!(h.get_by_label(ic::X).rect().left() < 700.0 * 0.4 + 30.0, "the left panel is capped");
+    // the × sits as far right of the panel edge as in the first window (default width 260)
+    let x = h.get_by_label(ic::X).rect().left() - (first.0 - 260.0);
+    assert!(x <= 700.0 * 0.4 + 1.0, "the left panel is capped: edge at {x}");
     click_at(&mut h, egui::pos2(500.0, 200.0), egui::PointerButton::Primary);
     assert!((h.state().settings.panels[1] - left).abs() < 0.5, "a small window kept the stored width");
 }
