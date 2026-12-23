@@ -1016,8 +1016,9 @@ impl App {
             for e in &self.tests.errors {
                 ui.colored_label(crate::highlight::ERROR, e);
             }
-            ui.label("No test plugins yet. Add one: pick the folder of a test tool that has a Droid Lite plugin (a plugin.json, or a droid-lite-plugin folder).");
-            ui.horizontal(|ui| {
+            // in the middle; the two buttons stack (a centred layout cannot centre a row)
+            crate::theme::centred(ui, |ui| {
+                ui.label("No test plugins yet. Add one: pick the folder of a test tool that has a Droid Lite plugin (a plugin.json, or a droid-lite-plugin folder).");
                 if ui
                     .button(format!("{}  Add plugin…", ic::FOLDER_OPEN))
                     .clicked()

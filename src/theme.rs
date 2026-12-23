@@ -14,6 +14,8 @@ pub struct Theme {
     pub editor_bg: Color32,
     pub panel_bg: Color32,
     pub border: Color32,
+    /// The 1 pt edge of buttons, checkboxes and fields: at least 3:1 on the panel and the editor.
+    pub control: Color32,
     pub selection: Color32,
     pub hover: Color32,
     /// The selected tab's pill, and the frame of popups.
@@ -31,13 +33,14 @@ pub struct Theme {
 
 pub static DARK: Theme = Theme {
     text: Color32::from_rgb(0xDF, 0xE1, 0xE5),
-    weak: Color32::from_rgb(0x8C, 0x8F, 0x94),
+    weak: Color32::from_rgb(0x9D, 0xA0, 0xA6),
     gutter: Color32::from_rgb(0x5A, 0x5D, 0x63),
     current_line: Color32::from_rgb(0x26, 0x28, 0x2E),
     accent: Color32::from_rgb(0x35, 0x74, 0xF0),
     editor_bg: Color32::from_rgb(0x1E, 0x1F, 0x22),
     panel_bg: Color32::from_rgb(0x2B, 0x2D, 0x30),
     border: Color32::from_rgb(0x1E, 0x1F, 0x22),
+    control: Color32::from_rgb(0x7A, 0x7E, 0x85),
     selection: Color32::from_rgb(0x21, 0x4C, 0x8C),
     hover: Color32::from_rgb(0x36, 0x38, 0x3D),
     raised: Color32::from_rgb(0x43, 0x45, 0x4A),
@@ -60,6 +63,7 @@ pub static LIGHT: Theme = Theme {
     editor_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     panel_bg: Color32::from_rgb(0xF7, 0xF8, 0xFA),
     border: Color32::from_rgb(0xDF, 0xE1, 0xE5),
+    control: Color32::from_rgb(0x87, 0x8A, 0x93),
     selection: Color32::from_rgb(0xA6, 0xD2, 0xFF),
     hover: Color32::from_rgb(0xEB, 0xEC, 0xF0),
     raised: Color32::from_rgb(0xDF, 0xE1, 0xE5),
@@ -184,7 +188,7 @@ pub fn visuals() -> Visuals {
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.weak);
     w.inactive.weak_bg_fill = Color32::TRANSPARENT; // flat buttons until hovered, like a toolbar
-    w.inactive.bg_stroke = Stroke::NONE;
+    w.inactive.bg_stroke = Stroke::new(1.0, t.control); // seen at rest; hover shows the fill instead
     w.hovered.bg_stroke = Stroke::NONE;
     w.active.bg_stroke = Stroke::NONE;
     v
@@ -208,10 +212,36 @@ pub fn style(ctx: &egui::Context) {
         s.text_styles
             .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
         s.text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(14.0));
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(13.0));
         s.text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
     });
+}
+
+/// Draws `add` in exactly the space left in `ui`. egui sizes a panel to its contents and keeps that
+/// size, so a short tab shrank the panel and a wide one grew it; now only its drag handle does.
+pub fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let rect = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pinned")
+            .max_rect(rect)
+            .layout(*ui.layout()),
+    );
+    child.shrink_clip_rect(rect);
+    let r = add(&mut child);
+    ui.advance_cursor_after_rect(rect);
+    r
+}
+
+/// An empty tab's message (and its buttons) in the middle of the space left.
+/// shortcut: centred for about two lines of content; measure the content if a taller one comes.
+pub fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let h = ui.available_height();
+    if h.is_finite() {
+        ui.add_space(((h - 48.0) / 2.0).max(0.0));
+    }
+    ui.vertical_centered(add).inner
 }
 
 /// Tool window title, like "Project": the icon dimmed, the name in normal case.
@@ -219,7 +249,7 @@ pub fn section(ui: &mut egui::Ui, icon: &str, title: &str) {
     ui.add_space(4.0);
     let mut job = egui::text::LayoutJob::default();
     let font = |color| egui::TextFormat {
-        font_id: egui::FontId::proportional(12.5),
+        font_id: egui::FontId::proportional(12.0),
         color,
         ..Default::default()
     };
@@ -441,7 +471,7 @@ pub fn problem_row(
         job.append(
             &format!("   {detail}"),
             0.0,
-            fmt(egui::FontId::proportional(11.5), t().weak),
+            fmt(egui::FontId::proportional(11.0), t().weak),
         );
     }
     job.wrap.max_width = ui.available_width() - 16.0;
@@ -508,5 +538,45 @@ mod tests {
             (at(5.1, 0.0) - 18.75).abs() < 1e-3,
             "a target changed mid-glide turns back from the current value, no jump"
         );
+    }
+}
+
+#[cfg(test)]
+mod readable_tests {
+    use super::*;
+
+    /// WCAG contrast ratio of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let (x, y) = (lum(a) + 0.05, lum(b) + 0.05);
+        x.max(y) / x.min(y)
+    }
+
+    #[test]
+    fn control_edges_and_weak_text_are_readable_in_both_themes() {
+        assert!((contrast(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.1);
+        for (name, t) in [("dark", &DARK), ("light", &LIGHT)] {
+            for (bg_name, bg) in [("panel", t.panel_bg), ("editor", t.editor_bg)] {
+                let c = contrast(t.control, bg);
+                assert!(c >= 3.0, "{name}: control edge on {bg_name} {c:.2}");
+                let w = contrast(t.weak, bg);
+                assert!(w >= 4.5, "{name}: weak text on {bg_name} {w:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn ui_text_is_11_12_or_13_pt() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        for (s, f) in ctx.global_style().text_styles.iter() {
+            assert!([11.0, 12.0, 13.0].contains(&f.size), "{s:?} is {} pt", f.size);
+        }
     }
 }

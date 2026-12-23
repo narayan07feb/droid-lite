@@ -2550,6 +2550,18 @@ impl App {
     }
 
     /// Focus mode, or no project yet: the side panels are not drawn.
+    /// Keeps panel `i`'s size once a drag ends (only the edge handle changes a size now). A size cut by
+    /// a small window (`max`) is not taken as the user's choice.
+    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, size: Option<f32>, max: f32) {
+        let Some(size) = size else { return };
+        let old = self.settings.panels[i];
+        if ctx.drag_stopped_id().is_none() || (size - old).abs() < 0.5 || (size >= max - 0.5 && old > size) {
+            return;
+        }
+        self.settings.panels[i] = size;
+        self.settings.save();
+    }
+
     fn panels_hidden(&self) -> bool {
         self.focus || (self.project.is_none() && self.indexing.is_none())
     }
@@ -5580,13 +5592,15 @@ impl App {
                             && t.lints.is_empty()
                             && self.build_problems.is_empty()
                         {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  No problems in this file",
-                                    ic::CHECK_CIRCLE
-                                ))
-                                .color(crate::theme::t().weak),
-                            );
+                            crate::theme::centred(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  No problems in this file",
+                                        ic::CHECK_CIRCLE
+                                    ))
+                                    .color(crate::theme::t().weak),
+                                )
+                            });
                         }
                         for (o, (icon, color), rule, msg) in rows {
                             let detail = if rule.is_empty() {
@@ -5858,30 +5872,38 @@ impl eframe::App for App {
         });
         watch.stage("bottom panel", || {
             let mut open = self.show_bottom && !hidden;
-            egui::Panel::bottom("bottom")
+            let max = ui.available_height() * 0.6;
+            let r = egui::Panel::bottom("bottom")
                 .resizable(true)
-                .default_size(160.0)
-                .show_collapsible(ui, &mut open, |ui| self.bottom_panel(ui));
+                .default_size(self.settings.panels[0])
+                .size_range(80.0..=max.max(80.0))
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.bottom_panel(ui)));
             if !open && !hidden {
                 self.show_bottom = false; // dragged closed
             }
+            self.keep_panel_size(ui.ctx(), 0, r.map(|r| r.response.rect.height()), max);
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
-            egui::Panel::left("project")
+            let max = ui.available_width() * 0.4;
+            let r = egui::Panel::left("project")
                 .resizable(true)
-                .default_size(260.0)
-                .show_collapsible(ui, &mut open, |ui| self.project_panel(ui));
+                .default_size(self.settings.panels[1])
+                .size_range(160.0..=max.max(160.0))
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.project_panel(ui)));
             if !open && !hidden {
                 self.show_project = false;
             }
+            self.keep_panel_size(ui.ctx(), 1, r.map(|r| r.response.rect.width()), max);
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
-            egui::Panel::right("compose")
+            let max = ui.available_width() * 0.4;
+            let r = egui::Panel::right("compose")
                 .resizable(true)
-                .default_size(340.0)
-                .show_collapsible(ui, &mut open, |ui| {
+                .default_size(self.settings.panels[2])
+                .size_range(200.0..=max.max(200.0))
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut tabs = theme::Tabs::new(ui, "right");
                         for (r, label) in [
@@ -5912,10 +5934,11 @@ impl eframe::App for App {
                                 .show(ui, |ui| self.git_panel(ui));
                         }
                     }
-                });
+                }));
             if !open && !hidden {
                 self.show_right = false;
             }
+            self.keep_panel_size(ui.ctx(), 2, r.map(|r| r.response.rect.width()), max);
         });
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)
