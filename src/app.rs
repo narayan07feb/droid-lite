@@ -826,8 +826,8 @@ pub struct App {
     show_settings: bool,
     /// A drag started on the bottom / left / right panel's edge (see `keep_panel_size`).
     panel_drag: [bool; 3],
-    /// Where each of those edges was on the last frame without a drag.
-    panel_edge: [f32; 3],
+    /// Each of those panels on the last frame without a drag.
+    panel_rect: [egui::Rect; 3],
     /// Hash of the last saved session, and when it was written.
     session_saved: (u64, Instant),
     /// File whose local history window is open.
@@ -981,7 +981,7 @@ impl App {
             backup: Default::default(),
             show_settings: false,
             panel_drag: [false; 3],
-            panel_edge: [f32::NAN; 3],
+            panel_rect: [egui::Rect::NOTHING; 3],
             session_saved: (0, Instant::now()),
             history_for: None,
             slow: None,
@@ -2563,21 +2563,27 @@ impl App {
             self.panel_drag[i] = false;
             return;
         };
-        let (size, edge, axis) = match i {
-            0 => (r.height(), r.top(), 1),
-            1 => (r.width(), r.right(), 0),
-            _ => (r.width(), r.left(), 0),
+        let edge_of = |r: egui::Rect| match i {
+            0 => r.top(),
+            1 => r.right(),
+            _ => r.left(),
         };
+        let (size, axis) = if i == 0 { (r.height(), 1) } else { (r.width(), 0) };
         if ctx.dragged_id().is_some() {
             // the press against the edge before the drag (egui moves the edge on the drag's first frame)
             if !self.panel_drag[i]
                 && let Some(o) = ctx.input(|inp| inp.pointer.press_origin())
             {
-                self.panel_drag[i] = (o[axis] - self.panel_edge[i]).abs() <= 8.0;
+                let last = self.panel_rect[i];
+                let cross = 1 - axis;
+                // on this edge, and not where it meets another panel's edge
+                self.panel_drag[i] = (o[axis] - edge_of(last)).abs() <= 8.0
+                    && o[cross] > last.min[cross] + 8.0
+                    && o[cross] < last.max[cross] - 8.0;
             }
             return;
         }
-        self.panel_edge[i] = edge;
+        self.panel_rect[i] = r;
         if std::mem::take(&mut self.panel_drag[i]) && (size - self.settings.panels[i]).abs() >= 0.5 {
             self.settings.panels[i] = size;
             self.settings.save();
@@ -5678,6 +5684,7 @@ impl App {
             Bottom::Performance => {
                 egui::ScrollArea::vertical()
                     .id_salt("perf_scroll")
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.perf_panel(ui));
             }
@@ -5904,11 +5911,12 @@ impl eframe::App for App {
         });
         watch.stage("bottom panel", || {
             let mut open = self.show_bottom && !hidden;
-            let max = ui.available_height() * 0.6;
+            // limits from the window, not from what the panels before left over
+            let max = ui.ctx().content_rect().height() * 0.6;
             let r = egui::Panel::bottom("bottom")
                 .resizable(true)
                 .default_size(self.settings.panels[0])
-                .size_range(80.0..=max.max(80.0))
+                .size_range(120.0..=max.max(120.0))
                 .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.bottom_panel(ui)));
             if !hidden {
                 self.show_bottom = open; // dragged closed, or open again
@@ -5917,11 +5925,12 @@ impl eframe::App for App {
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
-            let max = ui.available_width() * 0.4;
+            let max = ui.ctx().content_rect().width() * 0.4;
+            // 240: the Project / Pull requests tabs fit (a wider row would push Check out out of view)
             let r = egui::Panel::left("project")
                 .resizable(true)
                 .default_size(self.settings.panels[1])
-                .size_range(160.0..=max.max(160.0))
+                .size_range(240.0..=max.max(240.0))
                 .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.project_panel(ui)));
             if !hidden {
                 self.show_project = open;
@@ -5930,7 +5939,7 @@ impl eframe::App for App {
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
-            let max = ui.available_width() * 0.4;
+            let max = ui.ctx().content_rect().width() * 0.4;
             let r = egui::Panel::right("compose")
                 .resizable(true)
                 .default_size(self.settings.panels[2])

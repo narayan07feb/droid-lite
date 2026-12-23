@@ -242,6 +242,7 @@ pub fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R 
     let last: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
     egui::ScrollArea::vertical()
         .id_salt(id)
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if h.is_finite() {

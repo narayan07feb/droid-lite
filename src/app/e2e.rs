@@ -5811,6 +5811,9 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!((after.0 - moved.0).abs() < 1.0, "left after a restart: {moved:?} -> {after:?}");
     assert!((first.1 - after.1 - 40.0).abs() < 1.0, "right after a restart: {first:?} -> {after:?}");
     assert!((first.2 - after.2 - 40.0).abs() < 1.0, "bottom after a restart: {first:?} -> {after:?}");
+    // the lowest bottom panel for the small window below
+    h.state_mut().settings.panels[0] = 120.0;
+    h.state().settings.save();
     // a small window caps the panels, and the cut size is not saved as the user's
     drop(h);
     let root = f.root.clone();
@@ -5827,10 +5830,19 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!(x <= 700.0 * 0.4 + 1.0, "the left panel is capped: edge at {x}");
     click_at(&mut h, egui::pos2(500.0, 200.0), egui::PointerButton::Primary);
     assert!((h.state().settings.panels[1] - left).abs() < 0.5, "a small window kept the stored width");
-    // the bottom panel at its smallest still reaches every button of an empty tab (it scrolls)
+    // the bottom panel at its smallest (120 pt) still reaches every button of an empty tab: it scrolls
     h.state_mut().bottom = Bottom::Tests;
     steps(&mut h, 4);
-    assert!(h.query_by_label_contains("Reload").is_some(), "Reload is there");
+    let reload = format!("{}  Reload", ic::ARROW_COUNTER_CLOCKWISE);
+    h.get_by_label(&reload).scroll_to_me();
+    steps(&mut h, 6);
+    let r = h.get_by_label(&reload).rect();
+    let status = h.get_by_label("Built-in index").rect().top();
+    assert!(r.bottom() <= status, "Reload {r:?} is above the status bar at {status}");
+    let plugins_before = h.state().tests.plugins.len();
+    h.get_by_label(&reload).click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().tests.plugins.len(), plugins_before, "Reload was clicked and found none");
 }
 
 #[test]
