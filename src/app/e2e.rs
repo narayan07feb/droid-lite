@@ -4885,7 +4885,13 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     });
     steps(&mut h, 2);
     h.get_by_label("Phone idle");
+    // a low bottom panel shows the live rows only on hover of the title; a taller one shows them
+    assert!(h.query_by_label("fake-1").is_none());
+    h.state_mut().settings.panels[0] = 320.0;
+    steps(&mut h, 3);
     h.get_by_label("fake-1");
+    h.state_mut().settings.panels[0] = 160.0;
+    steps(&mut h, 3);
 
     // ▶ in the list: no status line for the case itself, so exit 0 means passed
     click_in_row(&mut h, "solo case", ic::PLAY);

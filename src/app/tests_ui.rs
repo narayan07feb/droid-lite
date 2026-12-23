@@ -1457,41 +1457,48 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
             ui.label(format!("Running {title}…"));
         }
     };
+    let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let log_row = ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+    // a low panel (the default 160 pt) shows the live rows on hover of their title, so results and log stay readable
+    let compact = ui.available_height() < row * 8.0;
+    let grid = |ui: &mut Ui, l: &crate::plugins::Live| {
+        egui::Grid::new("live").num_columns(2).show(ui, |ui| {
+            for (k, v) in &l.rows {
+                ui.weak(k);
+                ui.add(egui::Label::new(v).truncate());
+                ui.end_row();
+            }
+        });
+    };
     if let Some(l) = &p.live {
-        // the run line shares the live title row: a low panel keeps room for results and log
+        // the run line shares the live title row
         ui.horizontal(|ui| {
             let (icon, color) = status_look(l.status);
             ui.label(RichText::new(icon).color(color));
-            ui.strong(&l.title);
+            let t = ui.strong(&l.title);
+            if compact && !l.rows.is_empty() {
+                t.on_hover_ui(|ui| grid(ui, l));
+            }
             running(ui);
         });
-        // live rows scroll in at most three rows and about a third of the room; none when not one row fits
-        let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-        let room = (row * 3.0).min(ui.available_height() * 0.35);
-        if room >= row {
+        if !compact {
+            // many live rows scroll in at most three rows and a third of the room
             egui::ScrollArea::vertical()
                 .id_salt("plugin-live")
-                .max_height(room)
+                .max_height((row * 3.0).min(ui.available_height() * 0.3).max(row))
                 .min_scrolled_height(0.0)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Grid::new("live").num_columns(2).show(ui, |ui| {
-                        for (k, v) in &l.rows {
-                            ui.weak(k);
-                            ui.add(egui::Label::new(v).truncate());
-                            ui.end_row();
-                        }
-                    });
-                });
+                .show(ui, |ui| grid(ui, l));
         }
         ui.separator();
     } else if p.run.is_some() {
         ui.horizontal(running);
     }
-    // the panel keeps its height: many results scroll in their own part, and the log keeps the rest
+    // many results scroll in their own part; the log keeps at least one line (a 160 pt panel holds about four rows)
+    let most = (ui.available_height() * 0.6).min(ui.available_height() - log_row);
     egui::ScrollArea::vertical()
         .id_salt("plugin-results")
-        .max_height(ui.available_height() * 0.6)
+        .max_height(most.max(0.0))
         .min_scrolled_height(0.0)
         .auto_shrink([false, true])
         .show(ui, |ui| entries(ui, &p.results, &mut click));
