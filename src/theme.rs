@@ -238,7 +238,7 @@ pub fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// panel is lower than the content. Centred by the content's height of the last frame.
 pub fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let h = ui.available_height();
-    let id = ui.id().with("centred");
+    let id = ui.scope_id().with("centred");
     let last: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
     egui::ScrollArea::vertical()
         .id_salt(id)
