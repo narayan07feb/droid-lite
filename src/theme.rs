@@ -160,6 +160,7 @@ pub fn visuals() -> Visuals {
     v.selection.stroke = Stroke::new(1.0, t.text);
     v.hyperlink_color = Color32::from_rgb(0x58, 0x9D, 0xF6);
     v.override_text_color = None;
+    v.weak_text_color = Some(t.weak); // `.weak()` labels too, not egui's faded text colour
     let w = &mut v.widgets;
     // egui draws bold ("strong") text in the active colour, so the light theme needs dark text there
     let light = std::ptr::eq(t, &LIGHT);

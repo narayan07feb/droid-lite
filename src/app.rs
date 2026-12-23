@@ -824,10 +824,6 @@ pub struct App {
     /// The crash backup of unsaved edits.
     backup: backup::Backup,
     show_settings: bool,
-    /// A drag started on the bottom / left / right panel's edge (see `keep_panel_size`).
-    panel_drag: [bool; 3],
-    /// Each of those panels on the last frame without a drag.
-    panel_rect: [egui::Rect; 3],
     /// Hash of the last saved session, and when it was written.
     session_saved: (u64, Instant),
     /// File whose local history window is open.
@@ -980,8 +976,6 @@ impl App {
             copy_error: None,
             backup: Default::default(),
             show_settings: false,
-            panel_drag: [false; 3],
-            panel_rect: [egui::Rect::NOTHING; 3],
             session_saved: (0, Instant::now()),
             history_for: None,
             slow: None,
@@ -2556,37 +2550,29 @@ impl App {
     }
 
     /// Focus mode, or no project yet: the side panels are not drawn.
-    /// Keeps panel `i`'s size (0 bottom, 1 left, 2 right) once a drag that started on its edge ends.
-    /// Nothing else is saved: not a size cut by a small window, nor one seen at another widget's drag.
-    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, rect: Option<egui::Rect>) {
-        let Some(r) = rect else {
-            self.panel_drag[i] = false;
-            return;
-        };
-        let edge_of = |r: egui::Rect| match i {
-            0 => r.top(),
-            1 => r.right(),
-            _ => r.left(),
-        };
-        let (size, axis) = if i == 0 { (r.height(), 1) } else { (r.width(), 0) };
-        if ctx.dragged_id().is_some() {
-            // the press against the edge before the drag (egui moves the edge on the drag's first frame)
-            if !self.panel_drag[i]
-                && let Some(o) = ctx.input(|inp| inp.pointer.press_origin())
+    /// Panel `i` (0 bottom, 1 left, 2 right; `id` = its egui id) keeps the stored size. Only the end of a
+    /// drag on its own edge handle changes it. Otherwise egui's copy is set back to it, so a size cut by a
+    /// small window comes back when the window grows (egui clamps it to the window each frame).
+    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, rect: Option<egui::Rect>) {
+        let handle = id.with("__resize"); // egui's own id for the edge handle (panel.rs `resize_widget_id`)
+        let axis = usize::from(i != 0) ^ 1; // bottom: y, sides: x
+        let state = egui::PanelState::load(ctx, id);
+        if ctx.drag_stopped_id() == Some(handle) {
+            // closed panels have no rect: egui stored the released size when it showed the panel again
+            if let Some(size) = rect.or(state.map(|s| s.outer_rect)).map(|r| r.size()[axis])
+                && (size - self.settings.panels[i]).abs() >= 0.5
             {
-                let last = self.panel_rect[i];
-                let cross = 1 - axis;
-                // on this edge, and not where it meets another panel's edge
-                self.panel_drag[i] = (o[axis] - edge_of(last)).abs() <= 8.0
-                    && o[cross] > last.min[cross] + 8.0
-                    && o[cross] < last.max[cross] - 8.0;
+                self.settings.panels[i] = size;
+                self.settings.save();
             }
-            return;
-        }
-        self.panel_rect[i] = r;
-        if std::mem::take(&mut self.panel_drag[i]) && (size - self.settings.panels[i]).abs() >= 0.5 {
-            self.settings.panels[i] = size;
-            self.settings.save();
+        } else if ctx.dragged_id() != Some(handle)
+            && let Some(mut s) = state
+            && (s.outer_rect.size()[axis] - self.settings.panels[i]).abs() >= 0.5
+        {
+            let mut size = s.outer_rect.size();
+            size[axis] = self.settings.panels[i];
+            s.outer_rect = egui::Rect::from_min_size(s.outer_rect.min, size);
+            ctx.data_mut(|d| d.insert_persisted(id, s));
         }
     }
 
@@ -5916,12 +5902,12 @@ impl eframe::App for App {
             let r = egui::Panel::bottom("bottom")
                 .resizable(true)
                 .default_size(self.settings.panels[0])
-                .size_range(120.0..=max.max(120.0))
+                .size_range(160.0..=max.max(160.0)) // 160: Logcat's controls and list still fit
                 .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.bottom_panel(ui)));
             if !hidden {
                 self.show_bottom = open; // dragged closed, or open again
             }
-            self.keep_panel_size(ui.ctx(), 0, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), r.map(|r| r.response.rect));
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
@@ -5935,7 +5921,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_project = open;
             }
-            self.keep_panel_size(ui.ctx(), 1, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), r.map(|r| r.response.rect));
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
@@ -5979,7 +5965,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_right = open;
             }
-            self.keep_panel_size(ui.ctx(), 2, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), r.map(|r| r.response.rect));
         });
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)

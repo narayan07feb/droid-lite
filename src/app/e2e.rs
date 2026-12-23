@@ -5789,6 +5789,8 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     steps(&mut h, 4);
     h.set_size(egui::vec2(1440.0, 900.0));
     steps(&mut h, 4);
+    // wide again, the stored width is shown again (egui's own copy kept the cut one)
+    assert!((edges(&h).0 - moved.0).abs() < 1.0, "{moved:?} -> {:?}", edges(&h));
     let from = egui::pos2(800.0, 300.0);
     h.event(Event::PointerMoved(from));
     h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -5812,7 +5814,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!((first.1 - after.1 - 40.0).abs() < 1.0, "right after a restart: {first:?} -> {after:?}");
     assert!((first.2 - after.2 - 40.0).abs() < 1.0, "bottom after a restart: {first:?} -> {after:?}");
     // the lowest bottom panel for the small window below
-    h.state_mut().settings.panels[0] = 120.0;
+    h.state_mut().settings.panels[0] = 160.0;
     h.state().settings.save();
     // a small window caps the panels, and the cut size is not saved as the user's
     drop(h);
@@ -5830,7 +5832,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert!(x <= 700.0 * 0.4 + 1.0, "the left panel is capped: edge at {x}");
     click_at(&mut h, egui::pos2(500.0, 200.0), egui::PointerButton::Primary);
     assert!((h.state().settings.panels[1] - left).abs() < 0.5, "a small window kept the stored width");
-    // the bottom panel at its smallest (120 pt) still reaches every button of an empty tab: it scrolls
+    // the bottom panel at its smallest (160 pt) still reaches every button of an empty tab: it scrolls
     h.state_mut().bottom = Bottom::Tests;
     steps(&mut h, 4);
     let reload = format!("{}  Reload", ic::ARROW_COUNTER_CLOCKWISE);
