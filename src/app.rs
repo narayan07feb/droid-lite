@@ -826,6 +826,8 @@ pub struct App {
     show_settings: bool,
     /// A drag started on the bottom / left / right panel's edge (see `keep_panel_size`).
     panel_drag: [bool; 3],
+    /// Where each of those edges was on the last frame without a drag.
+    panel_edge: [f32; 3],
     /// Hash of the last saved session, and when it was written.
     session_saved: (u64, Instant),
     /// File whose local history window is open.
@@ -979,6 +981,7 @@ impl App {
             backup: Default::default(),
             show_settings: false,
             panel_drag: [false; 3],
+            panel_edge: [f32::NAN; 3],
             session_saved: (0, Instant::now()),
             history_for: None,
             slow: None,
@@ -2566,14 +2569,15 @@ impl App {
             _ => (r.width(), r.left(), 0),
         };
         if ctx.dragged_id().is_some() {
-            // decided on the drag's first frames, while the edge is still where the press was
+            // the press against the edge before the drag (egui moves the edge on the drag's first frame)
             if !self.panel_drag[i]
                 && let Some(o) = ctx.input(|inp| inp.pointer.press_origin())
             {
-                self.panel_drag[i] = (o[axis] - edge).abs() <= 8.0;
+                self.panel_drag[i] = (o[axis] - self.panel_edge[i]).abs() <= 8.0;
             }
             return;
         }
+        self.panel_edge[i] = edge;
         if std::mem::take(&mut self.panel_drag[i]) && (size - self.settings.panels[i]).abs() >= 0.5 {
             self.settings.panels[i] = size;
             self.settings.save();
