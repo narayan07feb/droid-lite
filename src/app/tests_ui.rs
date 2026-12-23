@@ -1123,7 +1123,7 @@ impl App {
         } else if !p.m.allowed {
             // scrolls: the bottom panel keeps its height, and a long command list would hide Allow
             egui::ScrollArea::vertical()
-                .id_salt("plugin_approval")
+                .id_salt(("plugin_approval", active))
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.0)
                 .show(ui, |ui| {
@@ -1231,19 +1231,26 @@ impl App {
                     t.only.clear();
                 }
             });
-            for &m in &t.only {
-                let m = &t.marks[m];
-                case_row(
-                    ui,
-                    &m.id,
-                    &m.label,
-                    "",
-                    None,
-                    p.status.get(&m.id).copied(),
-                    busy,
-                    &mut click,
-                );
-            }
+            // scrolls, as the full list below does: the bottom panel keeps its height
+            egui::ScrollArea::vertical()
+                .id_salt("cases-on-line")
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    for &m in &t.only {
+                        let m = &t.marks[m];
+                        case_row(
+                            ui,
+                            &m.id,
+                            &m.label,
+                            "",
+                            None,
+                            p.status.get(&m.id).copied(),
+                            busy,
+                            &mut click,
+                        );
+                    }
+                });
             return click;
         }
         ui.add(
