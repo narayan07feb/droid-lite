@@ -1451,35 +1451,42 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
     if let Some(e) = &p.watch_error {
         ui.colored_label(crate::highlight::ERROR, e);
     }
+    let running = |ui: &mut Ui| {
+        if let Some((_, title, _)) = &p.run {
+            ui.spinner();
+            ui.label(format!("Running {title}…"));
+        }
+    };
     if let Some(l) = &p.live {
+        // the run line shares the live title row: a low panel keeps room for results and log
         ui.horizontal(|ui| {
             let (icon, color) = status_look(l.status);
             ui.label(RichText::new(icon).color(color));
             ui.strong(&l.title);
+            running(ui);
         });
-        // many live rows scroll in at most three rows and a quarter of the room: results and log keep the rest
+        // live rows scroll in at most three rows and about a third of the room; none when not one row fits
         let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical()
-            .id_salt("plugin-live")
-            .max_height((row * 3.0).min(ui.available_height() * 0.25).max(row))
-            .min_scrolled_height(0.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("live").num_columns(2).show(ui, |ui| {
-                    for (k, v) in &l.rows {
-                        ui.weak(k);
-                        ui.add(egui::Label::new(v).truncate());
-                        ui.end_row();
-                    }
+        let room = (row * 3.0).min(ui.available_height() * 0.35);
+        if room >= row {
+            egui::ScrollArea::vertical()
+                .id_salt("plugin-live")
+                .max_height(room)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("live").num_columns(2).show(ui, |ui| {
+                        for (k, v) in &l.rows {
+                            ui.weak(k);
+                            ui.add(egui::Label::new(v).truncate());
+                            ui.end_row();
+                        }
+                    });
                 });
-            });
+        }
         ui.separator();
-    }
-    if let Some((_, title, _)) = &p.run {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(format!("Running {title}…"));
-        });
+    } else if p.run.is_some() {
+        ui.horizontal(running);
     }
     // the panel keeps its height: many results scroll in their own part, and the log keeps the rest
     egui::ScrollArea::vertical()
