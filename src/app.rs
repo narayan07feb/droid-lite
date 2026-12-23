@@ -2555,7 +2555,7 @@ impl App {
     /// small window comes back when the window grows (egui clamps it to the window each frame).
     /// A drag that closes the panel (below its minimum) keeps the size it had; a drag-to-open released
     /// during the opening glide reopens at the stored size (egui ignores that drag's width).
-    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, open: bool, rect: Option<egui::Rect>) {
+    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, open: bool, max: f32, rect: Option<egui::Rect>) {
         let handle = id.with("__resize"); // egui's own id for the edge handle (panel.rs `resize_widget_id`)
         let axis = usize::from(i != 0) ^ 1; // bottom: y, sides: x
         let state = egui::PanelState::load(ctx, id);
@@ -2566,6 +2566,8 @@ impl App {
             // closed panels have no rect: egui stored the released size when it showed the panel again
             if let Some(size) = rect.or(state.map(|s| s.outer_rect)).map(|r| r.size()[axis])
                 && (size - self.settings.panels[i]).abs() >= 0.5
+                // cut by a small window and not dragged past the cut (a release during the glide)
+                && !(size >= max - 0.5 && self.settings.panels[i] > size)
             {
                 self.settings.panels[i] = size;
                 self.settings.save();
@@ -5671,14 +5673,7 @@ impl App {
             }
             Bottom::Logcat => self.logcat_panel(ui),
             Bottom::Tests => self.tests_panel(ui),
-            // the panel keeps its height now: the graph and the list scroll instead of growing it
-            Bottom::Performance => {
-                egui::ScrollArea::vertical()
-                    .id_salt("perf_scroll")
-                    .min_scrolled_height(0.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.perf_panel(ui));
-            }
+            Bottom::Performance => self.perf_panel(ui),
             Bottom::Find => {
                 let root = self
                     .project
@@ -5912,7 +5907,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_bottom = open; // dragged closed, or open again
             }
-            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), open, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
@@ -5926,7 +5921,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_project = open;
             }
-            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), open, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
@@ -5970,7 +5965,7 @@ impl eframe::App for App {
             if !hidden {
                 self.show_right = open;
             }
-            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), open, r.map(|r| r.response.rect));
+            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)

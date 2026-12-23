@@ -279,25 +279,7 @@ impl App {
                     // the second line: author, draft, review state; Check out at the right
                     ui.horizontal(|ui| {
                         ui.add_space(18.0);
-                        // the commit, not the branch name: a fork's PR may be named main too
-                        if !p.head_oid.is_empty()
-                            && self.prs.head.as_deref() == Some(p.head_oid.as_str())
-                        {
-                            ui.label(RichText::new("● current").small().color(APPROVED))
-                                .on_hover_text(format!("{} is checked out", p.head));
-                        }
-                        ui.label(RichText::new(&p.author).weak().small());
-                        if p.draft {
-                            ui.label(RichText::new("Draft").weak().small());
-                        }
-                        if let Some((t, c)) = review_text(&p.review) {
-                            let t = if p.approvals > 0 && p.review == "APPROVED" {
-                                format!("Approved by {}", p.approvals)
-                            } else {
-                                t.to_string()
-                            };
-                            ui.label(RichText::new(t).small().color(c));
-                        }
+                        // Check out first, from the right: a long author or state is cut, never the button
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
@@ -309,6 +291,27 @@ impl App {
                             {
                                 checkout = Some(p.number);
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                // the commit, not the branch name: a fork's PR may be named main too
+                                if !p.head_oid.is_empty()
+                                    && self.prs.head.as_deref() == Some(p.head_oid.as_str())
+                                {
+                                    ui.label(RichText::new("● current").small().color(APPROVED))
+                                        .on_hover_text(format!("{} is checked out", p.head));
+                                }
+                                ui.add(egui::Label::new(RichText::new(&p.author).weak().small()).truncate());
+                                if p.draft {
+                                    ui.label(RichText::new("Draft").weak().small());
+                                }
+                                if let Some((t, c)) = review_text(&p.review) {
+                                    let t = if p.approvals > 0 && p.review == "APPROVED" {
+                                        format!("Approved by {}", p.approvals)
+                                    } else {
+                                        t.to_string()
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(t).small().color(c)).truncate());
+                                }
+                            });
                         });
                     });
                     let Some((_, files)) = opened else { continue };
