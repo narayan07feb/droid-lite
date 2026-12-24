@@ -4068,11 +4068,8 @@ impl App {
                     }
                     ui.add_space(10.0);
                     let shown = step.min(n - 1) + 1;
-                    ui.add(
-                        egui::ProgressBar::new(step as f32 / n as f32)
-                            .text(format!("Step {shown} of {n}"))
-                            .desired_width(380.0),
-                    );
+                    ui.label(RichText::new(format!("Step {shown} of {n}")).small().color(t.weak));
+                    thin_bar(ui, 380.0, Some(step as f32 / n as f32));
                 });
             });
     }
@@ -6409,16 +6406,23 @@ fn loading_step(ui: &mut Ui, step: &str, progress: Option<(u64, u64)>) {
         _ => step.to_string(),
     };
     ui.label(RichText::new(text).weak());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(240.0), 3.0), egui::Sense::hover());
+    let fraction = match progress {
+        Some((done, total)) if total > 0 => Some(done as f32 / total as f32),
+        _ => None,
+    };
+    thin_bar(ui, ui.available_width().min(240.0), fraction);
+}
+
+/// The app's one progress bar, 3 pt high in theme colours: filled to `fraction`, or with none a short
+/// segment moving back and forth (still with Reduce motion). Returns its rect.
+fn thin_bar(ui: &mut Ui, width: f32, fraction: Option<f32>) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());
     let t = theme::t();
     let p = ui.painter_at(rect);
     p.rect_filled(rect, egui::CornerRadius::same(2), t.raised);
-    let fill = match progress {
-        Some((done, total)) if total > 0 => {
-            let w = rect.width() * (done as f32 / total as f32).clamp(0.0, 1.0);
-            egui::Rect::from_min_size(rect.min, egui::vec2(w, rect.height()))
-        }
-        _ if theme::reduce_motion() => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * 0.3, rect.height())),
+    let fill = match fraction {
+        Some(f) => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * f.clamp(0.0, 1.0), rect.height())),
+        None if theme::reduce_motion() => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * 0.3, rect.height())),
         _ => {
             let now = ui.input(|i| i.time) as f32;
             let w = rect.width() * 0.3;
@@ -6429,6 +6433,7 @@ fn loading_step(ui: &mut Ui, step: &str, progress: Option<(u64, u64)>) {
         }
     };
     p.rect_filled(fill, egui::CornerRadius::same(2), t.accent);
+    rect
 }
 
 /// One UI tree row, in the UI font. A leaf leaves the room of the ▸ arrow empty, so it lines up with
@@ -6815,6 +6820,20 @@ fn with_recent(mut list: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_bar_is_3_pt_high_at_the_asked_width_for_both_bars() {
+        let ctx = egui::Context::default();
+        let mut rects = vec![];
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            rects.push(thin_bar(ui, 380.0, Some(0.5))); // the opening card
+            rects.push(thin_bar(ui, 240.0, None)); // loading_step, count unknown
+        });
+        assert_eq!(rects.len(), 2);
+        for (r, w) in rects.iter().zip([380.0, 240.0]) {
+            assert_eq!((r.height(), r.width()), (3.0, w));
+        }
+    }
 
     #[test]
     fn readonly_registry_persists_two_projects_out_of_order() {
