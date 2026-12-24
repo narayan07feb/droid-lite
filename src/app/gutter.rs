@@ -6,7 +6,7 @@
 use super::{App, Search, SearchKind};
 use crate::android_kit::TestTarget;
 use crate::compose::{self, Stability, Verdict};
-use crate::highlight::{ERROR, WARN};
+use crate::highlight::{error, warn};
 use crate::icons as ic;
 use crate::index::Hit;
 use crate::keymap::{self, Action};
@@ -289,14 +289,14 @@ impl App {
                 ) {
                     (0, 0) if stability.skippable == Some(true) => (
                         format!("{}  skippable", ic::CHECK),
-                        Color32::from_rgb(0x5F, 0xB8, 0x65),
+                        crate::highlight::ok(),
                     ),
                     (0, 0) => (
                         format!("{}  stable parameters", ic::CHECK),
-                        Color32::from_rgb(0x5F, 0xB8, 0x65),
+                        crate::highlight::ok(),
                     ),
                     (0, n) => (format!("?  {n} unknown"), crate::theme::t().weak),
-                    (n, _) => (format!("{}  {n} unstable", ic::WARNING), WARN),
+                    (n, _) => (format!("{}  {n} unstable", ic::WARNING), warn()),
                 };
                 let spans = compose::param_names(&t.text, d.offset);
                 let lines: Vec<usize> = spans.iter().map(|(_, r)| line_of(r.start)).collect();
@@ -710,9 +710,9 @@ pub(super) fn paint_badges(
 
 fn verdict_look(v: Verdict) -> (&'static str, Color32) {
     match v {
-        Verdict::Stable => ("STABLE", Color32::from_rgb(0x5F, 0xB8, 0x65)),
-        Verdict::Unstable => ("UNSTABLE", ERROR),
-        Verdict::Runtime => ("RUNTIME", WARN),
+        Verdict::Stable => ("STABLE", crate::highlight::ok()),
+        Verdict::Unstable => ("UNSTABLE", error()),
+        Verdict::Runtime => ("RUNTIME", warn()),
         Verdict::Unknown => ("UNKNOWN", crate::theme::t().weak),
     }
 }

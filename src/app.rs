@@ -33,7 +33,7 @@ mod xref;
 use crate::compose::{self, Lint, Severity, Stability};
 use crate::edit;
 use crate::gradle;
-use crate::highlight::{self, ERROR, INFO, WARN};
+use crate::highlight::{self, error, info, warn};
 use crate::icons as ic;
 use crate::index::{self, Hit, Index};
 use crate::keymap::{self, Action, Keymap};
@@ -3635,7 +3635,7 @@ impl App {
                     if theme::button(
                         ui,
                         true,
-                        RichText::new(format!("{}  Stop", ic::STOP)).color(ERROR),
+                        RichText::new(format!("{}  Stop", ic::STOP)).color(error()),
                     )
                     .clicked()
                         && let Some(r) = self.gradle.as_mut()
@@ -3646,7 +3646,7 @@ impl App {
                 } else if theme::button(
                     ui,
                     self.project.is_some(),
-                    RichText::new(format!("{}  Run task", ic::PLAY)).color(RUN_GREEN),
+                    RichText::new(format!("{}  Run task", ic::PLAY)).color(highlight::ok()),
                 )
                 .on_hover_text("Run the Gradle task")
                 .clicked()
@@ -3716,7 +3716,7 @@ impl App {
             if let Some((report, at)) = &self.slow
                 && at.elapsed().as_secs() < 15
             {
-                ui.label(RichText::new(format!("{}  {report}", ic::WARNING)).color(WARN))
+                ui.label(RichText::new(format!("{}  {report}", ic::WARNING)).color(warn()))
                     .on_hover_text(
                         "The window was blocked this long. The same line is printed to stderr.",
                     );
@@ -3734,15 +3734,15 @@ impl App {
                 } else {
                     n.clone()
                 };
-                ui.label(RichText::new(n).color(WARN));
+                ui.label(RichText::new(n).color(warn()));
             }
             if self.notices_older > 0 {
-                ui.label(RichText::new(format!("+{} older", self.notices_older)).color(WARN));
+                ui.label(RichText::new(format!("+{} older", self.notices_older)).color(warn()));
             }
             // actions waiting for a save on its way, each with a way out
             let mut cancel = None;
             for a in &self.after_saves {
-                ui.label(RichText::new(format!("Waiting for save: {}", a.what)).color(WARN))
+                ui.label(RichText::new(format!("Waiting for save: {}", a.what)).color(warn()))
                     .on_hover_text(&a.key);
                 if ui
                     .small_button(format!("Cancel {}", a.what))
@@ -3766,7 +3766,7 @@ impl App {
                 match &self.lsp {
                     Some(l) if l.ready => ui.label(
                         RichText::new(format!("{}  {} ready", ic::CHECK_CIRCLE, l.name))
-                            .color(RUN_GREEN),
+                            .color(highlight::ok()),
                     ),
                     Some(l) => ui.label(RichText::new(format!("{} starting…", l.name)).color(weak)),
                     None => ui
@@ -3987,7 +3987,7 @@ impl App {
             let button = egui::Button::new(
                 RichText::new(format!("{}  Open project…", ic::FOLDER_OPEN))
                     .size(14.0)
-                    .color(Color32::WHITE),
+                    .color(t.on_accent),
             )
             .fill(t.accent)
             .min_size(egui::vec2(200.0, 34.0));
@@ -4029,6 +4029,8 @@ impl App {
     /// The window while a project opens: a card with the project's name, each step (done, under
     /// way, to come), a bar with the step count and the files found, and the elapsed time, over
     /// a still skeleton of the code. Nothing moves, so reduced motion changes nothing here.
+    /// While a project opens: its name, the step under way above the thin bar, then the plain list of
+    /// steps (redesign B, picture B2-9). No card and no skeleton.
     fn opening_view(&self, ui: &mut Ui) {
         let t = theme::t();
         let (name, step, files, started) = {
@@ -4036,43 +4038,48 @@ impl App {
             (p.name.clone(), p.step, p.files, p.started)
         };
         let n = OPEN_STEPS.len();
-        skeleton_lines(ui.painter(), ui.available_rect_before_wrap().shrink2(egui::vec2(24.0, 20.0)), 16);
         let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f32());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        egui::Area::new(egui::Id::unique("opening_card"))
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(380.0);
-                    ui.label(RichText::new(&name).size(18.0).strong().color(t.text));
-                    ui.label(RichText::new(format!("Opening · {secs:.1} s")).color(t.weak));
-                    ui.add_space(10.0);
+        let width = ui.available_width().clamp(200.0, 640.0);
+        ui.add_space(ui.available_height() * 0.26);
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui(egui::vec2(width, ui.available_height()), |ui| {
+                ui.set_width(width);
+                ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                    ui.label(RichText::new(format!("Opening {name}")).size(24.0).color(t.text));
+                    ui.add_space(6.0);
+                    let shown = step.min(n - 1);
+                    let label = format!("Step {} of {n}: {}", shown + 1, OPEN_STEPS[shown]);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&label).color(t.text));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{secs:.1} s")).color(t.weak));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    thin_bar(ui, width, Some(step as f32 / n as f32), &label);
+                    ui.add_space(14.0);
                     for (i, label) in OPEN_STEPS.iter().enumerate() {
-                        let (mark, color) = if i < step {
-                            (ic::CHECK_CIRCLE, RUN_GREEN)
-                        } else if i == step {
-                            ("●", t.accent)
-                        } else {
-                            ("○", t.weak)
-                        };
-                        let text = if i <= 1 && files > 0 {
-                            format!("{label} · {files} files")
-                        } else {
-                            label.to_string()
+                        let (mark, color) = match i.cmp(&step) {
+                            std::cmp::Ordering::Less => (ic::CHECK, t.ok),
+                            std::cmp::Ordering::Equal => ("›", t.text),
+                            std::cmp::Ordering::Greater => ("", t.weak),
                         };
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(mark).color(color));
-                            ui.label(RichText::new(text).color(if i <= step { t.text } else { t.weak }));
+                            ui.set_min_height(22.0);
+                            ui.add_sized([18.0, 18.0], egui::Label::new(RichText::new(mark).color(color)));
+                            let text = if i == step { t.text } else { t.weak };
+                            ui.label(RichText::new(*label).color(text));
+                            if i == 0 && files > 0 {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{files} files")).color(t.weak));
+                                });
+                            }
                         });
                     }
-                    ui.add_space(10.0);
-                    let shown = step.min(n - 1) + 1;
-                    let label = format!("Step {shown} of {n}");
-                    ui.label(RichText::new(&label).small().color(t.weak));
-                    thin_bar(ui, 380.0, Some(step as f32 / n as f32), &label);
                 });
             });
+        });
     }
 
     fn editor(&mut self, ui: &mut Ui) {
@@ -4217,9 +4224,9 @@ impl App {
                 (
                     l.offset..l.offset + l.len,
                     if l.severity == Severity::Warning {
-                        WARN
+                        warn()
                     } else {
-                        INFO
+                        info()
                     },
                 )
             })
@@ -4240,13 +4247,13 @@ impl App {
         marks.extend(build.iter().map(|(o, s, _)| {
             (
                 *o..word_bounds(&tab.text, *o).1.max(o + 1),
-                if *s == 1 { ERROR } else { WARN },
+                if *s == 1 { error() } else { warn() },
             )
         }));
         marks.extend(tab.diagnostics.iter().map(|(o, s, _)| {
             (
                 *o..*o + word_bounds(&tab.text, *o).1.saturating_sub(*o).max(1),
-                if *s == 1 { ERROR } else { WARN },
+                if *s == 1 { error() } else { warn() },
             )
         }));
         // background highlights: find matches and the bracket pair at the cursor
@@ -5341,7 +5348,7 @@ impl App {
                                     }
                                 }
                                 Err(e) => {
-                                    ui.label(RichText::new(e).monospace().color(ERROR));
+                                    ui.label(RichText::new(e).monospace().color(error()));
                                 }
                             }
                         }
@@ -5356,11 +5363,11 @@ impl App {
                 for l in tab.lints.iter() {
                     let line = tab.text[..l.offset].matches('\n').count() + 1;
                     let c = if l.severity == Severity::Warning {
-                        WARN
+                        warn()
                     } else {
-                        INFO
+                        info()
                     };
-                    let icon = if c == WARN {
+                    let icon = if c == warn() {
                         ic::WARNING
                     } else {
                         ic::LIGHTNING
@@ -5550,9 +5557,9 @@ impl App {
                             let rel = f.strip_prefix(&root).unwrap_or(f).display().to_string();
                             for (l, c, sev, msg) in &self.build_problems[f] {
                                 let (icon, tint) = if *sev == 1 {
-                                    (ic::X, ERROR)
+                                    (ic::X, error())
                                 } else {
-                                    (ic::WARNING, WARN)
+                                    (ic::WARNING, warn())
                                 };
                                 let r = theme::problem_row(
                                     ui,
@@ -5587,9 +5594,9 @@ impl App {
                                 (
                                     *o,
                                     if *s == 1 {
-                                        (ic::X, ERROR)
+                                        (ic::X, error())
                                     } else {
-                                        (ic::WARNING, WARN)
+                                        (ic::WARNING, warn())
                                     },
                                     String::new(),
                                     m.clone(),
@@ -5599,9 +5606,9 @@ impl App {
                                 (
                                     l.offset,
                                     if l.severity == Severity::Warning {
-                                        (ic::WARNING, WARN)
+                                        (ic::WARNING, warn())
                                     } else {
-                                        (ic::LIGHTNING, INFO)
+                                        (ic::LIGHTNING, info())
                                     },
                                     l.rule.to_string(),
                                     l.message.clone(),
@@ -5642,7 +5649,7 @@ impl App {
                         for line in &self.console[range] {
                             fixed_row(ui, row_h, |ui| match compiler_location(line) {
                                 Some((p, l, c)) => {
-                                    let color = if line.starts_with("e:") { ERROR } else { WARN };
+                                    let color = if line.starts_with("e:") { error() } else { warn() };
                                     if ui
                                         .link(RichText::new(line).monospace().color(color))
                                         .clicked()
@@ -6194,7 +6201,6 @@ fn scope_heads(lines: &[&str], at: usize) -> Vec<usize> {
     heads
 }
 
-const RUN_GREEN: Color32 = Color32::from_rgb(0x5F, 0xB8, 0x65);
 
 /// The toolbar's search field: looks like a text box, opens Search everywhere when clicked.
 fn search_box(ui: &mut Ui, width: f32) -> egui::Response {

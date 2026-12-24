@@ -139,13 +139,12 @@ fn open_url_cmd(url: &str) -> Option<std::process::Command> {
     Some(c)
 }
 
-const APPROVED: egui::Color32 = egui::Color32::from_rgb(0x5F, 0xB8, 0x65);
 
 fn review_text(r: &str) -> Option<(&'static str, egui::Color32)> {
     match r {
-        "APPROVED" => Some(("Approved", APPROVED)),
-        "CHANGES_REQUESTED" => Some(("Changes requested", crate::highlight::ERROR)),
-        "REVIEW_REQUIRED" => Some(("Review required", crate::highlight::WARN)),
+        "APPROVED" => Some(("Approved", crate::highlight::ok())),
+        "CHANGES_REQUESTED" => Some(("Changes requested", crate::highlight::error())),
+        "REVIEW_REQUIRED" => Some(("Review required", crate::highlight::warn())),
         _ => None,
     }
 }
@@ -208,7 +207,7 @@ impl App {
                 // wraps: a long note (a file path) must not widen the panel past Check out
                 ui.add(
                     egui::Label::new(if *error {
-                        t.color(crate::highlight::WARN)
+                        t.color(crate::highlight::warn())
                     } else {
                         t
                     })
@@ -223,7 +222,7 @@ impl App {
                 return;
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("gh: {e}")).color(crate::highlight::ERROR));
+                ui.label(RichText::new(format!("gh: {e}")).color(crate::highlight::error()));
                 return;
             }
             Some(Ok(l)) => l.clone(),
@@ -267,7 +266,7 @@ impl App {
                                     |ui| {
                                         // approved at a glance: a green check before the title
                                         if p.review == "APPROVED" {
-                                            ui.label(RichText::new(ic::CHECK).color(APPROVED))
+                                            ui.label(RichText::new(ic::CHECK).color(crate::highlight::ok()))
                                                 .on_hover_text("Approved");
                                         }
                                         ui.add(
@@ -307,7 +306,7 @@ impl App {
                                 if !p.head_oid.is_empty()
                                     && self.prs.head.as_deref() == Some(p.head_oid.as_str())
                                 {
-                                    ui.label(RichText::new("● current").small().color(APPROVED))
+                                    ui.label(RichText::new("● current").small().color(crate::highlight::ok()))
                                         .on_hover_text(format!("{} is checked out", p.head));
                                 }
                                 ui.add(egui::Label::new(RichText::new(&p.author).weak().small()).truncate());
@@ -336,7 +335,7 @@ impl App {
                         }
                         Some(Err(e)) => {
                             ui.label(
-                                RichText::new(format!("gh: {e}")).color(crate::highlight::ERROR),
+                                RichText::new(format!("gh: {e}")).color(crate::highlight::error()),
                             );
                         }
                         Some(Ok(files)) => {

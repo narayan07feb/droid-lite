@@ -2,7 +2,7 @@
 
 use super::App;
 use crate::git::{self, Blame, Commit};
-use crate::highlight::{ERROR, INFO};
+use crate::highlight::{error, info};
 use egui::{Align, Align2, Color32, FontId, Galley, Layout, Pos2, RichText, Sense, Ui};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -389,7 +389,7 @@ impl App {
                 RichText::new(
                     "Which PR is this one based on? Pick it to see only this PR's changes.",
                 )
-                .color(crate::highlight::WARN),
+                .color(crate::highlight::warn()),
             );
         }
         // the open PRs, once, off the UI thread (gh uses the network)
@@ -481,7 +481,7 @@ impl App {
             }
         });
         if let Some(e) = &ch.base_error {
-            ui.label(RichText::new(format!("{e}: using the automatic base")).color(ERROR));
+            ui.label(RichText::new(format!("{e}: using the automatic base")).color(error()));
         }
         ui.label(
             RichText::new(format!(
@@ -513,8 +513,8 @@ impl App {
         let mut diff: Option<(PathBuf, Option<String>, bool)> = None;
         let mut open_file: Option<PathBuf> = None;
         let code_color = |c: char| match c {
-            'A' => Color32::from_rgb(0x5F, 0xB8, 0x65),
-            'D' => ERROR,
+            'A' => crate::highlight::ok(),
+            'D' => error(),
             'R' => Color32::from_rgb(0xA9, 0x7B, 0xFF),
             '?' => crate::theme::t().weak,
             _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
@@ -561,7 +561,7 @@ impl App {
             if confirm.as_ref() == Some(&key) {
                 let no = ui.small_button("No").clicked();
                 let yes = ui.small_button("Yes").clicked();
-                ui.label(RichText::new("Discard?").color(ERROR));
+                ui.label(RichText::new("Discard?").color(error()));
                 if yes || no {
                     confirm = None;
                 }
@@ -833,7 +833,7 @@ impl App {
         let font = FontId::monospace(size);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let code = crate::theme::t().code;
-        let added = Color32::from_rgb(0x6A, 0xB0, 0x6A);
+        let added = crate::highlight::ok();
         // a jump: centre its first row (show_rows spaces rows by row_h plus the item spacing)
         let step_h = row_h + ui.spacing().item_spacing.y;
         let centre = self
@@ -853,7 +853,7 @@ impl App {
                 && rows.contains(&i)
             {
                 ui.painter()
-                    .rect_filled(rect, 0.0, INFO.gamma_multiply(0.30 * s));
+                    .rect_filled(rect, 0.0, info().gamma_multiply(0.30 * s));
             }
         };
         let scroll = |s: egui::ScrollArea| match centre {
@@ -871,9 +871,9 @@ impl App {
                         } else if l.starts_with('+') {
                             added
                         } else if l.starts_with('-') {
-                            ERROR
+                            error()
                         } else if l.starts_with("@@") {
-                            INFO
+                            info()
                         } else {
                             code
                         };
@@ -911,13 +911,13 @@ impl App {
                         };
                         match row {
                             SideRow::Head(h) => {
-                                let c = if h.starts_with("@@") { INFO } else { DIM };
+                                let c = if h.starts_with("@@") { info() } else { DIM };
                                 text(&p, rect.left() + 4.0, h, c);
                             }
                             SideRow::Pair { old, new, changed } => {
                                 let half = rect.width() / 2.0;
                                 for (i, side, tint, fg) in
-                                    [(0.0, old, ERROR, code), (1.0, new, added, code)]
+                                    [(0.0, old, error(), code), (1.0, new, added, code)]
                                 {
                                     let r = egui::Rect::from_min_size(
                                         Pos2::new(rect.left() + i * half, rect.top()),
@@ -1271,8 +1271,8 @@ pub(super) fn paint_changes(
             continue;
         }
         let color = match h.kind() {
-            'A' => Color32::from_rgb(0x5F, 0xB8, 0x65),
-            'D' => ERROR,
+            'A' => crate::highlight::ok(),
+            'D' => error(),
             _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
         };
         let color = if branch {
@@ -1329,7 +1329,7 @@ pub(super) fn paint_changes(
                     RichText::new(format!("- {l}"))
                         .monospace()
                         .small()
-                        .color(ERROR),
+                        .color(error()),
                 );
             }
             if h.old.len() > 15 {

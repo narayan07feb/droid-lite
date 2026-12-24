@@ -120,7 +120,7 @@ impl App {
             .map(|r| r.started.elapsed().as_secs());
         let label = match rec {
             Some(s) => RichText::new(format!("{}  {}:{:02}", ic::STOP_CIRCLE, s / 60, s % 60))
-                .color(crate::highlight::ERROR),
+                .color(crate::highlight::error()),
             None => RichText::new(ic::RECORD).color(Color32::from_rgb(0xE0, 0x55, 0x55)),
         };
         if ui

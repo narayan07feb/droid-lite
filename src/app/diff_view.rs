@@ -14,7 +14,7 @@
 
 use super::{App, git_ui};
 use crate::git;
-use crate::highlight::{self, ERROR};
+use crate::highlight::{self, error};
 use egui::{Color32, FontId, Galley, Pos2, Rect, RichText, Shape, Ui};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,6 @@ const OLD_CACHE: usize = 16;
 /// Word highlights are matched exactly only while (old words × new words) stays under this.
 const MAX_WORD_PAIRS: usize = 10_000;
 
-const ADDED: Color32 = Color32::from_rgb(0x5F, 0xB8, 0x65);
 const CHANGED: Color32 = Color32::from_rgb(0x58, 0x9D, 0xF6);
 const SPACER: Color32 = Color32::from_gray(110);
 
@@ -518,7 +517,7 @@ pub(super) fn controls(
         }
     }
     let summary = match (&d.note, &d.view) {
-        (Some(n), _) => RichText::new(n).small().color(ERROR),
+        (Some(n), _) => RichText::new(n).small().color(error()),
         (None, Some(v)) => RichText::new(v.summary()).small().color(weak),
         (None, None) => RichText::new("Comparing…").small().color(weak),
     };
@@ -1049,8 +1048,8 @@ fn char_x(row: &egui::epaint::text::PlacedRow, i: usize) -> f32 {
 fn tint(k: Kind) -> Option<Color32> {
     match k {
         Kind::Same => None,
-        Kind::Added => Some(ADDED.gamma_multiply(0.16)),
-        Kind::Removed => Some(ERROR.gamma_multiply(0.16)),
+        Kind::Added => Some(crate::theme::t().added),
+        Kind::Removed => Some(crate::theme::t().removed),
         Kind::Changed => Some(CHANGED.gamma_multiply(0.14)),
     }
 }

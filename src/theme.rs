@@ -20,6 +20,17 @@ pub struct Theme {
     pub hover: Color32,
     /// The selected tab's pill, and the frame of popups.
     pub raised: Color32,
+    /// Text on an accent fill (a pressed button, the Open button).
+    pub on_accent: Color32,
+    pub link: Color32,
+    // signals: passed / added, warning, error, info
+    pub ok: Color32,
+    pub warn: Color32,
+    pub error: Color32,
+    pub info: Color32,
+    /// Fills of added and removed diff rows: code colours stay readable on them.
+    pub added: Color32,
+    pub removed: Color32,
     // syntax colours
     pub code: Color32,
     pub keyword: Color32,
@@ -31,50 +42,69 @@ pub struct Theme {
     pub type_: Color32,
 }
 
+/// Redesign B, dark (owner 24 Dec): green-black ground, mint accent. `hover` has no design token: it is
+/// half-way between the panel and a raised row.
 pub static DARK: Theme = Theme {
-    text: Color32::from_rgb(0xDF, 0xE1, 0xE5),
-    weak: Color32::from_rgb(0x9D, 0xA0, 0xA6),
-    gutter: Color32::from_rgb(0x5A, 0x5D, 0x63),
-    current_line: Color32::from_rgb(0x26, 0x28, 0x2E),
-    accent: Color32::from_rgb(0x35, 0x74, 0xF0),
-    editor_bg: Color32::from_rgb(0x1E, 0x1F, 0x22),
-    panel_bg: Color32::from_rgb(0x2B, 0x2D, 0x30),
-    border: Color32::from_rgb(0x1E, 0x1F, 0x22),
-    control: Color32::from_rgb(0x7A, 0x7E, 0x85),
-    selection: Color32::from_rgb(0x21, 0x4C, 0x8C),
-    hover: Color32::from_rgb(0x36, 0x38, 0x3D),
-    raised: Color32::from_rgb(0x43, 0x45, 0x4A),
-    code: Color32::from_rgb(0xA9, 0xB7, 0xC6),
-    keyword: Color32::from_rgb(0xCC, 0x78, 0x32),
-    string: Color32::from_rgb(0x6A, 0x87, 0x59),
-    number: Color32::from_rgb(0x68, 0x97, 0xBB),
-    comment: Color32::from_rgb(0x80, 0x80, 0x80),
-    annotation: Color32::from_rgb(0xBB, 0xB5, 0x29),
-    call: Color32::from_rgb(0xFF, 0xC6, 0x6D),
-    type_: Color32::from_rgb(0xC9, 0xD1, 0xDB),
+    text: Color32::from_rgb(0xE8, 0xF3, 0xEC),
+    weak: Color32::from_rgb(0xA9, 0xC5, 0xB6),
+    gutter: Color32::from_rgb(0x9B, 0xBB, 0xAA),
+    current_line: Color32::from_rgb(0x13, 0x29, 0x1F),
+    accent: Color32::from_rgb(0x8C, 0xE9, 0xB9),
+    editor_bg: Color32::from_rgb(0x0B, 0x1A, 0x14),
+    panel_bg: Color32::from_rgb(0x11, 0x26, 0x1C),
+    border: Color32::from_rgb(0x23, 0x44, 0x35),
+    control: Color32::from_rgb(0x6C, 0x96, 0x82),
+    selection: Color32::from_rgb(0x0F, 0x4A, 0x30),
+    hover: Color32::from_rgb(0x18, 0x30, 0x24),
+    raised: Color32::from_rgb(0x1E, 0x3B, 0x2D),
+    on_accent: Color32::from_rgb(0x06, 0x28, 0x1A),
+    link: Color32::from_rgb(0x8C, 0xE9, 0xB9),
+    ok: Color32::from_rgb(0x7F, 0xDD, 0xAE),
+    warn: Color32::from_rgb(0xF5, 0xBA, 0x6B),
+    error: Color32::from_rgb(0xFF, 0xA3, 0x9A),
+    info: Color32::from_rgb(0xA5, 0xD8, 0xF3),
+    added: Color32::from_rgb(0x16, 0x4A, 0x31),
+    removed: Color32::from_rgb(0x4B, 0x26, 0x26),
+    code: Color32::from_rgb(0xD8, 0xE8, 0xDF),
+    keyword: Color32::from_rgb(0x7F, 0xDD, 0xAE),
+    string: Color32::from_rgb(0xF2, 0xBE, 0x8A),
+    number: Color32::from_rgb(0xF2, 0xBE, 0x8A),
+    comment: Color32::from_rgb(0x9B, 0xBB, 0xAA),
+    annotation: Color32::from_rgb(0xDD, 0xD2, 0x7E),
+    call: Color32::from_rgb(0xA5, 0xD8, 0xF3),
+    type_: Color32::from_rgb(0xD8, 0xE8, 0xDF),
 };
 
+/// Redesign B, light: white editor, deep green accent; `hover` as in dark.
 pub static LIGHT: Theme = Theme {
-    text: Color32::from_rgb(0x1E, 0x1F, 0x22),
-    weak: Color32::from_rgb(0x6C, 0x70, 0x7E),
-    gutter: Color32::from_rgb(0xAE, 0xB3, 0xC2),
-    current_line: Color32::from_rgb(0xF5, 0xF8, 0xFE),
-    accent: Color32::from_rgb(0x35, 0x74, 0xF0),
+    text: Color32::from_rgb(0x14, 0x20, 0x1A),
+    weak: Color32::from_rgb(0x50, 0x60, 0x57),
+    gutter: Color32::from_rgb(0x5B, 0x67, 0x5F),
+    current_line: Color32::from_rgb(0xED, 0xF5, 0xEF),
+    accent: Color32::from_rgb(0x0B, 0x73, 0x48),
     editor_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    panel_bg: Color32::from_rgb(0xF7, 0xF8, 0xFA),
-    border: Color32::from_rgb(0xDF, 0xE1, 0xE5),
-    control: Color32::from_rgb(0x87, 0x8A, 0x93),
-    selection: Color32::from_rgb(0xA6, 0xD2, 0xFF),
-    hover: Color32::from_rgb(0xEB, 0xEC, 0xF0),
-    raised: Color32::from_rgb(0xDF, 0xE1, 0xE5),
-    code: Color32::from_rgb(0x08, 0x08, 0x08),
-    keyword: Color32::from_rgb(0x00, 0x33, 0xB3),
-    string: Color32::from_rgb(0x06, 0x7D, 0x17),
-    number: Color32::from_rgb(0x17, 0x50, 0xEB),
-    comment: Color32::from_rgb(0x8C, 0x8C, 0x8C),
-    annotation: Color32::from_rgb(0x9E, 0x88, 0x0D),
-    call: Color32::from_rgb(0x00, 0x62, 0x7A),
-    type_: Color32::from_rgb(0x00, 0x00, 0x00),
+    panel_bg: Color32::from_rgb(0xF1, 0xF6, 0xF2),
+    border: Color32::from_rgb(0xCF, 0xDC, 0xD3),
+    control: Color32::from_rgb(0x75, 0x86, 0x7B),
+    selection: Color32::from_rgb(0xD9, 0xEF, 0xE3),
+    hover: Color32::from_rgb(0xE7, 0xEF, 0xE9),
+    raised: Color32::from_rgb(0xDD, 0xE8, 0xE0),
+    on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    link: Color32::from_rgb(0x0B, 0x73, 0x48),
+    ok: Color32::from_rgb(0x0B, 0x73, 0x48),
+    warn: Color32::from_rgb(0x95, 0x50, 0x00),
+    error: Color32::from_rgb(0xB4, 0x23, 0x1C),
+    info: Color32::from_rgb(0x17, 0x54, 0x7F),
+    added: Color32::from_rgb(0xDF, 0xF3, 0xE4),
+    removed: Color32::from_rgb(0xFB, 0xE4, 0xE1),
+    code: Color32::from_rgb(0x1D, 0x26, 0x20),
+    keyword: Color32::from_rgb(0x0B, 0x73, 0x48),
+    string: Color32::from_rgb(0x8F, 0x47, 0x00),
+    number: Color32::from_rgb(0x8F, 0x47, 0x00),
+    comment: Color32::from_rgb(0x5B, 0x67, 0x5F),
+    annotation: Color32::from_rgb(0x6B, 0x60, 0x00),
+    call: Color32::from_rgb(0x17, 0x54, 0x7F),
+    type_: Color32::from_rgb(0x1D, 0x26, 0x20),
 };
 
 static LIGHT_ON: AtomicBool = AtomicBool::new(false);
@@ -142,7 +172,10 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// Visuals for the palette.
 pub fn visuals() -> Visuals {
-    let t = self::t();
+    visuals_for(self::t())
+}
+
+fn visuals_for(t: &Theme) -> Visuals {
     let mut v = if std::ptr::eq(t, &LIGHT) {
         Visuals::light()
     } else {
@@ -158,27 +191,18 @@ pub fn visuals() -> Visuals {
     v.menu_corner_radius = CornerRadius::same(8);
     v.selection.bg_fill = t.selection;
     v.selection.stroke = Stroke::new(1.0, t.text);
-    v.hyperlink_color = Color32::from_rgb(0x58, 0x9D, 0xF6);
+    v.hyperlink_color = t.link;
     v.override_text_color = None;
     v.weak_text_color = Some(t.weak); // `.weak()` labels too, not egui's faded text colour
     let w = &mut v.widgets;
     // egui draws bold ("strong") text in the active colour, so the light theme needs dark text there
     let light = std::ptr::eq(t, &LIGHT);
-    let (strong, pressed) = if light {
-        (t.text, Color32::from_rgb(0xD5, 0xE1, 0xFF))
-    } else {
-        (Color32::WHITE, t.accent)
-    };
-    let inactive = if light {
-        Color32::from_rgb(0xEB, 0xEC, 0xF0)
-    } else {
-        Color32::from_rgb(0x3C, 0x3F, 0x44)
-    };
+    let strong = if light { t.text } else { Color32::WHITE };
     for (state, fill, text) in [
         (&mut w.noninteractive, t.panel_bg, t.text),
-        (&mut w.inactive, inactive, t.text),
+        (&mut w.inactive, t.raised, t.text),
         (&mut w.hovered, t.hover, strong),
-        (&mut w.active, pressed, strong),
+        (&mut w.active, t.selection, strong), // not the accent: strong labels use this text colour
         (&mut w.open, t.hover, t.text),
     ] {
         state.corner_radius = CornerRadius::same(6);
@@ -584,6 +608,66 @@ mod readable_tests {
                 let w = contrast(t.weak, bg);
                 assert!(w >= 4.5, "{name}: weak text on {bg_name} {w:.2}");
             }
+        }
+    }
+
+    /// Every pair the app draws, in both themes: 4.5:1 for text, 3:1 for control edges.
+    #[test]
+    fn text_signals_and_code_are_readable_on_every_ground_they_are_drawn_on() {
+        for (name, t) in [("dark", &DARK), ("light", &LIGHT)] {
+            let mut bad = vec![];
+            let mut check = |fg: (&str, Color32), grounds: &[(&str, Color32)], need: f32| {
+                for (g, bg) in grounds {
+                    let c = contrast(fg.1, *bg);
+                    if c < need {
+                        bad.push(format!("{} on {g} {c:.2}", fg.0));
+                    }
+                }
+            };
+            let ui = [("panel", t.panel_bg), ("editor", t.editor_bg), ("hover", t.hover), ("raised", t.raised)];
+            check(("text", t.text), &ui, 4.5);
+            check(("text", t.text), &[("selection", t.selection), ("current line", t.current_line)], 4.5);
+            check(("weak", t.weak), &ui, 4.5);
+            check(("gutter", t.gutter), &[("editor", t.editor_bg), ("current line", t.current_line)], 4.5);
+            let code_grounds = [
+                ("editor", t.editor_bg),
+                ("current line", t.current_line),
+                ("added", t.added),
+                ("removed", t.removed),
+                ("selection", t.selection),
+            ];
+            for fg in [
+                ("code", t.code),
+                ("keyword", t.keyword),
+                ("string", t.string),
+                ("number", t.number),
+                ("comment", t.comment),
+                ("annotation", t.annotation),
+                ("call", t.call),
+                ("type", t.type_),
+            ] {
+                check(fg, &code_grounds, 4.5);
+            }
+            for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
+                check(fg, &[("panel", t.panel_bg), ("editor", t.editor_bg), ("raised", t.raised)], 4.5);
+            }
+            check(("on accent", t.on_accent), &[("accent", t.accent)], 4.5);
+            check(("control edge", t.control), &[("panel", t.panel_bg), ("editor", t.editor_bg)], 3.0);
+            assert!(bad.is_empty(), "{name}: {bad:?}");
+        }
+    }
+
+    /// egui's own widget colours come from `visuals()`: the text on each widget state's fill.
+    #[test]
+    fn widget_text_is_readable_on_each_widget_fill() {
+        for (light, t) in [(false, &DARK), (true, &LIGHT)] {
+            let v = visuals_for(t);
+            let w = &v.widgets;
+            for (state, s) in [("inactive", &w.inactive), ("hovered", &w.hovered), ("active", &w.active), ("open", &w.open)] {
+                let c = contrast(s.fg_stroke.color, s.bg_fill);
+                assert!(c >= 4.5, "light {light}: {state} text {c:.2}");
+            }
+            assert!(contrast(v.hyperlink_color, v.panel_fill) >= 4.5, "light {light}: link");
         }
     }
 

@@ -416,9 +416,9 @@ pub(super) fn open_link(url: &str) {
 fn status_look(s: Option<Status>) -> (&'static str, Color32) {
     let t = crate::theme::t();
     match s {
-        Some(Status::Running) => (ic::CLOCK_COUNTER_CLOCKWISE, crate::highlight::WARN),
-        Some(Status::Passed) => (ic::CHECK_CIRCLE, Color32::from_rgb(0x5F, 0xB8, 0x65)),
-        Some(Status::Failed) => (ic::X, crate::highlight::ERROR),
+        Some(Status::Running) => (ic::CLOCK_COUNTER_CLOCKWISE, crate::highlight::warn()),
+        Some(Status::Passed) => (ic::CHECK_CIRCLE, crate::highlight::ok()),
+        Some(Status::Failed) => (ic::X, crate::highlight::error()),
         Some(Status::Skipped) => ("–", t.weak),
         None => (" ", t.weak),
     }
@@ -1014,7 +1014,7 @@ impl App {
         }
         if self.tests.plugins.is_empty() {
             for e in &self.tests.errors {
-                ui.colored_label(crate::highlight::ERROR, e);
+                ui.colored_label(crate::highlight::error(), e);
             }
             // in the middle; the two buttons stack (a centred layout cannot centre a row)
             crate::theme::centred(ui, |ui| {
@@ -1119,7 +1119,7 @@ impl App {
         // can no longer run at all shows only why (no OK to give)
         let p = &self.tests.plugins[active];
         if let (false, Some(why)) = (p.m.allowed, &p.m.broken) {
-            ui.colored_label(crate::highlight::ERROR, why);
+            ui.colored_label(crate::highlight::error(), why);
         } else if !p.m.allowed {
             // scrolls: the bottom panel keeps its height, and a long command list would hide Allow
             egui::ScrollArea::vertical()
@@ -1128,7 +1128,7 @@ impl App {
                 .min_scrolled_height(0.0)
                 .show(ui, |ui| {
                     if let Some(e) = &p.error {
-                        ui.colored_label(crate::highlight::ERROR, e);
+                        ui.colored_label(crate::highlight::error(), e);
                     }
                     ui.label(RichText::new(p.m.approval_text()).strong());
                     ui.label("It comes with the project's files. Allow it only if you trust what it runs; a change to any file in its folder asks again.");
@@ -1215,7 +1215,7 @@ impl App {
         let t = &mut self.tests;
         let p = &t.plugins[active];
         if let Some(e) = &p.error {
-            ui.colored_label(crate::highlight::ERROR, e);
+            ui.colored_label(crate::highlight::error(), e);
         }
         if p.loading.is_some() || p.pending.contains(&Pending::List) {
             ui.horizontal(|ui| {
@@ -1427,7 +1427,7 @@ fn rows_list(ui: &mut Ui, p: &Plugin) -> Option<Click> {
         ui.spinner();
     }
     if let Some(e) = &p.rows_error {
-        ui.colored_label(crate::highlight::ERROR, e);
+        ui.colored_label(crate::highlight::error(), e);
     }
     if p.rows.is_empty() && p.rows_rx.is_none() && p.rows_error.is_none() {
         ui.weak("Nothing here.");
@@ -1449,7 +1449,7 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
         });
     }
     if let Some(e) = &p.watch_error {
-        ui.colored_label(crate::highlight::ERROR, e);
+        ui.colored_label(crate::highlight::error(), e);
     }
     let running = |ui: &mut Ui| {
         if let Some((_, title, _)) = &p.run {

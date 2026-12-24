@@ -3,7 +3,7 @@
 
 use super::App;
 use crate::android_kit;
-use crate::highlight::ERROR;
+use crate::highlight::error;
 use crate::theme;
 use egui::{Key, RichText, Ui};
 use std::path::PathBuf;
@@ -226,7 +226,7 @@ impl App {
                                         None if r.fixed => {
                                             ("not translated".into(), theme::t().weak)
                                         }
-                                        None => ("missing".into(), ERROR),
+                                        None => ("missing".into(), error()),
                                     };
                                     let resp = sized(
                                         ui,

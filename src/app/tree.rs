@@ -51,13 +51,12 @@ impl Node {
     }
 }
 
-const TEST: Color32 = Color32::from_rgb(0x5F, 0xB8, 0x65);
 const PLATFORM: Color32 = Color32::from_rgb(0x58, 0x9D, 0xF6);
 
 /// Tests green, platform source sets blue, `main` / `commonMain` plain.
 fn set_tint(set: &str) -> Option<Color32> {
     if set.to_ascii_lowercase().contains("test") {
-        Some(TEST)
+        Some(crate::highlight::ok())
     } else if set == "main" || set == "commonMain" {
         None
     } else {
@@ -407,7 +406,7 @@ fn file_row(ui: &mut Ui, f: &Path, sel: Sel, open: &mut Option<PathBuf>) {
     // like Android Studio: modified files blue, new files green
     let name_color = match sel.status.get(f) {
         Some('M' | 'R') => Color32::from_rgb(0x58, 0x9D, 0xF6),
-        Some('A' | '?') => Color32::from_rgb(0x5F, 0xB8, 0x65),
+        Some('A' | '?') => crate::highlight::ok(),
         _ => crate::theme::t().text,
     };
     job.append(&format!("  {name}"), 0.0, fmt(name_color));
@@ -492,7 +491,7 @@ mod tests {
         let kotlin = find(&dirs, "kotlin");
         assert_eq!(labels(&kotlin.dirs), ["co.app.card.data", "co.app.card.ui"]);
         assert_eq!(find(&kotlin.dirs, "co.app.card.data").files.len(), 2);
-        assert_eq!(find(&dirs, "kotlin (test)").tint, Some(TEST));
+        assert_eq!(find(&dirs, "kotlin (test)").tint, Some(crate::highlight::ok()));
         assert_eq!(root_files, [PathBuf::from("build.gradle.kts")]);
     }
 

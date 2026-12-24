@@ -5,9 +5,19 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Stroke};
 use std::ops::Range;
 
-pub const WARN: Color32 = Color32::from_rgb(0xE0, 0xA0, 0x30);
-pub const ERROR: Color32 = Color32::from_rgb(0xE0, 0x50, 0x50);
-pub const INFO: Color32 = Color32::from_rgb(0x70, 0x90, 0xB0);
+// The signal colours of the theme in use (they differ between dark and light).
+pub fn ok() -> Color32 {
+    crate::theme::t().ok
+}
+pub fn warn() -> Color32 {
+    crate::theme::t().warn
+}
+pub fn error() -> Color32 {
+    crate::theme::t().error
+}
+pub fn info() -> Color32 {
+    crate::theme::t().info
+}
 
 /// `marks` are byte ranges to underline with a colour (lints, diagnostics).
 pub fn job(

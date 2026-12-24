@@ -182,7 +182,7 @@ impl App {
             };
             ui.label(RichText::new(count).color(
                 if bar.matches.is_empty() && !bar.query.is_empty() {
-                    crate::highlight::ERROR
+                    crate::highlight::error()
                 } else {
                     crate::theme::t().weak
                 },

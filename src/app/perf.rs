@@ -141,11 +141,11 @@ fn frame_graph(ui: &mut Ui, frames: &VecDeque<Frame>) {
     for (i, f) in frames.iter().enumerate() {
         let x = rect.left() + i as f32 * bar_w;
         let color = if f.ms >= SLOW_MS {
-            crate::highlight::ERROR
+            crate::highlight::error()
         } else if f.ms > 1000.0 / 60.0 {
-            crate::highlight::WARN
+            crate::highlight::warn()
         } else {
-            Color32::from_rgb(0x5F, 0xB8, 0x65)
+            crate::highlight::ok()
         };
         let bar = egui::Rect::from_min_max(
             egui::pos2(x, y(f.ms)),
