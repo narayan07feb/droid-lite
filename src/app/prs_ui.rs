@@ -158,7 +158,8 @@ impl App {
         };
         let filter = *self.prs.filter.get_or_insert(PrFilter::Mine);
         let mut refresh = false;
-        ui.horizontal(|ui| {
+        // wraps instead of widening the panel past its stored width (it would hide Check out)
+        ui.horizontal_wrapped(|ui| {
             let mut tabs = crate::theme::Tabs::new(ui, "pr-filter");
             for f in [PrFilter::Mine, PrFilter::Review, PrFilter::Approved] {
                 if tabs.tab(ui, filter == f, f.label()).clicked() {
@@ -166,17 +167,15 @@ impl App {
                 }
             }
             tabs.finish(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.prs.list_rx.is_some() {
-                    ui.spinner();
-                } else if ui
-                    .add(egui::Button::new(ic::ARROW_COUNTER_CLOCKWISE).frame(false))
-                    .on_hover_text("Refresh")
-                    .clicked()
-                {
-                    refresh = true;
-                }
-            });
+            if self.prs.list_rx.is_some() {
+                ui.spinner();
+            } else if ui
+                .add(egui::Button::new(ic::ARROW_COUNTER_CLOCKWISE).frame(false))
+                .on_hover_text("Refresh")
+                .clicked()
+            {
+                refresh = true;
+            }
         });
         let filter = self.prs.filter.unwrap_or(PrFilter::Mine);
         if refresh {
@@ -194,17 +193,28 @@ impl App {
         }
         ui.separator();
         if let Some((text, error)) = &self.prs.note {
-            ui.horizontal(|ui| {
+            // a long note (many unsaved files) scrolls in at most a third of the panel; the list keeps the rest
+            let most = ui.available_height() / 3.0;
+            egui::ScrollArea::vertical()
+                .id_salt("pr-note")
+                .max_height(most)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| ui.horizontal(|ui| {
                 if self.prs.checkout.is_some() {
                     ui.spinner();
                 }
                 let t = RichText::new(text);
-                ui.label(if *error {
-                    t.color(crate::highlight::WARN)
-                } else {
-                    t
-                });
-            });
+                // wraps: a long note (a file path) must not widen the panel past Check out
+                ui.add(
+                    egui::Label::new(if *error {
+                        t.color(crate::highlight::WARN)
+                    } else {
+                        t
+                    })
+                    .wrap(),
+                );
+            }));
             ui.separator();
         }
         let list = match self.prs.lists.get(&filter) {
@@ -280,25 +290,7 @@ impl App {
                     // the second line: author, draft, review state; Check out at the right
                     ui.horizontal(|ui| {
                         ui.add_space(18.0);
-                        // the commit, not the branch name: a fork's PR may be named main too
-                        if !p.head_oid.is_empty()
-                            && self.prs.head.as_deref() == Some(p.head_oid.as_str())
-                        {
-                            ui.label(RichText::new("● current").small().color(APPROVED))
-                                .on_hover_text(format!("{} is checked out", p.head));
-                        }
-                        ui.label(RichText::new(&p.author).weak().small());
-                        if p.draft {
-                            ui.label(RichText::new("Draft").weak().small());
-                        }
-                        if let Some((t, c)) = review_text(&p.review) {
-                            let t = if p.approvals > 0 && p.review == "APPROVED" {
-                                format!("Approved by {}", p.approvals)
-                            } else {
-                                t.to_string()
-                            };
-                            ui.label(RichText::new(t).small().color(c));
-                        }
+                        // Check out first, from the right: a long author or state is cut, never the button
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
@@ -310,6 +302,27 @@ impl App {
                             {
                                 checkout = Some(p.number);
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                // the commit, not the branch name: a fork's PR may be named main too
+                                if !p.head_oid.is_empty()
+                                    && self.prs.head.as_deref() == Some(p.head_oid.as_str())
+                                {
+                                    ui.label(RichText::new("● current").small().color(APPROVED))
+                                        .on_hover_text(format!("{} is checked out", p.head));
+                                }
+                                ui.add(egui::Label::new(RichText::new(&p.author).weak().small()).truncate());
+                                if p.draft {
+                                    ui.label(RichText::new("Draft").weak().small());
+                                }
+                                if let Some((t, c)) = review_text(&p.review) {
+                                    let t = if p.approvals > 0 && p.review == "APPROVED" {
+                                        format!("Approved by {}", p.approvals)
+                                    } else {
+                                        t.to_string()
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(t).small().color(c)).truncate());
+                                }
+                            });
                         });
                     });
                     let Some((_, files)) = opened else { continue };

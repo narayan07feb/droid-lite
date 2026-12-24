@@ -4885,7 +4885,13 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     });
     steps(&mut h, 2);
     h.get_by_label("Phone idle");
+    // a low bottom panel shows the live rows only on hover of the title; a taller one shows them
+    assert!(h.query_by_label("fake-1").is_none());
+    h.state_mut().settings.panels[0] = 320.0;
+    steps(&mut h, 3);
     h.get_by_label("fake-1");
+    h.state_mut().settings.panels[0] = 160.0;
+    steps(&mut h, 3);
 
     // ▶ in the list: no status line for the case itself, so exit 0 means passed
     click_in_row(&mut h, "solo case", ic::PLAY);
@@ -5708,6 +5714,143 @@ fn e2e_ux_audit() {
             }
         }
     }
+}
+
+#[test]
+fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
+    let f = Fixture::new("panelsize");
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let mut h = f.harness();
+    open(&mut h, &card);
+    h.state_mut().show_bottom = true;
+    h.state_mut().show_right = true;
+    steps(&mut h, 4);
+    // where each panel ends: the editor tab's × (left), the Compose tab (right), the Performance tab (bottom)
+    let edges = |h: &Harness<'static, App>| {
+        (
+            h.get_by_label(ic::X).rect().left(),
+            h.get_by_label(&format!("{}  Compose", ic::CUBE)).rect().left(),
+            h.get_by_label(&format!("{}  Performance", ic::GAUGE)).rect().top(),
+        )
+    };
+    let first = edges(&h);
+    // a one-line tab, a tall one and a wide list: the panels keep their size
+    for b in [
+        Bottom::Problems,
+        Bottom::Build,
+        Bottom::Find,
+        Bottom::Logcat,
+        Bottom::Tests,
+        Bottom::Performance,
+        Bottom::Problems,
+    ] {
+        h.state_mut().bottom = b;
+        steps(&mut h, 4);
+        assert_eq!(edges(&h), first, "{b:?} moved a panel edge");
+    }
+    let item = |n, t: &str| crate::git::PrItem {
+        number: n,
+        title: t.into(),
+        author: "ana".into(),
+        draft: false,
+        url: String::new(),
+        review: String::new(),
+        approvals: 0,
+        head: String::new(),
+        head_oid: String::new(),
+    };
+    h.state_mut().prs.lists.insert(
+        crate::git::PrFilter::Mine,
+        Ok(vec![item(7, "A pull request title much longer than the panel is wide, so it would push the edge")]),
+    );
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST)).click();
+    steps(&mut h, 4);
+    assert_eq!(edges(&h), first, "the Pull requests tab moved a panel edge");
+    h.get_by_label(&format!("{}  Project", ic::TREE_STRUCTURE)).click();
+    h.state_mut().right = Right::Changes;
+    steps(&mut h, 4);
+    assert_eq!(edges(&h), first, "Current changes moved a panel edge");
+    h.state_mut().right = Right::Compose;
+    steps(&mut h, 4);
+    // dragging the left panel's edge 60 pt to the right changes it, and it is saved
+    let edge = egui::pos2(h.state().settings.panels[1], 400.0);
+    h.event(Event::PointerMoved(edge));
+    h.event(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    steps(&mut h, 1);
+    for dx in [20.0, 40.0, 60.0] {
+        h.event(Event::PointerMoved(edge + egui::vec2(dx, 0.0)));
+        steps(&mut h, 1);
+    }
+    let end = edge + egui::vec2(60.0, 0.0);
+    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    steps(&mut h, 4);
+    let left = h.state().settings.panels[1];
+    assert!((left - 320.0).abs() < 2.0, "the drag set the width: {left}");
+    let moved = edges(&h);
+    assert!((moved.0 - first.0 - 60.0).abs() < 2.0, "{first:?} -> {moved:?}");
+    let saved = std::fs::read_to_string(f.config.join("settings.json")).unwrap();
+    assert!(saved.contains("\"panels\""), "{saved}");
+    // a narrow window caps the left panel; wide again, a drag that did not start on an edge saves nothing
+    h.set_size(egui::vec2(700.0, 900.0));
+    steps(&mut h, 4);
+    h.set_size(egui::vec2(1440.0, 900.0));
+    steps(&mut h, 4);
+    // wide again, the stored width is shown again (egui's own copy kept the cut one)
+    assert!((edges(&h).0 - moved.0).abs() < 1.0, "{moved:?} -> {:?}", edges(&h));
+    let from = egui::pos2(800.0, 300.0);
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    steps(&mut h, 1);
+    h.event(Event::PointerMoved(from + egui::vec2(0.0, 40.0)));
+    steps(&mut h, 1);
+    h.event(Event::PointerButton { pos: from + egui::vec2(0.0, 40.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    steps(&mut h, 4);
+    assert!((h.state().settings.panels[1] - left).abs() < 0.5, "the capped width was not saved: {:?}", h.state().settings.panels);
+    // a restart keeps all three sizes (bottom and right set as a drag would)
+    h.state_mut().settings.panels = [200.0, left, 380.0];
+    h.state().settings.save();
+    drop(h);
+    let mut h = f.harness();
+    open(&mut h, &card);
+    h.state_mut().show_bottom = true;
+    h.state_mut().show_right = true;
+    steps(&mut h, 4);
+    let after = edges(&h);
+    assert!((after.0 - moved.0).abs() < 1.0, "left after a restart: {moved:?} -> {after:?}");
+    assert!((first.1 - after.1 - 40.0).abs() < 1.0, "right after a restart: {first:?} -> {after:?}");
+    assert!((first.2 - after.2 - 40.0).abs() < 1.0, "bottom after a restart: {first:?} -> {after:?}");
+    // the lowest bottom panel for the small window below
+    h.state_mut().settings.panels[0] = 160.0;
+    h.state().settings.save();
+    // a small window caps the panels, and the cut size is not saved as the user's
+    drop(h);
+    let root = f.root.clone();
+    let mut h = Harness::builder()
+        .with_size([700.0, 500.0])
+        .build_eframe(move |cc| App::new(cc, Some(root)));
+    wait(&mut h, "index", |a| a.indexing.is_none() && a.index.read().symbol_count() > 0);
+    open(&mut h, &card);
+    h.state_mut().show_bottom = true;
+    h.state_mut().show_right = true;
+    steps(&mut h, 4);
+    // the × sits as far right of the panel edge as in the first window (default width 260)
+    let x = h.get_by_label(ic::X).rect().left() - (first.0 - 260.0);
+    assert!(x <= 700.0 * 0.4 + 1.0, "the left panel is capped: edge at {x}");
+    click_at(&mut h, egui::pos2(500.0, 200.0), egui::PointerButton::Primary);
+    assert!((h.state().settings.panels[1] - left).abs() < 0.5, "a small window kept the stored width");
+    // the bottom panel at its smallest (160 pt) still reaches every button of an empty tab: it scrolls
+    h.state_mut().bottom = Bottom::Tests;
+    steps(&mut h, 4);
+    let reload = format!("{}  Reload", ic::ARROW_COUNTER_CLOCKWISE);
+    h.get_by_label(&reload).scroll_to_me();
+    steps(&mut h, 6);
+    let r = h.get_by_label(&reload).rect();
+    let status = h.get_by_label("Built-in index").rect().top();
+    assert!(r.bottom() <= status, "Reload {r:?} is above the status bar at {status}");
+    let plugins_before = h.state().tests.plugins.len();
+    h.get_by_label(&reload).click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().tests.plugins.len(), plugins_before, "Reload was clicked and found none");
 }
 
 #[test]

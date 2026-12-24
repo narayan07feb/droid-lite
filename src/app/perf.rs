@@ -167,7 +167,7 @@ fn frame_graph(ui: &mut Ui, frames: &VecDeque<Frame>) {
             egui::pos2(rect.right() - 4.0, at - 2.0),
             egui::Align2::RIGHT_BOTTOM,
             label,
-            egui::FontId::proportional(10.0),
+            egui::FontId::proportional(11.0),
             t.weak,
         );
     }

@@ -27,6 +27,8 @@ pub(super) struct Settings {
     pub usage_path: String,
     /// The base PR or branch picked for a branch, keyed by `<project root>\t<branch>`.
     pub pr_bases: std::collections::BTreeMap<String, String>,
+    /// Bottom panel height, left and right panel widths; changed only by dragging a panel edge.
+    pub panels: [f32; 3],
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             hide_xml: false,
             usage_path: String::new(),
             pr_bases: Default::default(),
+            panels: [160.0, 260.0, 340.0],
         }
     }
 }
@@ -77,6 +80,10 @@ impl Settings {
                         .collect()
                 })
                 .unwrap_or_default(),
+            panels: match v["panels"].as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
+                Some(&[Some(b), Some(l), Some(r)]) if [b, l, r].iter().all(|x| (1.0..1e4).contains(x)) => [b as f32, l as f32, r as f32],
+                _ => d.panels,
+            },
         }
     }
 
@@ -84,7 +91,7 @@ impl Settings {
         if let Some(c) = config_dir() {
             let _ = std::fs::create_dir_all(&c);
             let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "format_on_save": self.format_on_save, "lsp": self.lsp, "lsp_one_variant": self.lsp_one_variant, "lsp_heap": self.lsp_heap,
-                "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases });
+                "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases, "panels": self.panels });
             let _ = std::fs::write(
                 c.join("settings.json"),
                 serde_json::to_string_pretty(&v).unwrap_or_default(),

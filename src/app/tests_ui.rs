@@ -1016,8 +1016,9 @@ impl App {
             for e in &self.tests.errors {
                 ui.colored_label(crate::highlight::ERROR, e);
             }
-            ui.label("No test plugins yet. Add one: pick the folder of a test tool that has a Droid Lite plugin (a plugin.json, or a droid-lite-plugin folder).");
-            ui.horizontal(|ui| {
+            // in the middle; the two buttons stack (a centred layout cannot centre a row)
+            crate::theme::centred(ui, |ui| {
+                ui.label("No test plugins yet. Add one: pick the folder of a test tool that has a Droid Lite plugin (a plugin.json, or a droid-lite-plugin folder).");
                 if ui
                     .button(format!("{}  Add plugin…", ic::FOLDER_OPEN))
                     .clicked()
@@ -1120,17 +1121,24 @@ impl App {
         if let (false, Some(why)) = (p.m.allowed, &p.m.broken) {
             ui.colored_label(crate::highlight::ERROR, why);
         } else if !p.m.allowed {
-            if let Some(e) = &p.error {
-                ui.colored_label(crate::highlight::ERROR, e);
-            }
-            ui.label(RichText::new(p.m.approval_text()).strong());
-            ui.label("It comes with the project's files. Allow it only if you trust what it runs; a change to any file in its folder asks again.");
-            if ui
-                .add_enabled(p.allowing.is_none(), egui::Button::new("Allow"))
-                .clicked()
-            {
-                click = Some(Click::Allow);
-            }
+            // scrolls: the bottom panel keeps its height, and a long command list would hide Allow
+            egui::ScrollArea::vertical()
+                .id_salt(("plugin_approval", active))
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    if let Some(e) = &p.error {
+                        ui.colored_label(crate::highlight::ERROR, e);
+                    }
+                    ui.label(RichText::new(p.m.approval_text()).strong());
+                    ui.label("It comes with the project's files. Allow it only if you trust what it runs; a change to any file in its folder asks again.");
+                    if ui
+                        .add_enabled(p.allowing.is_none(), egui::Button::new("Allow"))
+                        .clicked()
+                    {
+                        click = Some(Click::Allow);
+                    }
+                });
         } else {
             click = self.tests_lists(ui, active, click);
         }
@@ -1223,19 +1231,26 @@ impl App {
                     t.only.clear();
                 }
             });
-            for &m in &t.only {
-                let m = &t.marks[m];
-                case_row(
-                    ui,
-                    &m.id,
-                    &m.label,
-                    "",
-                    None,
-                    p.status.get(&m.id).copied(),
-                    busy,
-                    &mut click,
-                );
-            }
+            // scrolls, as the full list below does: the bottom panel keeps its height
+            egui::ScrollArea::vertical()
+                .id_salt("cases-on-line")
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    for &m in &t.only {
+                        let m = &t.marks[m];
+                        case_row(
+                            ui,
+                            &m.id,
+                            &m.label,
+                            "",
+                            None,
+                            p.status.get(&m.id).copied(),
+                            busy,
+                            &mut click,
+                        );
+                    }
+                });
             return click;
         }
         ui.add(
@@ -1436,12 +1451,17 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
     if let Some(e) = &p.watch_error {
         ui.colored_label(crate::highlight::ERROR, e);
     }
-    if let Some(l) = &p.live {
-        ui.horizontal(|ui| {
-            let (icon, color) = status_look(l.status);
-            ui.label(RichText::new(icon).color(color));
-            ui.strong(&l.title);
-        });
+    let running = |ui: &mut Ui| {
+        if let Some((_, title, _)) = &p.run {
+            ui.spinner();
+            ui.label(format!("Running {title}…"));
+        }
+    };
+    let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let log_row = ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+    // a low panel (the default 160 pt) shows the live rows on hover of their title, so results and log stay readable
+    let compact = ui.available_height() < row * 8.0;
+    let grid = |ui: &mut Ui, l: &crate::plugins::Live| {
         egui::Grid::new("live").num_columns(2).show(ui, |ui| {
             for (k, v) in &l.rows {
                 ui.weak(k);
@@ -1449,18 +1469,43 @@ fn output(ui: &mut Ui, p: &Plugin) -> Option<Click> {
                 ui.end_row();
             }
         });
-        ui.separator();
-    }
-    if let Some((_, title, _)) = &p.run {
+    };
+    if let Some(l) = &p.live {
+        // the run line shares the live title row
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(format!("Running {title}…"));
+            let (icon, color) = status_look(l.status);
+            ui.label(RichText::new(icon).color(color));
+            let t = ui.strong(&l.title);
+            if compact && !l.rows.is_empty() {
+                t.on_hover_ui(|ui| grid(ui, l));
+            }
+            running(ui);
         });
+        if !compact {
+            // many live rows scroll in at most three rows and a third of the room
+            egui::ScrollArea::vertical()
+                .id_salt("plugin-live")
+                .max_height((row * 3.0).min(ui.available_height() * 0.3).max(row))
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| grid(ui, l));
+        }
+        ui.separator();
+    } else if p.run.is_some() {
+        ui.horizontal(running);
     }
-    entries(ui, &p.results, &mut click);
+    // many results scroll in their own part; the log keeps at least one line (a 160 pt panel holds about four rows)
+    let most = (ui.available_height() * 0.6).min(ui.available_height() - log_row);
+    egui::ScrollArea::vertical()
+        .id_salt("plugin-results")
+        .max_height(most.max(0.0))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| entries(ui, &p.results, &mut click));
     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
     egui::ScrollArea::both()
         .id_salt("plugin-log")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show_rows(ui, row_h, p.log.len(), |ui, range| {

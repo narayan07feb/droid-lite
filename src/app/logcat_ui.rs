@@ -292,10 +292,12 @@ impl App {
     pub(super) fn logcat_panel(&mut self, ui: &mut Ui) {
         let lc = &mut self.logcat;
         if matches!(lc.adb, Some(None)) {
-            ui.label(
-                "adb not found. Install Android SDK platform-tools (Android Studio's SDK Manager), \
-                 or set DROID_LITE_ADB to the adb path.",
-            );
+            crate::theme::centred(ui, |ui| {
+                ui.label(
+                    "adb not found. Install Android SDK platform-tools (Android Studio's SDK Manager), \
+                     or set DROID_LITE_ADB to the adb path.",
+                )
+            });
             return;
         }
         ui.horizontal(|ui| {

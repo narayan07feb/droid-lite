@@ -2550,6 +2550,39 @@ impl App {
     }
 
     /// Focus mode, or no project yet: the side panels are not drawn.
+    /// Panel `i` (0 bottom, 1 left, 2 right; `id` = its egui id) keeps the stored size. Only the end of a
+    /// drag on its own edge handle changes it. Otherwise egui's copy is set back to it, so a size cut by a
+    /// small window comes back when the window grows (egui clamps it to the window each frame).
+    /// A drag that closes the panel (below its minimum) keeps the size it had; a drag-to-open released
+    /// during the opening glide reopens at the stored size (egui ignores that drag's width).
+    fn keep_panel_size(&mut self, ctx: &egui::Context, i: usize, id: egui::Id, open: bool, max: f32, rect: Option<egui::Rect>) {
+        let handle = id.with("__resize"); // egui's own id for the edge handle (panel.rs `resize_widget_id`)
+        let axis = usize::from(i != 0) ^ 1; // bottom: y, sides: x
+        let state = egui::PanelState::load(ctx, id);
+        if ctx.drag_stopped_id() == Some(handle) {
+            if !open {
+                return;
+            }
+            // closed panels have no rect: egui stored the released size when it showed the panel again
+            if let Some(size) = rect.or(state.map(|s| s.outer_rect)).map(|r| r.size()[axis])
+                && (size - self.settings.panels[i]).abs() >= 0.5
+                // cut by a small window and not dragged past the cut (a release during the glide)
+                && !(size >= max - 0.5 && self.settings.panels[i] > size)
+            {
+                self.settings.panels[i] = size;
+                self.settings.save();
+            }
+        } else if ctx.dragged_id() != Some(handle)
+            && let Some(mut s) = state
+            && (s.outer_rect.size()[axis] - self.settings.panels[i]).abs() >= 0.5
+        {
+            let mut size = s.outer_rect.size();
+            size[axis] = self.settings.panels[i];
+            s.outer_rect = egui::Rect::from_min_size(s.outer_rect.min, size);
+            ctx.data_mut(|d| d.insert_persisted(id, s));
+        }
+    }
+
     fn panels_hidden(&self) -> bool {
         self.focus || (self.project.is_none() && self.indexing.is_none())
     }
@@ -5580,13 +5613,15 @@ impl App {
                             && t.lints.is_empty()
                             && self.build_problems.is_empty()
                         {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  No problems in this file",
-                                    ic::CHECK_CIRCLE
-                                ))
-                                .color(crate::theme::t().weak),
-                            );
+                            crate::theme::centred(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  No problems in this file",
+                                        ic::CHECK_CIRCLE
+                                    ))
+                                    .color(crate::theme::t().weak),
+                                )
+                            });
                         }
                         for (o, (icon, color), rule, msg) in rows {
                             let detail = if rule.is_empty() {
@@ -5638,7 +5673,14 @@ impl App {
             }
             Bottom::Logcat => self.logcat_panel(ui),
             Bottom::Tests => self.tests_panel(ui),
-            Bottom::Performance => self.perf_panel(ui),
+            // the panel keeps its height now: the graph and the list scroll instead of growing it
+            Bottom::Performance => {
+                egui::ScrollArea::vertical()
+                    .id_salt("perf_scroll")
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.perf_panel(ui));
+            }
             Bottom::Find => {
                 let root = self
                     .project
@@ -5844,7 +5886,11 @@ impl eframe::App for App {
                     egui::Frame::side_top_panel(ui.style())
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
-                .show(ui, |ui| self.top_bar(ui))
+                .show(ui, |ui| {
+                    // the toolbar stays flat: control borders are for panels and dialogs
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    self.top_bar(ui)
+                })
         });
         // focus mode, and the welcome screen before a project opens, show no side panels
         let hidden = self.panels_hidden();
@@ -5858,30 +5904,40 @@ impl eframe::App for App {
         });
         watch.stage("bottom panel", || {
             let mut open = self.show_bottom && !hidden;
-            egui::Panel::bottom("bottom")
+            // limits from the window, not from what the panels before left over
+            let max = ui.ctx().content_rect().height() * 0.6;
+            let r = egui::Panel::bottom("bottom")
                 .resizable(true)
-                .default_size(160.0)
-                .show_collapsible(ui, &mut open, |ui| self.bottom_panel(ui));
-            if !open && !hidden {
-                self.show_bottom = false; // dragged closed
+                .default_size(self.settings.panels[0])
+                .size_range(160.0..=max.max(160.0)) // 160: Logcat's controls and list still fit
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.bottom_panel(ui)));
+            if !hidden {
+                self.show_bottom = open; // dragged closed, or open again
             }
+            self.keep_panel_size(&ctx, 0, ui.scope_id().with("bottom"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("project tree", || {
             let mut open = self.show_project && !hidden;
-            egui::Panel::left("project")
+            let max = ui.ctx().content_rect().width() * 0.4;
+            // 240: the Project / Pull requests tabs fit (a wider row would push Check out out of view)
+            let r = egui::Panel::left("project")
                 .resizable(true)
-                .default_size(260.0)
-                .show_collapsible(ui, &mut open, |ui| self.project_panel(ui));
-            if !open && !hidden {
-                self.show_project = false;
+                .default_size(self.settings.panels[1])
+                .size_range(240.0..=max.max(240.0))
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.project_panel(ui)));
+            if !hidden {
+                self.show_project = open;
             }
+            self.keep_panel_size(&ctx, 1, ui.scope_id().with("project"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("compose panel", || {
             let mut open = self.show_right && !hidden;
-            egui::Panel::right("compose")
+            let max = ui.ctx().content_rect().width() * 0.4;
+            let r = egui::Panel::right("compose")
                 .resizable(true)
-                .default_size(340.0)
-                .show_collapsible(ui, &mut open, |ui| {
+                .default_size(self.settings.panels[2])
+                .size_range(200.0..=max.max(200.0))
+                .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut tabs = theme::Tabs::new(ui, "right");
                         for (r, label) in [
@@ -5912,10 +5968,11 @@ impl eframe::App for App {
                                 .show(ui, |ui| self.git_panel(ui));
                         }
                     }
-                });
-            if !open && !hidden {
-                self.show_right = false;
+                }));
+            if !hidden {
+                self.show_right = open;
             }
+            self.keep_panel_size(&ctx, 2, ui.scope_id().with("compose"), open, max, r.map(|r| r.response.rect));
         });
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)
