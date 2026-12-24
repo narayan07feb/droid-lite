@@ -4068,11 +4068,9 @@ impl App {
                     }
                     ui.add_space(10.0);
                     let shown = step.min(n - 1) + 1;
-                    ui.add(
-                        egui::ProgressBar::new(step as f32 / n as f32)
-                            .text(format!("Step {shown} of {n}"))
-                            .desired_width(380.0),
-                    );
+                    let label = format!("Step {shown} of {n}");
+                    ui.label(RichText::new(&label).small().color(t.weak));
+                    thin_bar(ui, 380.0, Some(step as f32 / n as f32), &label);
                 });
             });
     }
@@ -6408,17 +6406,30 @@ fn loading_step(ui: &mut Ui, step: &str, progress: Option<(u64, u64)>) {
         Some((done, total)) if total > 0 => format!("{step} ({done} of {total})"),
         _ => step.to_string(),
     };
-    ui.label(RichText::new(text).weak());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(240.0), 3.0), egui::Sense::hover());
+    ui.label(RichText::new(&text).weak());
+    let fraction = match progress {
+        Some((done, total)) if total > 0 => Some(done as f32 / total as f32),
+        _ => None,
+    };
+    thin_bar(ui, ui.available_width().min(240.0), fraction, &text);
+}
+
+/// The app's one progress bar, 3 pt high in theme colours: filled to `fraction`, or with none a short
+/// segment moving back and forth (still with Reduce motion). A screen reader reads it as a progress
+/// indicator named `label`, as egui's ProgressBar.
+fn thin_bar(ui: &mut Ui, width: f32, fraction: Option<f32>, label: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::accesskit::Role::ProgressIndicator, ui.is_enabled(), label);
+        info.value = fraction.map(|f| (f.clamp(0.0, 1.0) as f64 * 100.0).floor());
+        info
+    });
     let t = theme::t();
     let p = ui.painter_at(rect);
     p.rect_filled(rect, egui::CornerRadius::same(2), t.raised);
-    let fill = match progress {
-        Some((done, total)) if total > 0 => {
-            let w = rect.width() * (done as f32 / total as f32).clamp(0.0, 1.0);
-            egui::Rect::from_min_size(rect.min, egui::vec2(w, rect.height()))
-        }
-        _ if theme::reduce_motion() => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * 0.3, rect.height())),
+    let fill = match fraction {
+        Some(f) => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * f.clamp(0.0, 1.0), rect.height())),
+        None if theme::reduce_motion() => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * 0.3, rect.height())),
         _ => {
             let now = ui.input(|i| i.time) as f32;
             let w = rect.width() * 0.3;

@@ -12454,3 +12454,31 @@ fn e2e_search_everywhere_recent_files_keep_the_history_order_and_the_limits() {
     let oldest: Vec<String> = (20..35).rev().map(|i| format!("Zq{i}.kt")).collect();
     assert_eq!(v[..15], oldest[..], "{v:?}");
 }
+
+/// The opening card's bar is the thin 3 pt bar, the card's full width, with Step N of M above it.
+#[test]
+fn e2e_opening_card_bar_is_thin_with_the_step_above_it() {
+    let _f = Fixture::new("openingbar");
+    let mut h = Harness::builder()
+        .with_size([1280.0, 800.0])
+        .build_eframe(|cc| App::new(cc, None));
+    let (_tx, rx) = channel();
+    h.state_mut().indexing = Some(rx);
+    {
+        let s = h.state_mut();
+        let mut p = s.open_progress.lock().unwrap();
+        p.name = "demo".into();
+        p.step = 2;
+    }
+    steps(&mut h, 4);
+    let bar = h
+        .get_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Step 3 of 5")
+        .rect();
+    assert_eq!((bar.height(), bar.width()), (3.0, 380.0));
+    let text = h
+        .get_all_by_label("Step 3 of 5")
+        .map(|n| n.rect())
+        .find(|r| *r != bar)
+        .expect("the step text");
+    assert!(text.bottom() <= bar.top(), "the step text is above the bar: {text:?} {bar:?}");
+}
