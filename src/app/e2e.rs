@@ -12477,8 +12477,8 @@ fn e2e_opening_card_bar_is_thin_with_the_step_above_it() {
     assert_eq!((bar.height(), bar.width()), (3.0, 380.0));
     let text = h
         .get_all_by_label("Step 3 of 5")
-        .find(|n| n.role() != egui::accesskit::Role::ProgressIndicator)
-        .expect("the step text")
-        .rect();
+        .map(|n| n.rect())
+        .find(|r| *r != bar)
+        .expect("the step text");
     assert!(text.bottom() <= bar.top(), "the step text is above the bar: {text:?} {bar:?}");
 }
