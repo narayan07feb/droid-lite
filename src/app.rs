@@ -4040,7 +4040,7 @@ impl App {
         let n = OPEN_STEPS.len();
         let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f32());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        let width = ui.available_width().min(640.0).max(120.0);
+        let width = ui.available_width().clamp(0.0, 640.0);
         ui.add_space(ui.available_height() * 0.26);
         ui.vertical_centered(|ui| {
             ui.allocate_ui(egui::vec2(width, ui.available_height()), |ui| {
@@ -4075,7 +4075,10 @@ impl App {
                             ui.set_min_height(22.0);
                             ui.add_sized([18.0, 18.0], egui::Label::new(RichText::new(mark).color(color)));
                             let text = if i == step { t.text } else { t.weak };
-                            ui.label(RichText::new(*label).color(text));
+                            ui.scope(|ui| {
+                                ui.set_max_width((width - 18.0 - 90.0).max(0.0)); // room for the count
+                                ui.add(egui::Label::new(RichText::new(*label).color(text)).truncate());
+                            });
                             if i == 0 && files > 0 {
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(RichText::new(format!("{files} files")).color(t.weak));
