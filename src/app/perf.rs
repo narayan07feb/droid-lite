@@ -3,7 +3,7 @@
 //! ring; the graph and the memory read cost something only while the tab is open.
 
 use super::App;
-use egui::{Color32, RichText, Sense, Ui};
+use egui::{RichText, Sense, Ui};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

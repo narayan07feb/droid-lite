@@ -5,7 +5,7 @@
 use super::{App, Bottom};
 use crate::icons as ic;
 use crate::theme;
-use egui::{Align2, Color32, RichText};
+use egui::{Align2, RichText};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
