@@ -4040,7 +4040,7 @@ impl App {
         let n = OPEN_STEPS.len();
         let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f32());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        let width = ui.available_width().clamp(200.0, 640.0);
+        let width = ui.available_width().min(640.0).max(120.0);
         ui.add_space(ui.available_height() * 0.26);
         ui.vertical_centered(|ui| {
             ui.allocate_ui(egui::vec2(width, ui.available_height()), |ui| {
@@ -4048,10 +4048,16 @@ impl App {
                 ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                     ui.label(RichText::new(format!("Opening {name}")).size(24.0).color(t.text));
                     ui.add_space(6.0);
-                    let shown = step.min(n - 1);
-                    let label = format!("Step {} of {n}: {}", shown + 1, OPEN_STEPS[shown]);
+                    let label = match OPEN_STEPS.get(step) {
+                        Some(now) => format!("Step {} of {n}: {now}", step + 1),
+                        None => format!("All {n} steps done"),
+                    };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&label).color(t.text));
+                        // the time keeps its place in a narrow window; the step is cut with …
+                        ui.scope(|ui| {
+                            ui.set_max_width((width - 64.0).max(0.0));
+                            ui.add(egui::Label::new(RichText::new(&label).color(t.text)).truncate());
+                        });
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(format!("{secs:.1} s")).color(t.weak));
                         });

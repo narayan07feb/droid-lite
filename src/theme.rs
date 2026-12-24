@@ -649,7 +649,7 @@ mod readable_tests {
                 check(fg, &code_grounds, 4.5);
             }
             for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
-                check(fg, &[("panel", t.panel_bg), ("editor", t.editor_bg), ("raised", t.raised)], 4.5);
+                check(fg, &ui, 4.5);
             }
             check(("on accent", t.on_accent), &[("accent", t.accent)], 4.5);
             check(("control edge", t.control), &[("panel", t.panel_bg), ("editor", t.editor_bg)], 3.0);

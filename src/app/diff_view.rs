@@ -1081,7 +1081,6 @@ pub(super) fn new_side(
     flash: Option<&(Range<usize>, f32)>,
 ) -> Vec<Shape> {
     let mut out = Vec::new();
-    flash_rects(&mut out, v, at, x, clip, flash);
     let first = at.line_at(clip.top());
     for (n, row) in at.galley.rows.iter().enumerate().skip(first) {
         let y = at.pos.y + row.pos.y;
@@ -1097,6 +1096,8 @@ pub(super) fn new_side(
         }
         word_rects(&mut out, row, &r.new_words, at.pos.x, y, at.row_h);
     }
+    // over the row fills (they are opaque), still under the text
+    flash_rects(&mut out, v, at, x, clip, flash);
     let from = v.room.partition_point(|(l, _)| *l < first);
     for &(anchor, n) in &v.room[from..] {
         let bottom = at.spacer_bottom(v, anchor);
@@ -1155,9 +1156,10 @@ pub(super) fn paint_old(
     let theme = crate::theme::t();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme.editor_bg);
-    let mut lit = Vec::new();
-    flash_rects(&mut lit, v, at, rect.left(), rect, flash);
-    painter.extend(lit);
+    // row fills first, the flash over them (the fills are opaque), the text on top
+    let fills_slot = painter.add(Shape::Noop);
+    let flash_slot = painter.add(Shape::Noop);
+    let mut fills = Vec::new();
     let char_w = ui.fonts_mut(|f| f.glyph_width(font, '0'));
     let num_w = char_w * v.old_lines.len().to_string().len().max(3) as f32 + 18.0;
     let text_x = rect.left() + num_w - scroll_x;
@@ -1181,7 +1183,7 @@ pub(super) fn paint_old(
             continue;
         };
         if let Some(c) = tint(r.kind) {
-            painter.rect_filled(line, 0.0, c);
+            fills.push(Shape::rect_filled(line, 0.0, c));
         }
         painter.text(
             Pos2::new(rect.left() + num_w - 12.0, y),
@@ -1199,6 +1201,10 @@ pub(super) fn paint_old(
         }
         text_painter.galley(Pos2::new(text_x, y), g, theme.code);
     }
+    let mut lit = Vec::new();
+    flash_rects(&mut lit, v, at, rect.left(), rect, flash);
+    painter.set(fills_slot, Shape::Vec(fills));
+    painter.set(flash_slot, Shape::Vec(lit));
 }
 
 #[cfg(test)]
