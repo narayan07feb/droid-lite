@@ -284,13 +284,13 @@ impl App {
                     None => (compose::guess(d, &self.index.read()), true),
                 };
                 let count = |v: Verdict| stability.params.iter().filter(|p| p.verdict == v).count();
-                let (text, color) = match (
+                let (text, color): (String, fn() -> Color32) = match (
                     count(Verdict::Unstable),
                     count(Verdict::Unknown) + count(Verdict::Runtime),
                 ) {
                     (0, 0) if stability.skippable == Some(true) => (
                         format!("{}  skippable", ic::CHECK),
-                        crate::highlight::ok as fn() -> Color32,
+                        crate::highlight::ok,
                     ),
                     (0, 0) => (
                         format!("{}  stable parameters", ic::CHECK),
