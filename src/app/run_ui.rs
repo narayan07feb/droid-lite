@@ -5,7 +5,7 @@
 use super::{App, Bottom};
 use crate::device::{self, Launch};
 use crate::icons as ic;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -126,7 +126,7 @@ impl App {
         if crate::theme::button(
             ui,
             self.project.is_some() && !busy,
-            RichText::new(format!("{}  App", ic::PLAY)).color(Color32::from_rgb(0x3D, 0xDC, 0x84)),
+            RichText::new(format!("{}  App", ic::PLAY)).color(crate::highlight::ok()),
         )
         .on_hover_text("Install the app (the picked build variant) on the device and start it")
         .clicked()

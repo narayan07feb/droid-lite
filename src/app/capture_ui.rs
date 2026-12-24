@@ -3,7 +3,7 @@
 use super::App;
 use crate::capture::{self, Recording};
 use crate::icons as ic;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -121,7 +121,7 @@ impl App {
         let label = match rec {
             Some(s) => RichText::new(format!("{}  {}:{:02}", ic::STOP_CIRCLE, s / 60, s % 60))
                 .color(crate::highlight::error()),
-            None => RichText::new(ic::RECORD).color(Color32::from_rgb(0xE0, 0x55, 0x55)),
+            None => RichText::new(ic::RECORD).color(crate::highlight::error()),
         };
         if ui
             .add_enabled(ready || rec.is_some(), egui::Button::new(label))
