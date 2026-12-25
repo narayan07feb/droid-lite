@@ -6229,7 +6229,7 @@ fn search_box(ui: &mut Ui, width: f32) -> egui::Response {
         rect,
         egui::CornerRadius::same(7),
         t.editor_bg,
-        egui::Stroke::new(1.0, t.raised.lerp_to_gamma(t.control, hover * 0.6)),
+        egui::Stroke::new(1.0, t.raised.lerp_to_gamma(t.control, hover)), // 3:1 when hovered
         egui::StrokeKind::Inside,
     );
     let font = FontId::proportional(13.0);
