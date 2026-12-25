@@ -663,7 +663,7 @@ impl App {
                         if !refactor::valid_identifier(&new) {
                             ui.label(
                                 RichText::new("Not a valid Kotlin name")
-                                    .color(crate::highlight::ERROR),
+                                    .color(crate::highlight::error()),
                             );
                         }
                         ui.label(
@@ -737,7 +737,7 @@ impl App {
                     let total: usize = p.files.iter().map(|f| f.edits.iter().filter(|e| e.include).count()).sum();
                     ui.label(format!("{total} changes in {} files. Source: {}.", p.files.len(), p.source));
                     if p.source.starts_with("text") {
-                        ui.label(RichText::new("Text search finds every identifier with this name. Untick lines that belong to a different symbol.").color(crate::highlight::WARN).small());
+                        ui.label(RichText::new("Text search finds every identifier with this name. Untick lines that belong to a different symbol.").color(crate::highlight::warn()).small());
                     }
                     if let Some((from, to, on)) = p.rename_file.as_mut() {
                         ui.checkbox(on, format!("Also rename file {} → {}", from.file_name().unwrap_or_default().to_string_lossy(), to.file_name().unwrap_or_default().to_string_lossy()));

@@ -38,7 +38,7 @@ pub(super) struct Node {
     /// Stable id for the open / closed state.
     key: String,
     icon: &'static str,
-    tint: Option<Color32>,
+    tint: Option<Tint>,
     /// A Gradle module (shown bold).
     module: bool,
     pub dirs: Vec<Node>,
@@ -51,17 +51,30 @@ impl Node {
     }
 }
 
-const TEST: Color32 = Color32::from_rgb(0x5F, 0xB8, 0x65);
-const PLATFORM: Color32 = Color32::from_rgb(0x58, 0x9D, 0xF6);
+/// A source set's colour, read when drawn so a theme switch recolours a tree built before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tint {
+    Test,
+    Platform,
+}
+
+impl Tint {
+    fn color(self) -> Color32 {
+        match self {
+            Tint::Test => crate::highlight::ok(),
+            Tint::Platform => Color32::from_rgb(0x58, 0x9D, 0xF6),
+        }
+    }
+}
 
 /// Tests green, platform source sets blue, `main` / `commonMain` plain.
-fn set_tint(set: &str) -> Option<Color32> {
+fn set_tint(set: &str) -> Option<Tint> {
     if set.to_ascii_lowercase().contains("test") {
-        Some(TEST)
+        Some(Tint::Test)
     } else if set == "main" || set == "commonMain" {
         None
     } else {
-        Some(PLATFORM)
+        Some(Tint::Platform)
     }
 }
 
@@ -137,7 +150,7 @@ fn comps(rel: &Path) -> Vec<String> {
 }
 
 /// A labelled group node (`manifests`, `kotlin (test)`, `res`).
-fn group(label: String, key: &str, icon: &'static str, tint: Option<Color32>, d: Dir) -> Node {
+fn group(label: String, key: &str, icon: &'static str, tint: Option<Tint>, d: Dir) -> Node {
     let key = format!("{key}/{label}");
     let (dirs, files) = d.into_nodes(&key);
     Node {
@@ -377,7 +390,7 @@ pub(super) fn show(ui: &mut Ui, nodes: &[Node], sel: Sel, open: &mut Option<Path
             text = text.strong();
         }
         if let Some(t) = n.tint {
-            text = text.color(t);
+            text = text.color(t.color());
         }
         egui::CollapsingHeader::new(text)
             .id_salt(&n.key)
@@ -407,7 +420,7 @@ fn file_row(ui: &mut Ui, f: &Path, sel: Sel, open: &mut Option<PathBuf>) {
     // like Android Studio: modified files blue, new files green
     let name_color = match sel.status.get(f) {
         Some('M' | 'R') => Color32::from_rgb(0x58, 0x9D, 0xF6),
-        Some('A' | '?') => Color32::from_rgb(0x5F, 0xB8, 0x65),
+        Some('A' | '?') => crate::highlight::ok(),
         _ => crate::theme::t().text,
     };
     job.append(&format!("  {name}"), 0.0, fmt(name_color));
@@ -492,7 +505,7 @@ mod tests {
         let kotlin = find(&dirs, "kotlin");
         assert_eq!(labels(&kotlin.dirs), ["co.app.card.data", "co.app.card.ui"]);
         assert_eq!(find(&kotlin.dirs, "co.app.card.data").files.len(), 2);
-        assert_eq!(find(&dirs, "kotlin (test)").tint, Some(TEST));
+        assert_eq!(find(&dirs, "kotlin (test)").tint, Some(Tint::Test));
         assert_eq!(root_files, [PathBuf::from("build.gradle.kts")]);
     }
 
@@ -520,7 +533,7 @@ mod tests {
                 "kotlin (commonTest)"
             ]
         );
-        assert_eq!(find(&dirs, "kotlin (iosMain)").tint, Some(PLATFORM));
+        assert_eq!(find(&dirs, "kotlin (iosMain)").tint, Some(Tint::Platform));
         assert_eq!(find(&dirs, "kotlin (commonMain)").tint, None);
         // the Project view leaves out src/ and joins the package chain
         let (dirs, _) = project_module(&files, ":shared");

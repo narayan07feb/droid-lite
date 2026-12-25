@@ -6,7 +6,7 @@
 use super::{App, Search, SearchKind};
 use crate::android_kit::TestTarget;
 use crate::compose::{self, Stability, Verdict};
-use crate::highlight::{ERROR, WARN};
+use crate::highlight::{error, warn};
 use crate::icons as ic;
 use crate::index::Hit;
 use crate::keymap::{self, Action};
@@ -27,7 +27,8 @@ struct Mark {
 pub(super) struct Badge {
     pub(super) line: usize,
     pub(super) text: String,
-    color: Color32,
+    /// Read when drawn, so a theme switch recolours a badge built before it.
+    color: fn() -> Color32,
     pub(super) stability: Stability,
     guessed: bool,
     /// One hint per parameter, like the stability analyzer plugin's inline parameter hints.
@@ -283,20 +284,20 @@ impl App {
                     None => (compose::guess(d, &self.index.read()), true),
                 };
                 let count = |v: Verdict| stability.params.iter().filter(|p| p.verdict == v).count();
-                let (text, color) = match (
+                let (text, color): (String, fn() -> Color32) = match (
                     count(Verdict::Unstable),
                     count(Verdict::Unknown) + count(Verdict::Runtime),
                 ) {
                     (0, 0) if stability.skippable == Some(true) => (
                         format!("{}  skippable", ic::CHECK),
-                        Color32::from_rgb(0x5F, 0xB8, 0x65),
+                        crate::highlight::ok,
                     ),
                     (0, 0) => (
                         format!("{}  stable parameters", ic::CHECK),
-                        Color32::from_rgb(0x5F, 0xB8, 0x65),
+                        crate::highlight::ok,
                     ),
-                    (0, n) => (format!("?  {n} unknown"), crate::theme::t().weak),
-                    (n, _) => (format!("{}  {n} unstable", ic::WARNING), WARN),
+                    (0, n) => (format!("?  {n} unknown"), || crate::theme::t().weak),
+                    (n, _) => (format!("{}  {n} unstable", ic::WARNING), warn),
                 };
                 let spans = compose::param_names(&t.text, d.offset);
                 let lines: Vec<usize> = spans.iter().map(|(_, r)| line_of(r.start)).collect();
@@ -640,11 +641,12 @@ pub(super) fn paint_badges(
         if let Some(row) = visible(b.line) {
             let pos = galley_pos + row.rect().right_top().to_vec2() + egui::vec2(24.0, 0.0);
             let font = FontId::proportional(crate::theme::font_size() - 1.0);
-            let galley_b = ui.painter().layout_no_wrap(b.text.clone(), font, b.color);
+            let color = (b.color)();
+            let galley_b = ui.painter().layout_no_wrap(b.text.clone(), font, color);
             let rect = Rect::from_min_size(pos, galley_b.size()).expand2(egui::vec2(6.0, 1.0));
             ui.painter()
-                .rect_filled(rect, 6.0, b.color.gamma_multiply(0.14));
-            ui.painter().galley(pos, galley_b, b.color);
+                .rect_filled(rect, 6.0, color.gamma_multiply(0.14));
+            ui.painter().galley(pos, galley_b, color);
             if b.line == line {
                 right_on_line = Some(rect.right());
             }
@@ -710,9 +712,9 @@ pub(super) fn paint_badges(
 
 fn verdict_look(v: Verdict) -> (&'static str, Color32) {
     match v {
-        Verdict::Stable => ("STABLE", Color32::from_rgb(0x5F, 0xB8, 0x65)),
-        Verdict::Unstable => ("UNSTABLE", ERROR),
-        Verdict::Runtime => ("RUNTIME", WARN),
+        Verdict::Stable => ("STABLE", crate::highlight::ok()),
+        Verdict::Unstable => ("UNSTABLE", error()),
+        Verdict::Runtime => ("RUNTIME", warn()),
         Verdict::Unknown => ("UNKNOWN", crate::theme::t().weak),
     }
 }

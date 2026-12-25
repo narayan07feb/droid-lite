@@ -474,7 +474,7 @@ impl App {
                     ui.label(RichText::new(format!("→ {file}")).monospace().small());
                 }
                 if let Some(e) = &nf.error {
-                    ui.label(RichText::new(e).color(crate::highlight::ERROR).small());
+                    ui.label(RichText::new(e).color(crate::highlight::error()).small());
                 }
                 ui.horizontal(|ui| {
                     create =

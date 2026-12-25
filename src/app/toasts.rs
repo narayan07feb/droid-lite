@@ -5,7 +5,7 @@
 use super::{App, Bottom};
 use crate::icons as ic;
 use crate::theme;
-use egui::{Align2, Color32, RichText};
+use egui::{Align2, RichText};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -77,9 +77,9 @@ impl App {
                 ctx.request_repaint();
             }
             let (icon, tint) = if toast.ok {
-                (ic::CHECK_CIRCLE, Color32::from_rgb(0x5F, 0xB8, 0x65))
+                (ic::CHECK_CIRCLE, crate::highlight::ok())
             } else {
-                (ic::WARNING, crate::highlight::ERROR)
+                (ic::WARNING, crate::highlight::error())
             };
             let r = egui::Area::new(id)
                 .anchor(Align2::RIGHT_BOTTOM, [-16.0 + (1.0 - shown) * 40.0, y])

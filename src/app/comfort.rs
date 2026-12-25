@@ -606,7 +606,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(list);
                 if let Some(e) = &self.copy_error {
-                    ui.label(RichText::new(e).color(crate::highlight::ERROR));
+                    ui.label(RichText::new(e).color(crate::highlight::error()));
                 }
                 ui.label(
                     RichText::new(

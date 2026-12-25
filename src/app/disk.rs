@@ -1,7 +1,7 @@
 //! Reacts to files that change on disk (git checkout, another editor, Gradle-generated reports).
 
 use super::{App, tree};
-use crate::highlight::WARN;
+use crate::highlight::warn;
 use crate::kotlin::FileSyms;
 use crate::project::is_code;
 use egui::RichText;
@@ -250,7 +250,7 @@ impl App {
         if t.deleted {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("This file was deleted on disk. ⌘S writes it back.").color(WARN),
+                    RichText::new("This file was deleted on disk. ⌘S writes it back.").color(warn()),
                 );
             });
         } else if t.disk_changed {
@@ -263,7 +263,7 @@ impl App {
             };
             let mut status = None;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(text).color(WARN));
+                ui.label(RichText::new(text).color(warn()));
                 if ui.button("Reload from disk").clicked() {
                     status = reload(t).err();
                 }
