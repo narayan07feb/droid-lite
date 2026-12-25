@@ -20,8 +20,6 @@ pub struct Theme {
     pub hover: Color32,
     /// The selected tab's pill, and the frame of popups.
     pub raised: Color32,
-    /// Text on an accent fill (a pressed button, the Open button).
-    pub on_accent: Color32,
     pub link: Color32,
     // signals: passed / added, warning, error, info
     pub ok: Color32,
@@ -61,7 +59,6 @@ pub static DARK: Theme = Theme {
     selection: Color32::from_rgb(0x25, 0x3B, 0x4F),
     hover: Color32::from_rgb(0x29, 0x2C, 0x2E),
     raised: Color32::from_rgb(0x34, 0x37, 0x3A),
-    on_accent: Color32::from_rgb(0x06, 0x28, 0x1A),
     link: Color32::from_rgb(0xA5, 0xD8, 0xF3),
     ok: Color32::from_rgb(0x7F, 0xDD, 0xAE),
     warn: Color32::from_rgb(0xF5, 0xBA, 0x6B),
@@ -93,7 +90,6 @@ pub static LIGHT: Theme = Theme {
     selection: Color32::from_rgb(0xD6, 0xE6, 0xF5),
     hover: Color32::from_rgb(0xEB, 0xEC, 0xED),
     raised: Color32::from_rgb(0xE2, 0xE4, 0xE6),
-    on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     link: Color32::from_rgb(0x17, 0x54, 0x7F),
     ok: Color32::from_rgb(0x0B, 0x73, 0x48),
     warn: Color32::from_rgb(0x95, 0x50, 0x00),
@@ -655,7 +651,6 @@ mod readable_tests {
             for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
                 check(fg, &ui, 4.5);
             }
-            check(("on accent", t.on_accent), &[("accent", t.accent)], 4.5);
             check(("control edge", t.control), &[("panel", t.panel_bg), ("editor", t.editor_bg)], 3.0);
             assert!(bad.is_empty(), "{name}: {bad:?}");
         }
