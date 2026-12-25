@@ -46,17 +46,16 @@ pub struct Theme {
 pub static DARK: Theme = Theme {
     text: Color32::from_rgb(0xE9, 0xEA, 0xEC),
     weak: Color32::from_rgb(0xB4, 0xB8, 0xBC),
-    gutter: Color32::from_rgb(0xA6, 0xAC, 0xB2),
+    gutter: Color32::from_rgb(0xA8, 0xAE, 0xB4),
     current_line: Color32::from_rgb(0x21, 0x23, 0x26),
     accent: Color32::from_rgb(0x8C, 0xE9, 0xB9),
     editor_bg: Color32::from_rgb(0x17, 0x18, 0x1A),
     panel_bg: Color32::from_rgb(0x1F, 0x21, 0x23),
     border: Color32::from_rgb(0x36, 0x39, 0x3C),
     control: Color32::from_rgb(0x7E, 0x85, 0x8B),
-    // moved a little from the 25 Dec list (comment and gutter 969CA2, keyword C4B0F5, added 164A31,
-    // selection 2F4A63): comments keep 4.5:1 on an added row, the selection and a find match on the
-    // current line; keywords on a changed word in the diff
-    selection: Color32::from_rgb(0x25, 0x3B, 0x4F),
+    // moved a little from the 25 Dec list (comment and gutter 969CA2, selection 2F4A63): comments
+    // keep 4.5:1 on an added row and on the selection
+    selection: Color32::from_rgb(0x2A, 0x42, 0x59),
     hover: Color32::from_rgb(0x29, 0x2C, 0x2E),
     raised: Color32::from_rgb(0x34, 0x37, 0x3A),
     link: Color32::from_rgb(0xA5, 0xD8, 0xF3),
@@ -64,13 +63,13 @@ pub static DARK: Theme = Theme {
     warn: Color32::from_rgb(0xF5, 0xBA, 0x6B),
     error: Color32::from_rgb(0xFF, 0xA3, 0x9A),
     info: Color32::from_rgb(0xA5, 0xD8, 0xF3),
-    added: Color32::from_rgb(0x13, 0x42, 0x2C),
+    added: Color32::from_rgb(0x16, 0x4A, 0x31),
     removed: Color32::from_rgb(0x4B, 0x26, 0x26),
     code: Color32::from_rgb(0xDF, 0xE1, 0xE4),
-    keyword: Color32::from_rgb(0xD4, 0xC6, 0xFA),
+    keyword: Color32::from_rgb(0xC4, 0xB0, 0xF5),
     string: Color32::from_rgb(0xF2, 0xBE, 0x8A),
     number: Color32::from_rgb(0xF2, 0xBE, 0x8A),
-    comment: Color32::from_rgb(0xA6, 0xAC, 0xB2),
+    comment: Color32::from_rgb(0xA8, 0xAE, 0xB4),
     annotation: Color32::from_rgb(0xDD, 0xD2, 0x7E),
     call: Color32::from_rgb(0xA5, 0xD8, 0xF3),
     type_: Color32::from_rgb(0xDF, 0xE1, 0xE4),
