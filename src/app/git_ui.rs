@@ -1282,7 +1282,7 @@ pub(super) fn paint_changes(
         let color = match h.kind() {
             'A' => crate::highlight::ok(),
             'D' => error(),
-            _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
+            _ => crate::theme::t().info, // the theme's blue: the fixed one was under 3:1 in light
         };
         let color = if branch {
             color.gamma_multiply(0.6)
