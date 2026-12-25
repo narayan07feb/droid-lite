@@ -3781,8 +3781,8 @@ impl App {
                     None => ui
                         .label(RichText::new("Built-in index").color(weak))
                         .on_hover_text(if self.lsp_tried {
-                            "No Kotlin language server found. Completion and go-to use the built-in \
-                             index only. Install kotlin-lsp to get more (see README)."
+                            "No Kotlin language server runs (none found, or it stopped). Completion and \
+                             go-to use the built-in index only. Install kotlin-lsp to get more (see README)."
                         } else if self.settings.lsp {
                             "kotlin-lsp starts when a Kotlin or Java file opens."
                         } else {

@@ -460,7 +460,7 @@ fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
         let script = f.root.parent().unwrap().join("expired-lsp.sh");
         std::fs::write(
             &script,
-            format!("echo 'starting kotlin-server'{first}\nsleep 0.3\necho 'This build of kotlin-server has expired'{last}\nexit 7\n"),
+            format!("echo 'starting kotlin-server'{first}\nsleep 1\necho 'This build of kotlin-server has expired'{last}\nexit 7\n"),
         )
         .unwrap();
         // SAFETY: tests run one at a time (SERIAL)
