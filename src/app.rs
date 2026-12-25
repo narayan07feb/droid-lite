@@ -4000,6 +4000,7 @@ impl App {
                     .color(t.text),
             )
             .fill(t.raised)
+            .stroke(egui::Stroke::new(1.0, t.control)) // its edge stays when hovered
             .min_size(egui::vec2(200.0, 34.0));
             if ui.add(button).clicked() {
                 open = rfd::FileDialog::new()
@@ -4279,7 +4280,8 @@ impl App {
                 bg.push((
                     m.clone(),
                     if i == bar.current {
-                        Color32::from_rgba_unmultiplied(0xE0, 0xA0, 0x30, 120)
+                        // opaque: its dark letters read the same on any row (added, changed, current)
+                        Color32::from_rgb(0xE0, 0xA0, 0x30)
                     } else {
                         Color32::from_rgba_unmultiplied(0xE0, 0xA0, 0x30, 50)
                     },
