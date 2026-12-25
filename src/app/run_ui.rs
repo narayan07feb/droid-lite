@@ -115,7 +115,7 @@ impl App {
             }
             Err(e) => {
                 self.console.push(format!("Could not start: {e}"));
-                self.toast(format!("Could not start the app: {e}"), false, Bottom::Build);
+                self.toast(format!("Could not start: {e}"), false, Bottom::Build); // the app or a link
                 self.status = e;
                 self.bottom = Bottom::Build;
             }

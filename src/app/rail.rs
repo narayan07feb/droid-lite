@@ -355,7 +355,8 @@ fn room_row(ui: &mut Ui, name: &str, state: &str, on: bool) -> egui::Response {
         p.text(egui::pos2(x, row.top() + 24.0), Align2::LEFT_TOP, state, font, weak);
         if r.has_focus() {
             // keyboard focus (Tab): an outline, as egui's own widgets show
-            p.rect_stroke(row.shrink(1.0), left, egui::Stroke::new(1.5, t.control), egui::StrokeKind::Inside);
+            let edge = if on { t.control } else { t.rail_weak }; // 3:1 on the editor, the rail and its hover
+            p.rect_stroke(row.shrink(1.0), left, egui::Stroke::new(1.5, edge), egui::StrokeKind::Inside);
         }
     }
     if r.hovered() {
