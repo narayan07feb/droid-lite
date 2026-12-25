@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-const DIM: Color32 = Color32::from_gray(110);
+/// Blame, line numbers and hunk lines: the theme's gutter grey, read when drawn (a fixed grey was
+/// 3:1 on the dark current line).
+fn dim() -> Color32 {
+    crate::theme::t().gutter
+}
 /// Wait this long after the last keystroke before blaming the edited text again.
 const DEBOUNCE: Duration = Duration::from_millis(450);
 
@@ -91,7 +95,10 @@ fn commit_tooltip(ui: &mut Ui, c: &Commit, now: i64) {
     }
     ui.label(RichText::new(&c.summary).strong());
     ui.label(format!("{} <{}>", c.author, c.email));
-    ui.label(RichText::new(format!("{}  •  {}", git::ago(c.time, now), c.short())).weak());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{}  •", git::ago(c.time, now))).weak());
+        ui.label(RichText::new(c.short()).color(crate::theme::t().info)); // commit ids are blue
+    });
     ui.label(RichText::new("Click to see the commit").weak().small());
 }
 
@@ -515,9 +522,10 @@ impl App {
         let code_color = |c: char| match c {
             'A' => crate::highlight::ok(),
             'D' => error(),
-            'R' => Color32::from_rgb(0xA9, 0x7B, 0xFF),
+            // theme colours: the fixed blue and purple were under 3:1 in light
+            'R' => crate::theme::t().keyword,
             '?' => crate::theme::t().weak,
-            _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
+            _ => crate::theme::t().info,
         };
         right_row(ui, |ui| {
             ui.checkbox(&mut self.git.show_column, "Blame column");
@@ -822,7 +830,7 @@ impl App {
             let n_changes = self.git.panel_ranges.as_ref().map_or(0, |(_, r)| r.len());
             let at = super::diff_view::position(n_changes, self.git.panel_cur);
             if !at.is_empty() {
-                ui.label(RichText::new(at).small().color(DIM));
+                ui.label(RichText::new(at).small().color(dim()));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
@@ -872,8 +880,8 @@ impl App {
                             added
                         } else if l.starts_with('-') {
                             error()
-                        } else if l.starts_with("@@") {
-                            info()
+                        } else if l.starts_with("@@") || l.starts_with("commit ") {
+                            info() // hunk heads and commit ids are blue
                         } else {
                             code
                         };
@@ -911,7 +919,8 @@ impl App {
                         };
                         match row {
                             SideRow::Head(h) => {
-                                let c = if h.starts_with("@@") { info() } else { DIM };
+                                let blue = h.starts_with("@@") || h.starts_with("commit "); // commit ids too
+                                let c = if blue { info() } else { dim() };
                                 text(&p, rect.left() + 4.0, h, c);
                             }
                             SideRow::Pair { old, new, changed } => {
@@ -935,13 +944,14 @@ impl App {
                                                 Align2::RIGHT_TOP,
                                                 n.to_string(),
                                                 font.clone(),
-                                                DIM,
+                                                // weak, not the gutter grey: 4.5:1 also on a tinted row
+                                                crate::theme::t().weak,
                                             );
                                             text(&p, nx + 8.0, s, fg);
                                         }
                                         // the other side has lines here: hatch-like dim fill
                                         None => {
-                                            p.rect_filled(r, 0.0, DIM.gamma_multiply(0.12));
+                                            p.rect_filled(r, 0.0, dim().gamma_multiply(0.12));
                                         }
                                     }
                                 }
@@ -1143,7 +1153,7 @@ pub(super) fn paint_inline_blame(
         Align2::LEFT_TOP,
         commit_line(c, now),
         FontId::proportional(crate::theme::font_size() - 1.0),
-        DIM,
+        dim(),
     );
     let r = ui.interact(rect, ui.scope_id().with("inline-blame"), Sense::click());
     let clicked = r.clicked();
@@ -1197,14 +1207,14 @@ pub(super) fn blame_column(
             Align2::LEFT_TOP,
             who,
             font.clone(),
-            DIM,
+            dim(),
         );
         painter.text(
             Pos2::new(rect.right() - 10.0, y),
             Align2::RIGHT_TOP,
             when,
             font.clone(),
-            DIM,
+            dim(),
         );
     }
     let r = ui.interact(rect, ui.scope_id().with("blame-column"), Sense::click());
@@ -1273,7 +1283,7 @@ pub(super) fn paint_changes(
         let color = match h.kind() {
             'A' => crate::highlight::ok(),
             'D' => error(),
-            _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
+            _ => crate::theme::t().info, // the theme's blue: the fixed one was under 3:1 in light
         };
         let color = if branch {
             color.gamma_multiply(0.6)

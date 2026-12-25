@@ -76,7 +76,8 @@ pub fn job(
 }
 
 /// Appends `text[r]` with format `f`, split where background ranges (find matches, the matching
-/// bracket) start and end.
+/// bracket) start and end. Letters on a background take the plain text colour (dark letters on an
+/// opaque fill): syntax colours fall under 4.5:1 on these fills.
 fn append(
     job: &mut LayoutJob,
     text: &str,
@@ -99,6 +100,12 @@ fn append(
                 0.0,
                 TextFormat {
                     background: *color,
+                    // an opaque fill (the current find match) is light amber: dark letters
+                    color: if color.is_opaque() {
+                        crate::theme::DARK.editor_bg
+                    } else {
+                        crate::theme::t().text
+                    },
                     ..f.clone()
                 },
             );
@@ -205,6 +212,17 @@ mod bg_tests {
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(painted, "count");
+        // letters on a match: dark on an opaque fill, plain text on a see-through one (syntax
+        // colours are under 4.5:1 there)
+        let colour = |job: &egui::text::LayoutJob, bg: egui::Color32| {
+            let on: Vec<_> = job.sections.iter().filter(|s| s.format.background == bg).collect();
+            assert!(!on.is_empty());
+            on.iter().map(|s| s.format.color).collect::<std::collections::HashSet<_>>()
+        };
+        assert_eq!(colour(&job, egui::Color32::RED), [crate::theme::DARK.editor_bg].into());
+        let see = egui::Color32::from_rgba_unmultiplied(0xE0, 0xA0, 0x30, 50);
+        let job = super::job("val count = 1", egui::FontId::monospace(13.0), &[], &[(4..9, see)]);
+        assert_eq!(colour(&job, see), [crate::theme::t().text].into());
     }
 }
 

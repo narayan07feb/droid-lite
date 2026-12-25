@@ -62,7 +62,7 @@ impl Tint {
     fn color(self) -> Color32 {
         match self {
             Tint::Test => crate::highlight::ok(),
-            Tint::Platform => Color32::from_rgb(0x58, 0x9D, 0xF6),
+            Tint::Platform => crate::theme::t().info, // the theme's blue: readable in light too
         }
     }
 }
@@ -419,7 +419,7 @@ fn file_row(ui: &mut Ui, f: &Path, sel: Sel, open: &mut Option<PathBuf>) {
     job.append(icon, 0.0, fmt(color));
     // like Android Studio: modified files blue, new files green
     let name_color = match sel.status.get(f) {
-        Some('M' | 'R') => Color32::from_rgb(0x58, 0x9D, 0xF6),
+        Some('M' | 'R') => crate::theme::t().info,
         Some('A' | '?') => crate::highlight::ok(),
         _ => crate::theme::t().text,
     };

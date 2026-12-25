@@ -154,27 +154,16 @@ fn row_text(e: &Entry) -> String {
     )
 }
 
-/// Android Studio's Logcat colours per level: (letter background, message text).
+/// Android Studio's Logcat colours per level: (letter background, message text). The message text
+/// takes the theme's signal colours, readable in dark and light; info lines are plain text.
 fn level_colors(level: char) -> (Color32, Color32) {
     let t = crate::theme::t();
     match level {
         'V' => (Color32::from_rgb(0x5C, 0x5F, 0x66), t.weak),
-        'D' => (
-            Color32::from_rgb(0x30, 0x5D, 0x78),
-            Color32::from_rgb(0x7E, 0xB6, 0xD9),
-        ),
-        'I' => (
-            Color32::from_rgb(0x6A, 0x87, 0x59),
-            Color32::from_rgb(0x9F, 0xC8, 0x86),
-        ),
-        'W' => (
-            Color32::from_rgb(0xBB, 0xB5, 0x29),
-            Color32::from_rgb(0xE5, 0xC0, 0x7B),
-        ),
-        'E' | 'A' | 'F' => (
-            Color32::from_rgb(0xCF, 0x5B, 0x56),
-            Color32::from_rgb(0xF0, 0x7E, 0x78),
-        ),
+        'D' => (Color32::from_rgb(0x30, 0x5D, 0x78), t.info),
+        'I' => (Color32::from_rgb(0x6A, 0x87, 0x59), t.text),
+        'W' => (Color32::from_rgb(0xBB, 0xB5, 0x29), t.warn),
+        'E' | 'A' | 'F' => (Color32::from_rgb(0xCF, 0x5B, 0x56), t.error),
         _ => (t.weak, t.text),
     }
 }

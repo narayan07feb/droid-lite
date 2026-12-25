@@ -20,8 +20,6 @@ pub struct Theme {
     pub hover: Color32,
     /// The selected tab's pill, and the frame of popups.
     pub raised: Color32,
-    /// Text on an accent fill (a pressed button, the Open button).
-    pub on_accent: Color32,
     pub link: Color32,
     // signals: passed / added, warning, error, info
     pub ok: Color32,
@@ -42,69 +40,70 @@ pub struct Theme {
     pub type_: Color32,
 }
 
-/// Redesign B, dark (owner 24 Dec): green-black ground, mint accent. `hover` has no design token: it is
+/// Redesign B, dark (owner 24 Dec; neutral grey 25 Dec: "too green"): grey ground, mint accent only
+/// for Run, App, the active tab and signals. `hover` has no design token: it is
 /// half-way between the panel and a raised row.
 pub static DARK: Theme = Theme {
-    text: Color32::from_rgb(0xE8, 0xF3, 0xEC),
-    weak: Color32::from_rgb(0xA9, 0xC5, 0xB6),
-    gutter: Color32::from_rgb(0x9B, 0xBB, 0xAA),
-    current_line: Color32::from_rgb(0x13, 0x29, 0x1F),
+    text: Color32::from_rgb(0xE9, 0xEA, 0xEC),
+    weak: Color32::from_rgb(0xB4, 0xB8, 0xBC),
+    gutter: Color32::from_rgb(0xA8, 0xAE, 0xB4),
+    current_line: Color32::from_rgb(0x21, 0x23, 0x26),
     accent: Color32::from_rgb(0x8C, 0xE9, 0xB9),
-    editor_bg: Color32::from_rgb(0x0B, 0x1A, 0x14),
-    panel_bg: Color32::from_rgb(0x11, 0x26, 0x1C),
-    border: Color32::from_rgb(0x23, 0x44, 0x35),
-    control: Color32::from_rgb(0x6C, 0x96, 0x82),
-    selection: Color32::from_rgb(0x0F, 0x4A, 0x30),
-    hover: Color32::from_rgb(0x18, 0x30, 0x24),
-    raised: Color32::from_rgb(0x1E, 0x3B, 0x2D),
-    on_accent: Color32::from_rgb(0x06, 0x28, 0x1A),
-    link: Color32::from_rgb(0x8C, 0xE9, 0xB9),
+    editor_bg: Color32::from_rgb(0x17, 0x18, 0x1A),
+    panel_bg: Color32::from_rgb(0x1F, 0x21, 0x23),
+    border: Color32::from_rgb(0x36, 0x39, 0x3C),
+    control: Color32::from_rgb(0x7E, 0x85, 0x8B),
+    // moved a little from the 25 Dec list (comment and gutter 969CA2, selection 2F4A63): comments
+    // keep 4.5:1 on an added row and on the selection
+    selection: Color32::from_rgb(0x2A, 0x42, 0x59),
+    hover: Color32::from_rgb(0x29, 0x2C, 0x2E),
+    raised: Color32::from_rgb(0x34, 0x37, 0x3A),
+    link: Color32::from_rgb(0xA5, 0xD8, 0xF3),
     ok: Color32::from_rgb(0x7F, 0xDD, 0xAE),
     warn: Color32::from_rgb(0xF5, 0xBA, 0x6B),
     error: Color32::from_rgb(0xFF, 0xA3, 0x9A),
     info: Color32::from_rgb(0xA5, 0xD8, 0xF3),
     added: Color32::from_rgb(0x16, 0x4A, 0x31),
     removed: Color32::from_rgb(0x4B, 0x26, 0x26),
-    code: Color32::from_rgb(0xD8, 0xE8, 0xDF),
-    keyword: Color32::from_rgb(0x7F, 0xDD, 0xAE),
+    code: Color32::from_rgb(0xDF, 0xE1, 0xE4),
+    keyword: Color32::from_rgb(0xC4, 0xB0, 0xF5),
     string: Color32::from_rgb(0xF2, 0xBE, 0x8A),
     number: Color32::from_rgb(0xF2, 0xBE, 0x8A),
-    comment: Color32::from_rgb(0x9B, 0xBB, 0xAA),
+    comment: Color32::from_rgb(0xA8, 0xAE, 0xB4),
     annotation: Color32::from_rgb(0xDD, 0xD2, 0x7E),
     call: Color32::from_rgb(0xA5, 0xD8, 0xF3),
-    type_: Color32::from_rgb(0xD8, 0xE8, 0xDF),
+    type_: Color32::from_rgb(0xDF, 0xE1, 0xE4),
 };
 
-/// Redesign B, light: white editor, deep green accent; `hover` as in dark.
+/// Redesign B, light: white editor, neutral grey, deep green accent as in dark; `hover` as in dark.
 pub static LIGHT: Theme = Theme {
-    text: Color32::from_rgb(0x14, 0x20, 0x1A),
-    weak: Color32::from_rgb(0x50, 0x60, 0x57),
-    gutter: Color32::from_rgb(0x5B, 0x67, 0x5F),
-    current_line: Color32::from_rgb(0xED, 0xF5, 0xEF),
+    text: Color32::from_rgb(0x1C, 0x1D, 0x1F),
+    weak: Color32::from_rgb(0x58, 0x5C, 0x60),
+    gutter: Color32::from_rgb(0x62, 0x66, 0x6A),
+    current_line: Color32::from_rgb(0xF3, 0xF4, 0xF5),
     accent: Color32::from_rgb(0x0B, 0x73, 0x48),
     editor_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    panel_bg: Color32::from_rgb(0xF1, 0xF6, 0xF2),
-    border: Color32::from_rgb(0xCF, 0xDC, 0xD3),
-    control: Color32::from_rgb(0x75, 0x86, 0x7B),
-    selection: Color32::from_rgb(0xD9, 0xEF, 0xE3),
-    hover: Color32::from_rgb(0xE7, 0xEF, 0xE9),
-    raised: Color32::from_rgb(0xDD, 0xE8, 0xE0),
-    on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    link: Color32::from_rgb(0x0B, 0x73, 0x48),
+    panel_bg: Color32::from_rgb(0xF5, 0xF5, 0xF6),
+    border: Color32::from_rgb(0xD6, 0xD8, 0xDA),
+    control: Color32::from_rgb(0x7C, 0x81, 0x86),
+    selection: Color32::from_rgb(0xD6, 0xE6, 0xF5),
+    hover: Color32::from_rgb(0xEB, 0xEC, 0xED),
+    raised: Color32::from_rgb(0xE2, 0xE4, 0xE6),
+    link: Color32::from_rgb(0x17, 0x54, 0x7F),
     ok: Color32::from_rgb(0x0B, 0x73, 0x48),
     warn: Color32::from_rgb(0x95, 0x50, 0x00),
     error: Color32::from_rgb(0xB4, 0x23, 0x1C),
     info: Color32::from_rgb(0x17, 0x54, 0x7F),
     added: Color32::from_rgb(0xDF, 0xF3, 0xE4),
     removed: Color32::from_rgb(0xFB, 0xE4, 0xE1),
-    code: Color32::from_rgb(0x1D, 0x26, 0x20),
-    keyword: Color32::from_rgb(0x0B, 0x73, 0x48),
+    code: Color32::from_rgb(0x1D, 0x1F, 0x21),
+    keyword: Color32::from_rgb(0x6B, 0x3F, 0xA0),
     string: Color32::from_rgb(0x8F, 0x47, 0x00),
     number: Color32::from_rgb(0x8F, 0x47, 0x00),
-    comment: Color32::from_rgb(0x5B, 0x67, 0x5F),
+    comment: Color32::from_rgb(0x62, 0x66, 0x6A),
     annotation: Color32::from_rgb(0x6B, 0x60, 0x00),
     call: Color32::from_rgb(0x17, 0x54, 0x7F),
-    type_: Color32::from_rgb(0x1D, 0x26, 0x20),
+    type_: Color32::from_rgb(0x1D, 0x1F, 0x21),
 };
 
 static LIGHT_ON: AtomicBool = AtomicBool::new(false);
@@ -651,9 +650,35 @@ mod readable_tests {
             for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
                 check(fg, &ui, 4.5);
             }
-            check(("on accent", t.on_accent), &[("accent", t.accent)], 4.5);
             check(("control edge", t.control), &[("panel", t.panel_bg), ("editor", t.editor_bg)], 3.0);
             assert!(bad.is_empty(), "{name}: {bad:?}");
+        }
+    }
+
+    /// Owner 25 Dec, "it is too green": grounds, lines and grey texts are neutral grey (channels at
+    /// most 8 apart); the cool greys of edges and comments have no green tint. Green is for Run,
+    /// App, the active tab, `ok` and added lines.
+    #[test]
+    fn surfaces_and_grey_texts_are_neutral() {
+        let spread = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+        for (name, t) in [("dark", &DARK), ("light", &LIGHT)] {
+            for (what, c) in [
+                ("editor", t.editor_bg),
+                ("panel", t.panel_bg),
+                ("current line", t.current_line),
+                ("hover", t.hover),
+                ("raised", t.raised),
+                ("border", t.border),
+                ("text", t.text),
+                ("weak", t.weak),
+                ("code", t.code),
+                ("type", t.type_),
+            ] {
+                assert!(spread(c) <= 8, "{name}: {what} {c:?} is tinted");
+            }
+            for (what, c) in [("gutter", t.gutter), ("comment", t.comment), ("control", t.control)] {
+                assert!(c.g() <= c.r().max(c.b()), "{name}: {what} {c:?} is green");
+            }
         }
     }
 

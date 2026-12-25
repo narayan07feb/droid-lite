@@ -1067,7 +1067,14 @@ fn word_rects(
             Pos2::new(x0 + char_x(row, w.start), y),
             Pos2::new(x0 + char_x(row, w.end), y + row_h),
         );
-        out.push(Shape::rect_filled(r, 2.0, CHANGED.gamma_multiply(0.38)));
+        // an outline, not a fill: a filled word over the changed row's tint left syntax colours
+        // (comments, keywords) under 4.5:1
+        out.push(Shape::rect_stroke(
+            r,
+            2.0,
+            egui::Stroke::new(1.0, CHANGED.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        ));
     }
 }
 
