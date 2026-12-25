@@ -114,7 +114,7 @@ pub(super) struct Tests {
     /// those tools too.
     stopping: Vec<Run>,
     /// The plugins being found and their folders checked, on a thread ([`App::load_plugins`]).
-    discovering: Option<Receiver<Vec<Result<Manifest, String>>>>,
+    pub(super) discovering: Option<Receiver<Vec<Result<Manifest, String>>>>,
     /// The plugin folder to show once they are found (Add plugin).
     select: Option<PathBuf>,
 }
@@ -648,6 +648,7 @@ impl App {
             p.verified = false;
             p.error = Some(why.clone());
         }
+        self.toast(why.clone(), false, Bottom::Tests); // its run may have come from a closed panel
         self.status = why;
     }
 
@@ -815,7 +816,14 @@ impl App {
                 p.run = Some((key.to_owned(), title.clone(), run));
                 self.status = format!("{}: running {title}", p.m.name);
             }
-            Err(e) => p.log.push(format!("Could not start {}: {e}", argv[0])),
+            Err(e) => {
+                let line = format!("Could not start {}: {e}", argv[0]);
+                p.log.push(line.clone());
+                self.tests.active = i;
+                self.bottom = Bottom::Tests;
+                self.toast(line, false, Bottom::Tests); // no run, so no end toast
+                return;
+            }
         }
         self.tests.active = i;
         self.bottom = Bottom::Tests;
@@ -999,7 +1007,7 @@ impl App {
             self.tests.active = self.tests.marks[marks[0]].plugin;
             self.tests.plugins[self.tests.active].view = None;
             self.tests.only = marks;
-            self.bottom = Bottom::Tests;
+            self.open_bottom(Bottom::Tests); // a list to pick from, with no toast: it must show
         }
     }
 

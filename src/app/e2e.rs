@@ -786,6 +786,8 @@ fn e2e_compose_panel_tree_stability_lints_preview_render() {
 fn e2e_gradle_run_and_click_error() {
     let f = Fixture::new("gradle");
     let mut h = f.harness();
+    h.get_by_label("Build").click(); // the Build room's tab holds Run task
+    steps(&mut h, 2);
     h.get_by_label(&format!("{}  Run task", ic::PLAY)).click();
     steps(&mut h, 2);
     wait(&mut h, "build", |a| {
@@ -4249,6 +4251,7 @@ fn e2e_device_screenshot_and_recording() {
     }
     let mut h = f.harness();
     h.state_mut().logcat.refresh_devices_now();
+    h.state_mut().go_room(super::rail::Room::Device); // the capture buttons are in its tab's head
     steps(&mut h, 2);
 
     // 📷: a PNG lands in the capture folder and shows in the result window
@@ -5730,6 +5733,9 @@ fn e2e_ux_audit() {
                     h.state_mut().show_bottom = true;
                     shot(&mut h, &format!("3{}-bottom-{b:?}", i + 1).to_lowercase());
                 }
+                h.state_mut().go_room(super::rail::Room::Review);
+                shot(&mut h, "39-room-review");
+                h.state_mut().go_room(super::rail::Room::Code);
                 h.state_mut().bottom = Bottom::Problems;
                 if width as u32 == 1600 {
                     h.get_by_label("Help").click();
@@ -5802,7 +5808,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     h.state_mut().right = Right::Compose;
     steps(&mut h, 4);
     // dragging the left panel's edge 60 pt to the right changes it, and it is saved
-    let edge = egui::pos2(h.state().settings.panels[1], 400.0);
+    let edge = egui::pos2(super::rail::WIDTH + h.state().settings.panels[1], 400.0); // right of the rail
     h.event(Event::PointerMoved(edge));
     h.event(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
     steps(&mut h, 1);
@@ -5882,13 +5888,15 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     assert_eq!(h.state().tests.plugins.len(), plugins_before, "Reload was clicked and found none");
 }
 
+/// The rail (it took the old toolbar's place): at every window size its rooms and controls are all
+/// there, none overlaps another or leaves the rail, and a long branch name is cut to fit.
 #[test]
-fn e2e_toolbar_items_never_overlap_at_any_width() {
-    let f = Fixture::new("toolbar");
-    for width in [1024.0, 1280.0, 1600.0, 1920.0] {
+fn e2e_rail_items_never_overlap_at_any_size() {
+    let f = Fixture::new("rail");
+    for (width, height) in [(1024.0, 700.0), (1280.0, 900.0), (1600.0, 900.0), (1920.0, 1080.0)] {
         let root = f.root.clone();
         let mut h = Harness::builder()
-            .with_size([width, 900.0])
+            .with_size([width, height])
             .build_eframe(move |cc| App::new(cc, Some(root)));
         wait(&mut h, "index", |a| {
             a.indexing.is_none() && a.index.read().symbol_count() > 0
@@ -5896,46 +5904,169 @@ fn e2e_toolbar_items_never_overlap_at_any_width() {
         h.state_mut().branch = Some(
             "narayansoni/gro-13003-android-remove-india-p2p-screens-and-rename-shared-p2p".into(),
         );
-        steps(&mut h, 6); // the layout uses the widths of the last frame
+        steps(&mut h, 6); // the bottom part's place uses its height from the last frame
         let mut rects = Vec::new();
-        for label in [
-            "Refactor",
-            "Help",
-            "»",
-            "Search",
-            "Gradle task",
-            "Run task",
-            "Run device",
-            "App",
-        ] {
-            if let Some(n) = h.query_by_label(label) {
-                rects.push((label, n.rect()));
+        for room in super::rail::Room::ALL {
+            rects.push((room.name().to_string(), h.get_by_label(room.name()).rect()));
+        }
+        for label in ["Build variant", "Run device", "Help", "Settings"] {
+            rects.push((label.to_string(), h.get_by_label(label).rect()));
+        }
+        rects.push(("App".into(), h.get_by_label(&format!("{}  App", ic::PLAY)).rect()));
+        let project = h
+            .query_all_by_label_contains("  ▾")
+            .map(|n| n.rect())
+            .find(|r| r.right() <= super::rail::WIDTH + 0.5)
+            .expect("the project menu on the rail");
+        rects.push(("project".into(), project));
+        let branch = h
+            .query_all_by_label_contains(ic::GIT_BRANCH)
+            .map(|n| n.rect())
+            .find(|r| r.right() <= super::rail::WIDTH + 0.5)
+            .expect("the branch on the rail");
+        rects.push(("branch".into(), branch));
+        for (i, (a, ra)) in rects.iter().enumerate() {
+            assert!(
+                ra.left() >= -0.5 && ra.right() <= super::rail::WIDTH + 0.5 && ra.bottom() <= height + 0.5,
+                "{width}x{height}: {a} is outside the rail ({ra:?})"
+            );
+            for (b, rb) in &rects[i + 1..] {
+                assert!(!ra.intersects(*rb), "{width}x{height}: {a} {ra:?} overlaps {b} {rb:?}");
             }
         }
         assert!(
-            rects.iter().any(|(l, _)| *l == "Refactor") || rects.iter().any(|(l, _)| *l == "»"),
-            "{width}: the menus are shown, in the bar or in »"
+            h.query_by_label_contains("rename-shared-p2p").is_none(),
+            "{width}x{height}: the branch name is cut to the rail"
         );
-        for (i, (a, ra)) in rects.iter().enumerate() {
-            assert!(
-                ra.right() <= width + 0.5,
-                "{width}: {a} goes past the window edge ({ra:?})"
-            );
-            for (b, rb) in &rects[i + 1..] {
-                assert!(
-                    !ra.intersects(*rb),
-                    "{width}: {a} {ra:?} overlaps {b} {rb:?}"
-                );
-            }
-        }
-        // where it does not fit, the long branch name is shortened instead of pushing the rest
-        if width <= 1600.0 {
-            assert!(
-                h.query_by_label_contains("rename-shared-p2p").is_none(),
-                "{width}: the branch name is elided"
-            );
+        // nothing of the old toolbar is left
+        for gone in ["Search", "»"] {
+            assert!(h.query_by_label(gone).is_none(), "{width}x{height}: {gone} is still there");
         }
     }
+}
+
+/// A room is a view of the panels: the rail marks the room the panels show, a click on a room
+/// opens its tab or the pull requests, and the tab's old toolbar controls are in its head.
+#[test]
+fn e2e_rail_rooms_follow_the_panels_and_open_them() {
+    use super::rail::Room;
+    let f = Fixture::new("rooms");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    let selected = |h: &Harness<'static, App>| {
+        Room::ALL
+            .into_iter()
+            .filter(|r| {
+                let node = h.get_by_label(r.name());
+                egui_kittest::kittest::NodeT::accesskit_node(&node).toggled()
+                    == Some(egui::accesskit::Toggled::True)
+            })
+            .collect::<Vec<_>>()
+    };
+    h.state_mut().show_bottom = false;
+    steps(&mut h, 2);
+    assert_eq!(selected(&h), [Room::Code]);
+    assert_eq!(h.state().room_state(Room::Build), "Not run");
+    assert_eq!(h.state().room_state(Room::Find), "Shift Shift");
+
+    // Build: its tab opens, with the Gradle task and Run task in its head
+    h.get_by_label("Build").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Build);
+    assert_eq!(selected(&h), [Room::Build]);
+    h.get_by_label("Gradle task");
+    h.get_by_label(&format!("{}  Run task", ic::PLAY)).click();
+    wait(&mut h, "build", |a| a.gradle.is_none() && a.build_done.is_some());
+    assert_eq!(h.state().room_state(Room::Build), "Done");
+    // a run that fails says how many compiler errors it found
+    h.state_mut().gradle_task = "failingTask".into();
+    h.get_by_label(&format!("{}  Run task", ic::PLAY)).click();
+    wait(&mut h, "failed build", |a| a.gradle.is_none() && a.build_done == Some(Some(1)));
+    assert_eq!(h.state().room_state(Room::Build), "1 error");
+    // a Gradle that cannot start (wrapper not executable): Failed, and a toast from a closed panel
+    let gw = f.root.join("gradlew");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o644)).unwrap();
+    h.state_mut().go_room(Room::Code);
+    let ctx = h.ctx.clone();
+    h.state_mut().run_gradle("assembleDebug".into(), &ctx);
+    steps(&mut h, 2);
+    std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(h.state().room_state(Room::Build), "Failed");
+    // the status line and the toast
+    assert_eq!(h.query_all_by_label_contains("Could not start Gradle").count(), 2);
+    h.state_mut().toasts.clear();
+    h.state_mut().go_room(Room::Build);
+    steps(&mut h, 2);
+
+    // Device: Logcat, with the screenshot and record buttons
+    h.get_by_label("Device").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().bottom, Bottom::Logcat);
+    h.get_by_label(ic::CAMERA);
+
+    // a panel opened another way moves the rail with it
+    h.state_mut().bottom = Bottom::Performance;
+    steps(&mut h, 2);
+    assert_eq!(selected(&h), [Room::Speed]);
+
+    // focus mode keeps the rail (as the old toolbar stayed): Code is marked, a room click leaves it
+    h.state_mut().focus = true;
+    steps(&mut h, 2);
+    assert_eq!(selected(&h), [Room::Code]);
+    h.get_by_label(&format!("{}  App", ic::PLAY));
+    h.get_by_label("Speed").click();
+    steps(&mut h, 2);
+    assert!(!h.state().focus && h.state().show_bottom);
+    assert_eq!(selected(&h), [Room::Speed]);
+
+    // Review: the pull requests in the sidebar; Code closes the bottom panel and the list
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    assert!(h.state().prs.shown && h.state().show_project && !h.state().show_bottom);
+    assert_eq!(selected(&h), [Room::Review]);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().prs.shown && !h.state().show_bottom);
+    assert_eq!(h.state().bottom, Bottom::Problems, "Logcat and test watchers stop with the panel");
+    assert_eq!(selected(&h), [Room::Code]);
+    // a build started from the Code room keeps the panel closed and tells its end in a toast
+    let ctx = h.ctx.clone();
+    h.state_mut().run_gradle("assembleDebug".into(), &ctx);
+    steps(&mut h, 2);
+    assert!(!h.state().show_bottom && h.state().bottom == Bottom::Build);
+    assert_eq!(selected(&h), [Room::Code]);
+    wait(&mut h, "build toast", |a| a.gradle.is_none() && !a.toasts.is_empty());
+    // a search has no toast: its list opens the panel on Find
+    h.state_mut().search_project("UserCard".into(), true, None, &ctx);
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Find);
+    assert_eq!(selected(&h), [Room::Find]);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+
+    // Find with nothing found opens the search, as the old search box did
+    wait(&mut h, "the search above ended", |a| a.find_rx.is_none());
+    h.state_mut().found.clear();
+    h.get_by_label("Find").click();
+    steps(&mut h, 2);
+    assert!(h.state().search.is_some() && h.state().bottom == Bottom::Find);
+
+    // back, forward and Refactor are in the editor's tab row
+    h.get_by_label(ic::ARROW_LEFT);
+    h.get_by_label(ic::ARROW_RIGHT);
+    h.get_by_label("Refactor");
+
+    // no project open: the rail still has Help and Settings, and no rooms
+    let mut w = Harness::builder()
+        .with_size([1280.0, 800.0])
+        .build_eframe(|cc| App::new(cc, None));
+    steps(&mut w, 3);
+    w.get_by_label("Help");
+    w.get_by_label("Settings");
+    w.get_by_label("Run device"); // the device and its captures, as in the old toolbar
+    w.get_by_label(ic::CAMERA);
+    assert!(w.query_by_label("Build").is_none());
 }
 
 /// Real preview check (not run by default): opens `DROID_LITE_SHOT_PROJECT`, the Kotlin file
@@ -8333,9 +8464,10 @@ fn e2e_diff_checkbox_splits_the_tab_and_follows_typing() {
     let left = tab(&h).diff.left.expect("left column");
     let split = editor_rect(&h);
     assert!(split.left() > left.right(), "{split:?} {left:?}");
+    // each column about half of the editor (the rail and the side panels leave it ~700 pt at 1440)
     assert!(
-        left.width() > 400.0 && split.left() > alone.left() + 400.0,
-        "{left:?}"
+        left.width() > alone.width() * 0.4 && split.left() > alone.left() + alone.width() * 0.4,
+        "{left:?} {alone:?}"
     );
     h.get_by_label("Last commit");
     h.get_by_label_contains("0 added · 1 removed · 1 changed");

@@ -38,7 +38,26 @@ pub struct Theme {
     pub annotation: Color32,
     pub call: Color32,
     pub type_: Color32,
+    // the rail (redesign B): the same in dark and light
+    pub rail: Color32,
+    pub rail_text: Color32,
+    /// A room's state and the small links at the bottom of the rail.
+    pub rail_weak: Color32,
+    /// A room or control under the pointer (no design token: the rail 7 % towards white).
+    pub rail_hover: Color32,
+    /// The App button on the rail, and its text.
+    pub btn: Color32,
+    pub on_btn: Color32,
 }
+
+// The rail (redesign PR 2), the same in dark and light: neutral dark grey (owner 25 Dec, "too green").
+// `RAIL_HOVER` has no design token: the rail 7 % towards white. The App button keeps the mint fill.
+const RAIL: Color32 = Color32::from_rgb(0x2A, 0x2C, 0x2F);
+const RAIL_TEXT: Color32 = Color32::from_rgb(0xF1, 0xF2, 0xF3);
+const RAIL_WEAK: Color32 = Color32::from_rgb(0xC4, 0xC8, 0xCC);
+const RAIL_HOVER: Color32 = Color32::from_rgb(0x39, 0x3B, 0x3E);
+const BTN: Color32 = Color32::from_rgb(0xA9, 0xF2, 0xCB);
+const ON_BTN: Color32 = Color32::from_rgb(0x06, 0x28, 0x1A);
 
 /// Redesign B, dark (owner 24 Dec; neutral grey 25 Dec: "too green"): grey ground, mint accent only
 /// for Run, App, the active tab and signals. `hover` has no design token: it is
@@ -73,6 +92,12 @@ pub static DARK: Theme = Theme {
     annotation: Color32::from_rgb(0xDD, 0xD2, 0x7E),
     call: Color32::from_rgb(0xA5, 0xD8, 0xF3),
     type_: Color32::from_rgb(0xDF, 0xE1, 0xE4),
+    rail: RAIL,
+    rail_text: RAIL_TEXT,
+    rail_weak: RAIL_WEAK,
+    rail_hover: RAIL_HOVER,
+    btn: BTN,
+    on_btn: ON_BTN,
 };
 
 /// Redesign B, light: white editor, neutral grey, deep green accent as in dark; `hover` as in dark.
@@ -104,6 +129,12 @@ pub static LIGHT: Theme = Theme {
     annotation: Color32::from_rgb(0x6B, 0x60, 0x00),
     call: Color32::from_rgb(0x17, 0x54, 0x7F),
     type_: Color32::from_rgb(0x1D, 0x1F, 0x21),
+    rail: RAIL,
+    rail_text: RAIL_TEXT,
+    rail_weak: RAIL_WEAK,
+    rail_hover: RAIL_HOVER,
+    btn: BTN,
+    on_btn: ON_BTN,
 };
 
 static LIGHT_ON: AtomicBool = AtomicBool::new(false);
@@ -650,6 +681,11 @@ mod readable_tests {
             for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
                 check(fg, &ui, 4.5);
             }
+            // the rail; its active room is drawn on the editor ground with `text` and `weak` (above)
+            for fg in [("rail text", t.rail_text), ("rail weak", t.rail_weak)] {
+                check(fg, &[("rail", t.rail), ("rail hover", t.rail_hover)], 4.5);
+            }
+            check(("on button", t.on_btn), &[("button", t.btn)], 4.5);
             check(("control edge", t.control), &[("panel", t.panel_bg), ("editor", t.editor_bg)], 3.0);
             assert!(bad.is_empty(), "{name}: {bad:?}");
         }
@@ -673,6 +709,10 @@ mod readable_tests {
                 ("weak", t.weak),
                 ("code", t.code),
                 ("type", t.type_),
+                ("rail", t.rail),
+                ("rail hover", t.rail_hover),
+                ("rail text", t.rail_text),
+                ("rail weak", t.rail_weak),
             ] {
                 assert!(spread(c) <= 8, "{name}: {what} {c:?} is tinted");
             }
