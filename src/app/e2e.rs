@@ -6057,7 +6057,12 @@ fn e2e_rail_rooms_follow_the_panels_and_open_them() {
     h.get_by_label(ic::ARROW_RIGHT);
     h.get_by_label("Refactor");
 
-    // no project open: the rail still has Help and Settings, and no rooms
+    // no project open: the rail still has Help and Settings, and no rooms. A fresh settings folder,
+    // or the app reopens the fixture as the last project (the fixture holds the SERIAL lock)
+    let empty = std::env::temp_dir().join(format!("droid-lite-cfg-railnone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty);
+    // SAFETY: the fixture above holds the SERIAL lock, so no other test reads the environment
+    unsafe { std::env::set_var("DROID_LITE_CONFIG_DIR", &empty) };
     let mut w = Harness::builder()
         .with_size([1280.0, 800.0])
         .build_eframe(|cc| App::new(cc, None));
@@ -6066,7 +6071,7 @@ fn e2e_rail_rooms_follow_the_panels_and_open_them() {
     w.get_by_label("Settings");
     w.get_by_label("Run device"); // the device and its captures, as in the old toolbar
     w.get_by_label(ic::CAMERA);
-    assert!(w.query_by_label("Build").is_none());
+    assert!(w.state().project.is_none() && w.query_by_label("Build").is_none());
 }
 
 /// Real preview check (not run by default): opens `DROID_LITE_SHOT_PROJECT`, the Kotlin file
