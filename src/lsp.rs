@@ -38,10 +38,13 @@ pub enum Event {
     Exited { code: Option<i32>, reason: String },
 }
 
-/// What the server printed outside the protocol, newest last: the reason when it ends by itself.
+/// What the server printed outside the protocol: the reason when it ends by itself.
 #[derive(Default)]
 struct Said {
-    lines: std::collections::VecDeque<String>,
+    /// The newest line, and the newest that is not part of a stack trace (those start with white
+    /// space): a long trace cannot push the exception line out.
+    last: String,
+    plain: String,
     /// The readers of stderr (0) and stdout (1) that reached the end: nothing more comes from them.
     ended: [bool; 2],
 }
@@ -62,17 +65,15 @@ impl Said {
         if line.trim().is_empty() {
             return;
         }
-        if self.lines.len() == 20 {
-            self.lines.pop_front();
+        self.last = line.trim_start().chars().take(200).collect();
+        if !line.starts_with(char::is_whitespace) {
+            self.plain.clone_from(&self.last);
         }
-        self.lines.push_back(line.chars().take(200).collect());
     }
 
-    /// The last line that is not part of a stack trace (those start with white space).
+    /// The last line that is not part of a stack trace; the last line when there is no other.
     fn reason(&self) -> String {
-        let plain = |l: &&String| !l.starts_with(char::is_whitespace);
-        let line = self.lines.iter().rev().find(plain).or(self.lines.back());
-        line.map(|l| l.trim().to_string()).unwrap_or_default()
+        if self.plain.is_empty() { self.last.clone() } else { self.plain.clone() }
     }
 }
 
@@ -303,13 +304,17 @@ impl Lsp {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
+            let mut rest = false; // as for stderr: 4 KiB at most per read, a longer line keeps its start
             loop {
                 let mut len = 0usize;
                 loop {
                     // bytes: a line that is not UTF-8 must not end the reader
                     let mut line = Vec::new();
-                    if r.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+                    if r.by_ref().take(4096).read_until(b'\n', &mut line).unwrap_or(0) == 0 {
                         return;
+                    }
+                    if std::mem::replace(&mut rest, !line.ends_with(b"\n")) {
+                        continue;
                     }
                     let raw = String::from_utf8_lossy(&line);
                     let line = raw.trim();
@@ -829,11 +834,13 @@ mod tests {
             said.reason(),
             "Exception in thread \"main\" java.lang.IllegalStateException: This build of kotlin-server has expired"
         );
-        // only the newest 20 lines are kept, each cut at 200 characters
+        // a trace of any length does not push the exception line out
         for i in 0..30 {
-            said.add(&format!("line {i} {}", "x".repeat(300)));
+            said.add(&format!("\tat a.b.C.d(C.kt:{i})"));
         }
-        assert_eq!(said.lines.len(), 20);
+        assert!(said.reason().ends_with("has expired"));
+        // a line is cut at 200 characters
+        said.add(&format!("line 29 {}", "x".repeat(300)));
         assert!(said.reason().starts_with("line 29 ") && said.reason().chars().count() == 200);
         // a trace alone still gives a line
         let mut trace = Said::default();

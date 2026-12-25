@@ -2502,6 +2502,8 @@ impl App {
                     let name = self.lsp.as_ref().map_or_else(|| "kotlin-lsp".to_string(), |l| l.name.clone());
                     self.notice(lsp_exit_line(&name, code, &reason));
                     self.lsp = None; // not started again: it would end the same way
+                    // its errors would stay for ever: nothing is left to take them back
+                    self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
                     break;
                 }
                 lsp::Event::References(locs) => {

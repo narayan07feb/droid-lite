@@ -470,8 +470,8 @@ fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
         wait(&mut h, "the exit is reported", |a| !a.notices.is_empty());
         // SAFETY: as above
         unsafe { std::env::remove_var("DROID_LITE_LSP") };
-        let lines: Vec<&str> = h.state().notices.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(lines, ["sh stopped (exit 7): This build of kotlin-server has expired"]);
+        let lines: Vec<(&str, u32)> = h.state().notices.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+        assert_eq!(lines, [("sh stopped (exit 7): This build of kotlin-server has expired", 1)], "said once");
         assert!(h.state().lsp.is_none() && h.state().lsp_tried, "stopped, and not started again");
         steps(&mut h, 3);
         h.get_by_label("sh stopped (exit 7): This build of kotlin-server has expired");
