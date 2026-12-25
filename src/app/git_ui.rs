@@ -880,8 +880,8 @@ impl App {
                             added
                         } else if l.starts_with('-') {
                             error()
-                        } else if l.starts_with("@@") {
-                            info()
+                        } else if l.starts_with("@@") || l.starts_with("commit ") {
+                            info() // hunk heads and commit ids are blue
                         } else {
                             code
                         };
@@ -919,7 +919,8 @@ impl App {
                         };
                         match row {
                             SideRow::Head(h) => {
-                                let c = if h.starts_with("@@") { info() } else { dim() };
+                                let blue = h.starts_with("@@") || h.starts_with("commit "); // commit ids too
+                                let c = if blue { info() } else { dim() };
                                 text(&p, rect.left() + 4.0, h, c);
                             }
                             SideRow::Pair { old, new, changed } => {

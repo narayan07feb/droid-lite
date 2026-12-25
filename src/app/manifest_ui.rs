@@ -910,7 +910,10 @@ fn build_first(ui: &mut Ui, variant: &str, detail: &str) {
 
 fn tint(ui: &Ui, kind: Kind) -> Color32 {
     let (light, dark) = match kind {
-        Kind::Own => ([22, 112, 75], [121, 207, 169]),
+        Kind::Own => {
+            let t = crate::theme::t().text; // neutral: green is only for Run, App and signals
+            ([t.r(), t.g(), t.b()], [t.r(), t.g(), t.b()])
+        }
         Kind::Module => ([32, 91, 167], [130, 181, 242]),
         Kind::Library => ([133, 63, 159], [210, 159, 233]),
         Kind::Generated => ([133, 91, 18], [219, 187, 113]),
