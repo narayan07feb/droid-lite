@@ -76,7 +76,8 @@ pub fn job(
 }
 
 /// Appends `text[r]` with format `f`, split where background ranges (find matches, the matching
-/// bracket) start and end.
+/// bracket) start and end. Letters on a background take the plain text colour: syntax colours
+/// fall under 4.5:1 on the stronger fills (the current find match over the current line).
 fn append(
     job: &mut LayoutJob,
     text: &str,
@@ -99,6 +100,7 @@ fn append(
                 0.0,
                 TextFormat {
                     background: *color,
+                    color: crate::theme::t().text,
                     ..f.clone()
                 },
             );
@@ -205,6 +207,12 @@ mod bg_tests {
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(painted, "count");
+        // letters on a match are plain text, readable on any fill (syntax colours are not)
+        assert!(job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == egui::Color32::RED)
+            .all(|s| s.format.color == crate::theme::t().text));
     }
 }
 
