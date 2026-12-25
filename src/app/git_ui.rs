@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-const DIM: Color32 = Color32::from_gray(110);
+/// Blame, line numbers and hunk lines: the theme's gutter grey, read when drawn (a fixed grey was
+/// 3:1 on the dark current line).
+fn dim() -> Color32 {
+    crate::theme::t().gutter
+}
 /// Wait this long after the last keystroke before blaming the edited text again.
 const DEBOUNCE: Duration = Duration::from_millis(450);
 
@@ -91,7 +95,10 @@ fn commit_tooltip(ui: &mut Ui, c: &Commit, now: i64) {
     }
     ui.label(RichText::new(&c.summary).strong());
     ui.label(format!("{} <{}>", c.author, c.email));
-    ui.label(RichText::new(format!("{}  •  {}", git::ago(c.time, now), c.short())).weak());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{}  •", git::ago(c.time, now))).weak());
+        ui.label(RichText::new(c.short()).color(crate::theme::t().info)); // commit ids are blue
+    });
     ui.label(RichText::new("Click to see the commit").weak().small());
 }
 
@@ -822,7 +829,7 @@ impl App {
             let n_changes = self.git.panel_ranges.as_ref().map_or(0, |(_, r)| r.len());
             let at = super::diff_view::position(n_changes, self.git.panel_cur);
             if !at.is_empty() {
-                ui.label(RichText::new(at).small().color(DIM));
+                ui.label(RichText::new(at).small().color(dim()));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
@@ -911,7 +918,7 @@ impl App {
                         };
                         match row {
                             SideRow::Head(h) => {
-                                let c = if h.starts_with("@@") { info() } else { DIM };
+                                let c = if h.starts_with("@@") { info() } else { dim() };
                                 text(&p, rect.left() + 4.0, h, c);
                             }
                             SideRow::Pair { old, new, changed } => {
@@ -935,13 +942,13 @@ impl App {
                                                 Align2::RIGHT_TOP,
                                                 n.to_string(),
                                                 font.clone(),
-                                                DIM,
+                                                dim(),
                                             );
                                             text(&p, nx + 8.0, s, fg);
                                         }
                                         // the other side has lines here: hatch-like dim fill
                                         None => {
-                                            p.rect_filled(r, 0.0, DIM.gamma_multiply(0.12));
+                                            p.rect_filled(r, 0.0, dim().gamma_multiply(0.12));
                                         }
                                     }
                                 }
@@ -1143,7 +1150,7 @@ pub(super) fn paint_inline_blame(
         Align2::LEFT_TOP,
         commit_line(c, now),
         FontId::proportional(crate::theme::font_size() - 1.0),
-        DIM,
+        dim(),
     );
     let r = ui.interact(rect, ui.scope_id().with("inline-blame"), Sense::click());
     let clicked = r.clicked();
@@ -1197,14 +1204,14 @@ pub(super) fn blame_column(
             Align2::LEFT_TOP,
             who,
             font.clone(),
-            DIM,
+            dim(),
         );
         painter.text(
             Pos2::new(rect.right() - 10.0, y),
             Align2::RIGHT_TOP,
             when,
             font.clone(),
-            DIM,
+            dim(),
         );
     }
     let r = ui.interact(rect, ui.scope_id().with("blame-column"), Sense::click());

@@ -3996,12 +3996,9 @@ impl App {
             ui.add_space(18.0);
             let button = egui::Button::new(
                 RichText::new(format!("{}  Open project…", ic::FOLDER_OPEN))
-                    .size(14.0)
-                    .color(t.text),
+                    .size(14.0),
             )
-            .fill(t.raised)
-            .stroke(egui::Stroke::new(1.0, t.control)) // its edge stays when hovered
-            .min_size(egui::vec2(200.0, 34.0));
+            .min_size(egui::vec2(200.0, 34.0)); // the usual button: an edge at rest, a fill on hover
             if ui.add(button).clicked() {
                 open = rfd::FileDialog::new()
                     .set_title("Open an Android project folder")
