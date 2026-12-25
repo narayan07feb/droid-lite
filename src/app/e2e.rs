@@ -454,26 +454,28 @@ fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
 /// its reason, kept until dismissed, and is not started again.
 #[test]
 fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
-    let f = Fixture::new("lsp-exit");
-    let script = f.root.parent().unwrap().join("expired-lsp.sh");
-    std::fs::write(
-        &script,
-        // the reason on stdout, after a line on stderr: both streams are read to the end
-        "echo 'starting kotlin-server' >&2\nsleep 0.3\necho 'This build of kotlin-server has expired'\nexit 7\n",
-    )
-    .unwrap();
-    // SAFETY: tests run one at a time (SERIAL)
-    unsafe { std::env::set_var("DROID_LITE_LSP", format!("sh {}", script.display())) };
-    let mut h = f.harness();
-    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
-    wait(&mut h, "the exit is reported", |a| !a.notices.is_empty());
-    // SAFETY: as above
-    unsafe { std::env::remove_var("DROID_LITE_LSP") };
-    let lines: Vec<&str> = h.state().notices.iter().map(|(l, _)| l.as_str()).collect();
-    assert_eq!(lines, ["sh stopped (exit 7): This build of kotlin-server has expired"]);
-    assert!(h.state().lsp.is_none() && h.state().lsp_tried, "stopped, and not started again");
-    steps(&mut h, 3);
-    h.get_by_label("sh stopped (exit 7): This build of kotlin-server has expired");
+    // the reason on one stream, after a line on the other: a stream that is not read fails one turn
+    for (name, first, last) in [("lsp-exit-out", " >&2", ""), ("lsp-exit-err", "", " >&2")] {
+        let f = Fixture::new(name);
+        let script = f.root.parent().unwrap().join("expired-lsp.sh");
+        std::fs::write(
+            &script,
+            format!("echo 'starting kotlin-server'{first}\nsleep 0.3\necho 'This build of kotlin-server has expired'{last}\nexit 7\n"),
+        )
+        .unwrap();
+        // SAFETY: tests run one at a time (SERIAL)
+        unsafe { std::env::set_var("DROID_LITE_LSP", format!("sh {}", script.display())) };
+        let mut h = f.harness();
+        open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+        wait(&mut h, "the exit is reported", |a| !a.notices.is_empty());
+        // SAFETY: as above
+        unsafe { std::env::remove_var("DROID_LITE_LSP") };
+        let lines: Vec<&str> = h.state().notices.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(lines, ["sh stopped (exit 7): This build of kotlin-server has expired"]);
+        assert!(h.state().lsp.is_none() && h.state().lsp_tried, "stopped, and not started again");
+        steps(&mut h, 3);
+        h.get_by_label("sh stopped (exit 7): This build of kotlin-server has expired");
+    }
     assert_eq!(super::lsp_exit_line("kotlin-lsp", None, ""), "kotlin-lsp was stopped by a signal and gave no reason");
 }
 

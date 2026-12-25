@@ -159,7 +159,8 @@ enum Pending {
 pub struct Lsp {
     pub name: String,
     pub ready: bool,
-    child: Child,
+    /// Shared with the thread that watches for its end.
+    child: Arc<Mutex<Child>>,
     /// Messages for the server's stdin: a writer thread sends them, so a server slow to read
     /// never stops the window thread.
     out: Sender<Vec<u8>>,
@@ -263,10 +264,14 @@ impl Lsp {
         std::thread::spawn(move || {
             let mut r = BufReader::new(err);
             let mut line = Vec::new();
+            let mut rest = false; // the rest of a line longer than one read: its start is kept
             // 4 KiB at most per read: output without a line end cannot grow the buffer
             while r.by_ref().take(4096).read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                let text = String::from_utf8_lossy(&line); // not under the lock
-                at_end.0.lock().unwrap().add(&text);
+                if !rest {
+                    let text = String::from_utf8_lossy(&line); // not under the lock
+                    at_end.0.lock().unwrap().add(&text);
+                }
+                rest = !line.ends_with(b"\n");
                 line.clear();
             }
         });
@@ -301,12 +306,13 @@ impl Lsp {
             loop {
                 let mut len = 0usize;
                 loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    // bytes: a line that is not UTF-8 must not end the reader
+                    let mut line = Vec::new();
+                    if r.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
                         return;
                     }
-                    let raw = &line;
-                    let line = line.trim();
+                    let raw = String::from_utf8_lossy(&line);
+                    let line = raw.trim();
                     if line.is_empty() {
                         break;
                     }
@@ -314,7 +320,7 @@ impl Lsp {
                         len = v.trim().parse().unwrap_or(0);
                     } else if !line.starts_with("Content-Type:") {
                         // not the protocol: a message for people (untrimmed: a stack frame is known by its indent)
-                        plain.0.lock().unwrap().add(raw);
+                        plain.0.lock().unwrap().add(&raw);
                     }
                 }
                 let mut buf = vec![0; len];
@@ -329,6 +335,20 @@ impl Lsp {
                         return;
                     }
                     ctx.request_repaint();
+                }
+            }
+        });
+        // The end of the process is seen here, not at the end of its output: a child of the server
+        // can keep both pipes open. Ends with the Lsp (300 ms later at most).
+        let child = Arc::new(Mutex::new(child));
+        let (watch, wake) = (Arc::downgrade(&child), wake_poll.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let Some(child) = watch.upgrade() else { return };
+                if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                    wake.request_repaint(); // `poll` reports it
+                    return;
                 }
             }
         });
@@ -564,14 +584,10 @@ impl Lsp {
 
     /// The server ended by itself: reported once, when its last output is read (or 1 s later).
     fn ended_event(&mut self) -> Option<Event> {
-        let again = std::time::Duration::from_millis(200);
-        if self.ended.is_none() {
-            match self.child.try_wait() {
-                Ok(Some(status)) => self.ended = Some((status, std::time::Instant::now(), false)),
-                // stdout is at its end but the process is not gone yet: nothing else would ask again
-                _ if self.said.lock().unwrap().ended[1] => self.wake.request_repaint_after(again),
-                _ => {}
-            }
+        if self.ended.is_none()
+            && let Ok(Some(status)) = self.child.lock().unwrap().try_wait()
+        {
+            self.ended = Some((status, std::time::Instant::now(), false));
         }
         let (status, since, told) = self.ended.as_mut()?;
         let said = self.said.lock().unwrap();
@@ -580,7 +596,7 @@ impl Lsp {
         }
         // a child of the server (a Gradle daemon) can hold a stream open: wait 1 s at most
         if said.ended != [true; 2] && since.elapsed() < std::time::Duration::from_secs(1) {
-            self.wake.request_repaint_after(again);
+            self.wake.request_repaint_after(std::time::Duration::from_millis(200));
             return None;
         }
         *told = true;
@@ -695,8 +711,9 @@ impl Lsp {
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait(); // reap it, so no zombie process stays behind
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait(); // reap it, so no zombie process stays behind
         self.one_variant.lock().unwrap().take(); // the reader thread has it too
     }
 }
