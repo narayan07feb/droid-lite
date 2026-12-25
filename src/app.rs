@@ -3007,7 +3007,7 @@ impl App {
                             ui.label(
                                 RichText::new(keymap::text(self.keymap, action))
                                     .monospace()
-                                    .color(crate::theme::t().accent),
+                                    .color(crate::theme::t().weak),
                             );
                             ui.end_row();
                         }
@@ -3015,7 +3015,7 @@ impl App {
                         ui.label(
                             RichText::new("⌘-click")
                                 .monospace()
-                                .color(crate::theme::t().accent),
+                                .color(crate::theme::t().weak),
                         );
                         ui.end_row();
                     });
@@ -3706,7 +3706,8 @@ impl App {
                 (Action::ToggleRight, ic::CUBE, self.show_right),
             ] {
                 let open = open && !self.focus && self.project.is_some();
-                let text = RichText::new(icon).color(if open { theme::t().accent } else { weak });
+                // grey: an open panel only reads brighter (green is for Run, App and signals)
+                let text = RichText::new(icon).color(if open { theme::t().text } else { weak });
                 let tip = format!("{}  {}", action.label(), keymap::text(self.keymap, action));
                 if theme::button(ui, true, text).on_hover_text(tip).clicked() {
                     self.run(action, &ui.ctx().clone());
@@ -3996,9 +3997,9 @@ impl App {
             let button = egui::Button::new(
                 RichText::new(format!("{}  Open project…", ic::FOLDER_OPEN))
                     .size(14.0)
-                    .color(t.on_accent),
+                    .color(t.text),
             )
-            .fill(t.accent)
+            .fill(t.raised)
             .min_size(egui::vec2(200.0, 34.0));
             if ui.add(button).clicked() {
                 open = rfd::FileDialog::new()
@@ -4705,7 +4706,7 @@ impl App {
                             ui.painter().hline(
                                 r0.left()..=r1.left(),
                                 r0.bottom() - 1.0,
-                                egui::Stroke::new(1.5, crate::theme::t().accent),
+                                egui::Stroke::new(1.5, crate::theme::t().link),
                             );
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             hover_word = Some((
@@ -6228,7 +6229,7 @@ fn search_box(ui: &mut Ui, width: f32) -> egui::Response {
         rect,
         egui::CornerRadius::same(7),
         t.editor_bg,
-        egui::Stroke::new(1.0, t.raised.lerp_to_gamma(t.accent, hover * 0.6)),
+        egui::Stroke::new(1.0, t.raised.lerp_to_gamma(t.control, hover * 0.6)),
         egui::StrokeKind::Inside,
     );
     let font = FontId::proportional(13.0);
@@ -6473,7 +6474,7 @@ fn thin_bar(ui: &mut Ui, width: f32, fraction: Option<f32>, label: &str) {
             egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()))
         }
     };
-    p.rect_filled(fill, egui::CornerRadius::same(2), t.accent);
+    p.rect_filled(fill, egui::CornerRadius::same(2), t.info);
 }
 
 /// One UI tree row, in the UI font. A leaf leaves the room of the ▸ arrow empty, so it lines up with

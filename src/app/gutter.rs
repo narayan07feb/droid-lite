@@ -835,7 +835,7 @@ pub(super) fn paint_lenses<'a>(
                 ui.scope_id().with(("lens", lens.line, i, &item.tip)),
                 Sense::click(),
             );
-            let color = if r.hovered() { t.accent } else { t.weak };
+            let color = if r.hovered() { t.link } else { t.weak };
             ui.painter()
                 .galley_with_override_text_color(rect.min, g, color);
             if r.hovered() {
