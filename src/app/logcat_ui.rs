@@ -280,6 +280,8 @@ impl App {
 
     pub(super) fn logcat_panel(&mut self, ui: &mut Ui) {
         if matches!(self.logcat.adb, Some(None)) {
+            // the captures stay where they always are (they say themselves why they are off)
+            ui.horizontal(|ui| self.capture_controls(ui));
             crate::theme::centred(ui, |ui| {
                 ui.label(
                     "adb not found. Install Android SDK platform-tools (Android Studio's SDK Manager), \
