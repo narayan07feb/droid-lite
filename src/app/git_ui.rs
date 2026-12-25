@@ -522,9 +522,10 @@ impl App {
         let code_color = |c: char| match c {
             'A' => crate::highlight::ok(),
             'D' => error(),
-            'R' => Color32::from_rgb(0xA9, 0x7B, 0xFF),
+            // theme colours: the fixed blue and purple were under 3:1 in light
+            'R' => crate::theme::t().keyword,
             '?' => crate::theme::t().weak,
-            _ => Color32::from_rgb(0x58, 0x9D, 0xF6),
+            _ => crate::theme::t().info,
         };
         right_row(ui, |ui| {
             ui.checkbox(&mut self.git.show_column, "Blame column");
@@ -942,7 +943,8 @@ impl App {
                                                 Align2::RIGHT_TOP,
                                                 n.to_string(),
                                                 font.clone(),
-                                                dim(),
+                                                // weak, not the gutter grey: 4.5:1 also on a tinted row
+                                                crate::theme::t().weak,
                                             );
                                             text(&p, nx + 8.0, s, fg);
                                         }
