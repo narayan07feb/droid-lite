@@ -337,6 +337,10 @@ fn room_row(ui: &mut Ui, name: &str, state: &str, on: bool) -> egui::Response {
         let left = CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 };
         let (fg, weak) = if on {
             p.rect_filled(row, left, t.editor_bg);
+            // the accent line, like the active file tab: the grey room alone is about 1.3:1 on the
+            // grey rail in dark
+            let bar = egui::Rect::from_min_size(row.left_top() + egui::vec2(0.0, 8.0), egui::vec2(3.0, row.height() - 16.0));
+            p.rect_filled(bar, 1.5, t.accent);
             (t.text, t.weak)
         } else {
             if r.hovered() {
@@ -349,6 +353,10 @@ fn room_row(ui: &mut Ui, name: &str, state: &str, on: bool) -> egui::Response {
         let font = FontId::proportional(11.0);
         let state = theme::elide(ui, state, &font, WIDTH - INSET - PAD - 6.0);
         p.text(egui::pos2(x, row.top() + 24.0), Align2::LEFT_TOP, state, font, weak);
+        if r.has_focus() {
+            // keyboard focus (Tab): an outline, as egui's own widgets show
+            p.rect_stroke(row.shrink(1.0), left, egui::Stroke::new(1.5, t.control), egui::StrokeKind::Inside);
+        }
     }
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
