@@ -33,6 +33,48 @@ pub enum Event {
     /// The Gradle sync failed, so the server may know no module and answer with nothing.
     /// `limited`: no one-variant sync of this server has worked yet, so the limit may be the reason.
     SyncFailed { limited: bool },
+    /// The server process ended by itself. `reason`: its last plain line of output (for example
+    /// "This build of kotlin-server has expired"), empty when it printed none.
+    Exited { code: Option<i32>, reason: String },
+}
+
+/// What the server printed outside the protocol: the reason when it ends by itself.
+#[derive(Default)]
+struct Said {
+    /// The newest line, and the newest that is not part of a stack trace (those start with white
+    /// space): a long trace cannot push the exception line out.
+    last: String,
+    plain: String,
+    /// The readers of stderr (0) and stdout (1) that reached the end: nothing more comes from them.
+    ended: [bool; 2],
+}
+
+/// Marks a reader thread's end, however it returns, and wakes the window: `poll` reports the exit.
+struct AtEnd(Arc<Mutex<Said>>, egui::Context, usize);
+
+impl Drop for AtEnd {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().ended[self.2] = true;
+        self.1.request_repaint();
+    }
+}
+
+impl Said {
+    fn add(&mut self, line: &str) {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            return;
+        }
+        self.last = line.trim_start().chars().take(200).collect();
+        if !line.starts_with(char::is_whitespace) {
+            self.plain.clone_from(&self.last);
+        }
+    }
+
+    /// The last line that is not part of a stack trace; the last line when there is no other.
+    fn reason(&self) -> String {
+        if self.plain.is_empty() { self.last.clone() } else { self.plain.clone() }
+    }
 }
 
 /// Limits kotlin-lsp's Gradle sync to one build variant (what it does is written in the file).
@@ -118,7 +160,8 @@ enum Pending {
 pub struct Lsp {
     pub name: String,
     pub ready: bool,
-    child: Child,
+    /// Shared with the thread that watches for its end.
+    child: Arc<Mutex<Child>>,
     /// Messages for the server's stdin: a writer thread sends them, so a server slow to read
     /// never stops the window thread.
     out: Sender<Vec<u8>>,
@@ -142,6 +185,10 @@ pub struct Lsp {
     one_variant: Arc<Mutex<Option<Scripts>>>,
     /// A sync of this server worked.
     synced: bool,
+    said: Arc<Mutex<Said>>,
+    wake: egui::Context,
+    /// The process ended by itself, since when; `poll` has reported it (true).
+    ended: Option<(std::process::ExitStatus, std::time::Instant, bool)>,
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -206,9 +253,31 @@ impl Lsp {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()?;
+        // read to the end always: a full pipe would stop the server. Kept: its last lines.
+        // A child of the server that keeps stderr open (a Gradle daemon) keeps this thread until
+        // that child ends, also after the Lsp is dropped.
+        let said = Arc::new(Mutex::new(Said::default()));
+        let err = child.stderr.take()?;
+        let at_end = AtEnd(said.clone(), ctx.clone(), 0);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(err);
+            let mut line = Vec::new();
+            let mut rest = false; // the rest of a line longer than one read: its start is kept
+            // 4 KiB at most per read: output without a line end cannot grow the buffer
+            while r.by_ref().take(4096).read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                if !rest {
+                    let text = String::from_utf8_lossy(&line); // not under the lock
+                    at_end.0.lock().unwrap().add(&text);
+                }
+                rest = !line.ends_with(b"\n");
+                line.clear();
+            }
+        });
+        let plain = AtEnd(said.clone(), ctx.clone(), 1);
+        let wake_poll = ctx.clone();
         let one_variant = Arc::new(Mutex::new(scripts));
         let scripts = one_variant.clone();
         let mut stdin = child.stdin.take()?;
@@ -235,19 +304,28 @@ impl Lsp {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
+            let mut rest = false; // as for stderr: 4 KiB at most per read, a longer line keeps its start
             loop {
                 let mut len = 0usize;
                 loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    // bytes: a line that is not UTF-8 must not end the reader
+                    let mut line = Vec::new();
+                    if r.by_ref().take(4096).read_until(b'\n', &mut line).unwrap_or(0) == 0 {
                         return;
                     }
-                    let line = line.trim();
+                    if std::mem::replace(&mut rest, !line.ends_with(b"\n")) {
+                        continue;
+                    }
+                    let raw = String::from_utf8_lossy(&line);
+                    let line = raw.trim();
                     if line.is_empty() {
                         break;
                     }
                     if let Some(v) = line.strip_prefix("Content-Length:") {
                         len = v.trim().parse().unwrap_or(0);
+                    } else if !line.starts_with("Content-Type:") {
+                        // not the protocol: a message for people (untrimmed: a stack frame is known by its indent)
+                        plain.0.lock().unwrap().add(&raw);
                     }
                 }
                 let mut buf = vec![0; len];
@@ -262,6 +340,20 @@ impl Lsp {
                         return;
                     }
                     ctx.request_repaint();
+                }
+            }
+        });
+        // The end of the process is seen here, not at the end of its output: a child of the server
+        // can keep both pipes open. Ends with the Lsp (300 ms later at most).
+        let child = Arc::new(Mutex::new(child));
+        let (watch, wake) = (Arc::downgrade(&child), wake_poll.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let Some(child) = watch.upgrade() else { return };
+                if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                    wake.request_repaint(); // `poll` reports it
+                    return;
                 }
             }
         });
@@ -286,6 +378,9 @@ impl Lsp {
             sent: HashMap::new(),
             one_variant,
             synced: false,
+            said,
+            wake: wake_poll,
+            ended: None,
         };
         let params = json!({
             "processId": std::process::id(),
@@ -492,7 +587,30 @@ impl Lsp {
         );
     }
 
+    /// The server ended by itself: reported once, when its last output is read (or 1 s later).
+    fn ended_event(&mut self) -> Option<Event> {
+        if self.ended.is_none()
+            && let Ok(Some(status)) = self.child.lock().unwrap().try_wait()
+        {
+            self.ended = Some((status, std::time::Instant::now(), false));
+        }
+        let (status, since, told) = self.ended.as_mut()?;
+        let said = self.said.lock().unwrap();
+        if *told {
+            return None;
+        }
+        // a child of the server (a Gradle daemon) can hold a stream open: wait 1 s at most
+        if said.ended != [true; 2] && since.elapsed() < std::time::Duration::from_secs(1) {
+            self.wake.request_repaint_after(std::time::Duration::from_millis(200));
+            return None;
+        }
+        *told = true;
+        Some(Event::Exited { code: status.code(), reason: said.reason() })
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
+        // asked before the answers are taken: all that the ended reader sent is in `rx` by now
+        let ended = self.ended_event();
         if !self.busy() {
             for (p, t) in std::mem::take(&mut self.held) {
                 self.did_change(&p, &t);
@@ -591,14 +709,16 @@ impl Lsp {
                 self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
             }
         }
+        out.extend(ended); // last: the answers before it still count
         out
     }
 }
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait(); // reap it, so no zombie process stays behind
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait(); // reap it, so no zombie process stays behind
         self.one_variant.lock().unwrap().take(); // the reader thread has it too
     }
 }
@@ -700,6 +820,33 @@ pub fn offset(text: &str, line: u32, col: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_of_an_exit_is_the_last_line_that_is_not_a_stack_trace() {
+        let mut said = Said::default();
+        assert_eq!(said.reason(), "", "nothing printed");
+        said.add("starting\n");
+        said.add("  \n");
+        said.add("Exception in thread \"main\" java.lang.IllegalStateException: This build of kotlin-server has expired\n");
+        said.add("\tat com.jetbrains.ls.Main.main(Main.kt:12)\n");
+        said.add("\tat java.base/java.lang.Thread.run(Thread.java:1583)\n");
+        assert_eq!(
+            said.reason(),
+            "Exception in thread \"main\" java.lang.IllegalStateException: This build of kotlin-server has expired"
+        );
+        // a trace of any length does not push the exception line out
+        for i in 0..30 {
+            said.add(&format!("\tat a.b.C.d(C.kt:{i})"));
+        }
+        assert!(said.reason().ends_with("has expired"));
+        // a line is cut at 200 characters
+        said.add(&format!("line 29 {}", "x".repeat(300)));
+        assert!(said.reason().starts_with("line 29 ") && said.reason().chars().count() == 200);
+        // a trace alone still gives a line
+        let mut trace = Said::default();
+        trace.add("\tat a.b.C.d(C.kt:1)");
+        assert_eq!(trace.reason(), "at a.b.C.d(C.kt:1)");
+    }
 
     #[test]
     fn reads_both_workspace_edit_forms() {
