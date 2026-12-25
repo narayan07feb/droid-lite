@@ -579,7 +579,7 @@ impl App {
 
     /// The build variant picker, next to the device picker. ▶ App installs this variant, and
     /// unit tests run for it.
-    pub(super) fn variant_combo(&mut self, ui: &mut Ui) {
+    pub(super) fn variant_combo(&mut self, ui: &mut Ui, width: f32) {
         // In the Merged Manifest view the picker lists the selected module's own variants.
         let merged = self.merged_manifest_selected();
         let list = if merged {
@@ -595,9 +595,10 @@ impl App {
         } else {
             self.variant.clone()
         };
+        let font = egui::TextStyle::Button.resolve(ui.style());
         let r = egui::ComboBox::from_id_salt("build_variant")
-            .selected_text(shown.clone())
-            .width(110.0)
+            .selected_text(crate::theme::elide(ui, &shown, &font, width - 30.0)) // width is a minimum
+            .width(width)
             .show_ui(ui, |ui| {
                 for v in list.clone() {
                     if ui.selectable_label(shown == v, &v).clicked() {

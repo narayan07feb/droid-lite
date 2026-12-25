@@ -19,6 +19,7 @@ mod logcat_ui;
 mod manifest_ui;
 mod perf;
 mod prs_ui;
+mod rail;
 mod refactor_ui;
 mod run_ui;
 mod saver;
@@ -704,6 +705,8 @@ pub struct App {
     gradle: Option<gradle::Run>,
     gradle_task: String,
     console: Vec<String>,
+    /// The last Gradle run's end (its exit code, None when stopped); None before any (the Build room).
+    build_done: Option<Option<i32>>,
     found: Vec<FoundLine>,
     /// Goes up each time `found` is replaced or added to (the Find panel's rows follow it).
     found_gen: u64,
@@ -901,6 +904,7 @@ impl App {
             gradle: None,
             gradle_task: "assembleDebug".into(),
             console: Vec::new(),
+            build_done: None,
             found: Vec::new(),
             found_gen: 0,
             find_shown: Default::default(),
@@ -1071,6 +1075,9 @@ impl App {
         self.found.clear();
         self.found_gen += 1;
         self.console.clear();
+        self.build_done = None;
+        self.build_problems.clear(); // the old project's compiler errors are not this one's
+        self.variants.clear(); // read again for the new project
         self.git = Default::default();
         self.prs.reset(); // a list or a checkout reply of the old project never shows here
         self.stability.clear();
@@ -1852,9 +1859,10 @@ impl App {
         if defs.iter().any(|d| d.path == path && d.offset == at)
             && let Some(ctx) = self.ctx.clone()
         {
-            let bottom = self.bottom;
+            let (bottom, shown, focus) = (self.bottom, self.show_bottom, self.focus);
             self.find_references(&ctx);
-            self.bottom = bottom; // the dropdown shows them; the Find panel stays one click away
+            // the dropdown shows them; the Find panel stays one click away
+            (self.bottom, self.show_bottom, self.focus) = (bottom, shown, focus);
             self.usages_popup = Some(UsagesPopup {
                 word,
                 pos: self.caret_pos.unwrap_or(egui::pos2(200.0, 200.0)),
@@ -1913,7 +1921,7 @@ impl App {
             return;
         }
         self.found_title = format!("References to `{word}`");
-        self.bottom = Bottom::Find;
+        self.open_bottom(Bottom::Find);
         self.lsp_found = None;
         // The project search always runs: kotlin-lsp answers empty or with one file while it
         // still imports a big Gradle project. Its answer is merged in when it comes.
@@ -2068,7 +2076,7 @@ impl App {
                 c.request_repaint();
             });
         self.find_rx = Some(rx);
-        self.bottom = Bottom::Find;
+        self.open_bottom(Bottom::Find);
     }
 
     /// Find references of a library member: the calls the worker reads as the same member, kept
@@ -2110,7 +2118,7 @@ impl App {
         });
         self.find_rx = Some(rx);
         self.lib_usages_note = Some((call, Instant::now(), note_rx));
-        self.bottom = Bottom::Find;
+        self.open_bottom(Bottom::Find);
     }
 
     /// Searches every project file (open tabs use their unsaved text) in the background.
@@ -2215,7 +2223,7 @@ impl App {
             c.request_repaint();
         });
         self.find_rx = Some(rx);
-        self.bottom = Bottom::Find;
+        self.open_bottom(Bottom::Find);
     }
 
     /// Adds kotlin-lsp references the project search missed (each place once, in file order).
@@ -2323,12 +2331,13 @@ impl App {
         self.run_gradle_on(task, None, ctx);
     }
 
-    /// Runs a Gradle task; `serial` makes install tasks target that device.
-    fn run_gradle_on(&mut self, task: String, serial: Option<&str>, ctx: &egui::Context) {
+    /// Runs a Gradle task; `serial` makes install tasks target that device. False when it did not
+    /// start (the reason is in the Build tab, and in a toast when that tab is not on screen).
+    fn run_gradle_on(&mut self, task: String, serial: Option<&str>, ctx: &egui::Context) -> bool {
         if self.refuse_during_checkout() {
-            return;
+            return false;
         }
-        let Some(p) = &self.project else { return };
+        let Some(p) = &self.project else { return false };
         if let Some(r) = self.gradle.as_mut() {
             r.stop();
         }
@@ -2339,9 +2348,19 @@ impl App {
                 self.gradle = Some(r);
                 self.gradle_started = Some((task.clone(), Instant::now()));
             }
-            Err(e) => self.console.push(format!("Could not start Gradle: {e}")),
+            Err(e) => {
+                self.console.push(format!("Could not start Gradle: {e}"));
+                self.gradle = None; // a run stopped above must not end as "Stopped" over this
+                self.run.pending = None; // nor start its app: no install will end
+                self.status = format!("Could not start Gradle: {e}"); // not "Installing…"
+                self.build_done = Some(Some(-1)); // could not start: the Build room says Failed
+                self.bottom = Bottom::Build;
+                self.toast(format!("Could not start Gradle: {e}"), false, Bottom::Build);
+                return false;
+            }
         }
         self.bottom = Bottom::Build;
+        true
     }
 
     // ---------- per-frame background work ----------
@@ -2408,6 +2427,7 @@ impl App {
                     })
                 ));
                 self.gradle = None;
+                self.build_done = Some(code);
                 let since = self
                     .gradle_started
                     .as_ref()
@@ -2593,7 +2613,8 @@ impl App {
     }
 
     fn panels_hidden(&self) -> bool {
-        self.focus || (self.project.is_none() && self.indexing.is_none())
+        // also while a project opens: only the rail and the opening view (B2-9)
+        self.focus || self.project.is_none()
     }
 
     /// The Next / Previous change shortcuts as text (made once per keymap, not every frame).
@@ -3508,191 +3529,55 @@ impl App {
 
     // ---------- panels ----------
 
-    /// Three groups, like Android Studio's new UI: project and navigation on the left, search in
-    /// the middle, Gradle task and device runs on the right.
-    /// The toolbar: project, branch, back/forward and the menus on the left, the search box in the
-    /// middle, the Gradle task and the run group on the right. Nothing ever overlaps: the widths of
-    /// the last frame decide what fits. When the window is narrow, first the branch name is
-    /// shortened (…, full name on hover), then the search box, then Refactor and Help move into a
-    /// "»" menu, then the search box goes (⌘O still opens it).
-    fn top_bar(&mut self, ui: &mut Ui) {
-        const GAP: f32 = 4.0;
-        const NAV_W: f32 = 2.0 * 26.0 + GAP + 6.0;
-        const MORE_W: f32 = 30.0;
-        const SEARCH_MIN: f32 = 150.0;
-        const SEARCH_MAX: f32 = 260.0;
-        const BRANCH_MIN: f32 = 60.0;
-        let bar = ui.available_rect_before_wrap();
-        let id = |k: &str| egui::Id::unique(("top_bar_width", k));
-        let last = |ui: &Ui, k: &str, default: f32| ui.data(|d| d.get_temp(id(k))).unwrap_or(default);
-        let right_w = last(ui, "right", 560.0);
-        let menus_w = last(ui, "menus", 120.0);
-        let free = bar.width() - right_w - 16.0;
-        let name = self
-            .project
-            .as_ref()
-            .map_or("Open project…".to_string(), |p| p.name.clone());
+    /// The head of the Build tab: the Gradle task to run, and Run task (Stop while one runs).
+    fn build_controls(&mut self, ui: &mut Ui) {
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let project = theme::elide(ui, &name, &font, 180.0);
-        let project_w = theme::text_width(ui, &format!("{}  {project}  ▾", ic::FOLDER_OPEN), &font) + 16.0;
-        let base = project_w + NAV_W + 4.0 * GAP;
-        let menus_fit = free - base - menus_w - SEARCH_MIN - BRANCH_MIN >= 0.0;
-        let menus_used = if menus_fit { menus_w } else { MORE_W };
-        let room = free - base - menus_used - 2.0 * GAP;
-        // the branch keeps up to 200 pt of its name before the search box gives up its own room
-        let branch_want = self.branch.as_deref().map_or(0.0, |b| {
-            (theme::text_width(ui, &format!("{}  {b}", ic::GIT_BRANCH), &font) + 16.0).min(200.0)
-        });
-        let search_w = if room - BRANCH_MIN >= SEARCH_MIN {
-            (room - branch_want).clamp(SEARCH_MIN, SEARCH_MAX)
-        } else {
-            0.0
-        };
-        let branch_max = room - search_w - 8.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            ui.menu_button(
-                RichText::new(format!("{}  {project}  ▾", ic::FOLDER_OPEN)).strong(),
-                |ui| {
-                    if ui.button("Translations…").clicked() {
-                        ui.close();
-                        self.translations.open = true;
+        let combo_w = 170.0;
+        let task = theme::elide(ui, &self.gradle_task, &font, combo_w - 40.0);
+        let r = egui::ComboBox::from_id_salt("gradle_task")
+            .selected_text(format!("{}  {task}", ic::WRENCH))
+            .width(combo_w)
+            .show_ui(ui, |ui| {
+                for t in [
+                    "assembleDebug",
+                    "installDebug",
+                    "testDebugUnitTest",
+                    "lint",
+                    "detekt",
+                    "clean",
+                    "stabilityDump",
+                ] {
+                    if ui.selectable_label(self.gradle_task == t, t).clicked() {
+                        self.gradle_task = t.into();
                     }
-                    if ui.button("Open project…").clicked() {
-                        ui.close();
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Open an Android project folder")
-                            .pick_folder()
-                        {
-                            self.open_project(&dir, &ui.ctx().clone());
-                        }
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new("New window…")
-                                .shortcut_text(keymap::text(self.keymap, Action::NewWindow)),
-                        )
-                        .clicked()
-                    {
-                        ui.close();
-                        self.new_window();
-                    }
-                },
-            )
-            .response
-            .on_hover_text(format!("{name}\nOpen a project, or a second one in a new window"));
-            if let Some(b) = self.branch.clone() {
-                let shown = if branch_max >= BRANCH_MIN {
-                    let text = theme::elide(ui, &b, &font, branch_max - 30.0);
-                    format!("{}  {text}", ic::GIT_BRANCH)
-                } else {
-                    ic::GIT_BRANCH.to_string()
-                };
-                if theme::button(ui, true, shown)
-                    .on_hover_text(format!("{b}\nShow this branch's changes"))
-                    .clicked()
-                {
-                    self.right = Right::Changes;
-                    self.show_right = true;
-                    self.focus = false;
                 }
-            }
-            ui.add_space(6.0);
-            if theme::button(ui, !self.history.is_empty(), ic::ARROW_LEFT)
-                .on_hover_text("Back  ⌘[")
-                .clicked()
-            {
-                self.back();
-            }
-            if theme::button(ui, !self.forward.is_empty(), ic::ARROW_RIGHT)
-                .on_hover_text("Forward  ⌘]")
-                .clicked()
-            {
-                self.fwd();
-            }
-            if menus_fit {
-                let x = ui.cursor().left();
-                self.refactor_menu(ui);
-                self.help_menu(ui);
-                let w = ui.cursor().left() - x;
-                ui.data_mut(|d| d.insert_temp(id("menus"), w));
-            } else {
-                ui.menu_button("»", |ui| {
-                    self.refactor_menu(ui);
-                    self.help_menu(ui);
-                })
-                .response
-                .on_hover_text("Refactor and Help (the window is too narrow to show them)");
-            }
-            if search_w > 0.0 {
-                // in the middle of the window when there is room, else right after the menus
-                let left = (bar.center().x - search_w / 2.0).min(bar.right() - right_w - 16.0 - search_w);
-                ui.add_space((left - ui.cursor().left()).max(8.0));
-                if search_box(ui, search_w)
-                    .on_hover_text("Go to class  ⌘O\nGo to file  ⇧⌘O\nSearch everywhere  ⇧⇧")
-                    .clicked()
-                {
-                    self.search = Some(Search::new(SearchKind::Everywhere));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let combo_w = if bar.width() < 1500.0 { 120.0 } else { 170.0 };
-                self.run_controls(ui, combo_w);
-                ui.add_space(6.0);
-                if self.gradle.is_some() {
-                    if theme::button(
-                        ui,
-                        true,
-                        RichText::new(format!("{}  Stop", ic::STOP)).color(error()),
-                    )
-                    .clicked()
-                        && let Some(r) = self.gradle.as_mut()
-                    {
-                        r.stop();
-                    }
-                    ui.spinner();
-                } else if theme::button(
-                    ui,
-                    self.project.is_some(),
-                    RichText::new(format!("{}  Run task", ic::PLAY)).color(highlight::ok()),
-                )
-                .on_hover_text("Run the Gradle task")
-                .clicked()
-                {
-                    let t = self.gradle_task.clone();
-                    self.run_gradle(t, &ui.ctx().clone());
-                }
-                let task = theme::elide(ui, &self.gradle_task, &font, combo_w - 40.0);
-                let r = egui::ComboBox::from_id_salt("gradle_task")
-                    .selected_text(format!("{}  {task}", ic::WRENCH))
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        for t in [
-                            "assembleDebug",
-                            "installDebug",
-                            "testDebugUnitTest",
-                            "lint",
-                            "detekt",
-                            "clean",
-                            "stabilityDump",
-                        ] {
-                            if ui.selectable_label(self.gradle_task == t, t).clicked() {
-                                self.gradle_task = t.into();
-                            }
-                        }
-                        ui.separator();
-                        ui.add(
-                            TextEdit::singleline(&mut self.gradle_task)
-                                .desired_width(180.0)
-                                .hint_text("Any Gradle task"),
-                        );
-                    });
-                run_ui::name_combo(&r.response, "Gradle task");
-                let used = ui.min_rect().width();
-                ui.data_mut(|d| d.insert_temp(id("right"), used));
+                ui.separator();
+                ui.add(
+                    TextEdit::singleline(&mut self.gradle_task)
+                        .desired_width(180.0)
+                        .hint_text("Any Gradle task"),
+                );
             });
-        });
+        run_ui::name_combo(&r.response, "Gradle task");
+        if self.gradle.is_some() {
+            if theme::button(ui, true, RichText::new(format!("{}  Stop", ic::STOP)).color(error()))
+                .clicked()
+                && let Some(r) = self.gradle.as_mut()
+            {
+                r.stop();
+            }
+            ui.spinner();
+        } else if theme::button(
+            ui,
+            self.project.is_some(),
+            RichText::new(format!("{}  Run task", ic::PLAY)).color(highlight::ok()),
+        )
+        .on_hover_text("Run the Gradle task")
+        .clicked()
+        {
+            let t = self.gradle_task.clone();
+            self.run_gradle(t, &ui.ctx().clone());
+        }
     }
 
     /// Indexing and messages on the left; symbols, the language server and the cursor on the right.
@@ -4108,6 +3993,70 @@ impl App {
             self.opening_view(ui);
             return;
         }
+        let mut close = None;
+        let mut select = None;
+        // back and forward, the open files, then Refactor (the old toolbar's, where B2-1 has them)
+        ui.horizontal(|ui| {
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            // in a short row the tabs keep the room; ⌘[ and ⌘] still go back and forward
+            let nav = ui.available_width() >= 320.0;
+            if nav && theme::button(ui, !self.history.is_empty(), ic::ARROW_LEFT)
+                .on_hover_text("Back  ⌘[")
+                .clicked()
+            {
+                self.back();
+            }
+            if nav && theme::button(ui, !self.forward.is_empty(), ic::ARROW_RIGHT)
+                .on_hover_text("Forward  ⌘]")
+                .clicked()
+            {
+                self.fwd();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.refactor_menu(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("tabs")
+                        .min_scrolled_width(0.0) // a very short row: no overlap with Refactor
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                // a tab that became active is scrolled into view once, again when
+                                // its Merged Manifest button comes (a worker decides it later)
+                                let shown_id = ui.scope_id().with("tab_in_view");
+                                let shown: Option<(PathBuf, bool)> = ui.data(|d| d.get_temp(shown_id));
+                                for (i, t) in self.tabs.iter().enumerate() {
+                                    let start = ui.cursor().min;
+                                    let merged = i == self.active && self.merged_manifest_selected();
+                                    let (clicked, closed) = tab_widget(ui, t, i == self.active && !merged);
+                                    if clicked {
+                                        select = Some((i, None));
+                                    }
+                                    let has_merged = i == self.active && !t.readonly && self.manifest_tab_available(&t.path);
+                                    if has_merged && ui.selectable_label(merged, "Merged Manifest").clicked() {
+                                        select = Some((i, Some(t.path.clone())));
+                                    }
+                                    if closed {
+                                        close = Some(i);
+                                    }
+                                    if i == self.active {
+                                        let rect = egui::Rect::from_min_max(start, ui.min_rect().right_bottom());
+                                        let key = (t.path.clone(), has_merged);
+                                        if shown.as_ref() != Some(&key) {
+                                            ui.scroll_to_rect_animation(
+                                                rect,
+                                                None,
+                                                egui::style::ScrollAnimation::none(),
+                                            );
+                                            ui.data_mut(|d| d.insert_temp(shown_id, key));
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                });
+            });
+        });
         if self.tabs.is_empty() {
             ui.centered_and_justified(|ui| {
                 let km = self.keymap;
@@ -4128,30 +4077,6 @@ impl App {
             });
             return;
         }
-        let mut close = None;
-        let mut select = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("tabs")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (i, t) in self.tabs.iter().enumerate() {
-                        let merged = i == self.active && self.merged_manifest_selected();
-                        let (clicked, closed) = tab_widget(ui, t, i == self.active && !merged);
-                        if clicked {
-                            select = Some((i, None));
-                        }
-                        if i == self.active && !t.readonly && self.manifest_tab_available(&t.path)
-                            && ui.selectable_label(merged, "Merged Manifest").clicked()
-                        {
-                            select = Some((i, Some(t.path.clone())));
-                        }
-                        if closed {
-                            close = Some(i);
-                        }
-                    }
-                });
-            });
         if let Some(i) = close {
             self.close_tab(i);
             return;
@@ -5111,7 +5036,7 @@ impl App {
             self.usages_popup = None;
         }
         if to_panel {
-            self.bottom = Bottom::Find;
+            self.open_bottom(Bottom::Find);
         }
         if let Some((f, o)) = chosen {
             self.open_file(&f, Some(o));
@@ -5503,11 +5428,7 @@ impl App {
 
     fn bottom_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let problems = self
-                .tabs
-                .get(self.active)
-                .map_or(0, |t| t.lints.len() + t.diagnostics.len())
-                + self.build_problems.values().map(Vec::len).sum::<usize>();
+            let problems = self.problem_count();
             let labels = [
                 (
                     Bottom::Problems,
@@ -5543,14 +5464,20 @@ impl App {
                 }
             }
             tabs.finish(ui);
-            if self.bottom == Bottom::Build
-                && ui.small_button("Reload stability").clicked()
-                && let Some(p) = self.project.take()
-            {
-                self.reload_stability(&p, &ui.ctx().clone());
-                self.project = Some(p);
-            }
         });
+        // the old toolbar's Gradle task, on its own row in the Build tab (beside the tabs it would
+        // be cut off in a narrow window); the device captures are in Logcat's own row
+        if self.bottom == Bottom::Build {
+            ui.horizontal_wrapped(|ui| {
+                self.build_controls(ui);
+                if ui.small_button("Reload stability").clicked()
+                    && let Some(p) = self.project.take()
+                {
+                    self.reload_stability(&p, &ui.ctx().clone());
+                    self.project = Some(p);
+                }
+            });
+        }
         ui.separator();
         let mut open: Option<(PathBuf, usize)> = None;
         // `show_rows` adds the item spacing itself; every row is drawn exactly this high
@@ -5858,7 +5785,7 @@ impl eframe::App for App {
                         .is_some_and(|(_, at)| *at >= started)
                         && let Some(ctx) = self.ctx.clone()
                     {
-                        self.search_lib_usages(call, &ctx);
+                        self.search_again(|a| a.search_lib_usages(call, &ctx));
                     } else {
                         if let Some(t) = self.tabs.get(self.active) {
                             self.fetches.usages_again = Some((call.clone(), key, t.path.clone()));
@@ -5873,7 +5800,7 @@ impl eframe::App for App {
                     // not a library class after all: the project's declarations of the name
                     if let Some(ctx) = self.ctx.clone() {
                         self.found_title = format!("References to `{}`", call.member);
-                        self.search_project(call.member.clone(), true, None, &ctx);
+                        self.search_again(|a| a.search_project(call.member.clone(), true, None, &ctx));
                     }
                 }
                 libsrc_ui::UsagesState::NoSource => {
@@ -5900,17 +5827,19 @@ impl eframe::App for App {
         {
             self.open_project(&dropped, &ctx);
         }
-        watch.stage("toolbar", || {
-            egui::Panel::top("top")
+        // the rail has the window's full height, also in focus mode (the old toolbar stayed too):
+        // App, the device and the rooms are one click away; a room click leaves focus mode
+        watch.stage("rail", || {
+            egui::Panel::left("rail")
+                .exact_size(rail::WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
                 .frame(
-                    egui::Frame::side_top_panel(ui.style())
-                        .inner_margin(egui::Margin::symmetric(10, 6)),
+                    egui::Frame::NONE
+                        .fill(theme::t().rail)
+                        .inner_margin(egui::Margin::symmetric(0, 10)),
                 )
-                .show(ui, |ui| {
-                    // the toolbar stays flat: control borders are for panels and dialogs
-                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    self.top_bar(ui)
-                })
+                .show(ui, |ui| self.rail(ui))
         });
         // focus mode, and the welcome screen before a project opens, show no side panels
         let hidden = self.panels_hidden();
@@ -5997,9 +5926,14 @@ impl eframe::App for App {
         watch.stage("diff panel", || {
             // docked beside the editor, like Android Studio's diff (it was a floating window)
             if self.has_diff() && !hidden {
+                // the editor keeps 360 pt beside it: with the rail and both side panels a 620 pt diff
+                // left it about 80 pt
+                let room = ui.available_width();
+                let max = if room >= 600.0 { room - 360.0 } else { room * 0.5 }; // short: half each
                 egui::Panel::right("diff")
                     .resizable(true)
-                    .default_size(620.0)
+                    .default_size(620.0_f32.min(max))
+                    .size_range(max.min(120.0)..=max)
                     .show(ui, |ui| self.diff_panel(ui));
             }
         });
@@ -6216,42 +6150,6 @@ fn scope_heads(lines: &[&str], at: usize) -> Vec<usize> {
     heads
 }
 
-
-/// The toolbar's search field: looks like a text box, opens Search everywhere when clicked.
-fn search_box(ui: &mut Ui, width: f32) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search"));
-    let t = theme::t();
-    let hover = theme::ease(ui.ctx(), r.id.with("hover"), r.hovered() as u8 as f32, 0.12);
-    let p = ui.painter();
-    p.rect(
-        rect,
-        egui::CornerRadius::same(7),
-        t.editor_bg,
-        egui::Stroke::new(1.0, t.raised.lerp_to_gamma(t.control, hover)), // 3:1 when hovered
-        egui::StrokeKind::Inside,
-    );
-    let font = FontId::proportional(13.0);
-    let mid = rect.left_center() + egui::vec2(10.0, 0.0);
-    p.text(
-        mid,
-        Align2::LEFT_CENTER,
-        format!("{}  Search", ic::MAGNIFYING_GLASS),
-        font.clone(),
-        t.weak,
-    );
-    p.text(
-        rect.right_center() - egui::vec2(10.0, 0.0),
-        Align2::RIGHT_CENTER,
-        "⇧⇧",
-        font,
-        t.gutter,
-    );
-    if r.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    r
-}
 
 /// Paints the numbers of the visible rows only, right-aligned; the cursor's line is brighter.
 fn paint_line_numbers(

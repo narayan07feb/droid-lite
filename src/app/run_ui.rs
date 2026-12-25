@@ -1,4 +1,4 @@
-//! Run on a device: the toolbar's device picker and ▶ App button, and ▶ next to each `@Preview`.
+//! Run on a device: the rail's build variant, device picker and ▶ App button, and ▶ next to each `@Preview`.
 //! Gradle installs the debug build on the picked device, then adb starts the app or the preview
 //! and the Logcat tab shows the app's lines.
 
@@ -63,7 +63,9 @@ impl App {
             return;
         };
         let task = crate::android_kit::install_task(&module.name, &self.variant);
-        self.run_gradle_on(task, Some(&serial), ctx);
+        if !self.run_gradle_on(task, Some(&serial), ctx) {
+            return; // nothing installs: no "Installing…" and nothing to start afterwards
+        }
         self.status = format!("Installing on {serial}…");
         self.run.pending = Some(Pending {
             serial,
@@ -113,6 +115,7 @@ impl App {
             }
             Err(e) => {
                 self.console.push(format!("Could not start: {e}"));
+                self.toast(format!("Could not start: {e}"), false, Bottom::Build); // the app or a link
                 self.status = e;
                 self.bottom = Bottom::Build;
             }
@@ -121,18 +124,11 @@ impl App {
 
     /// The device picker and ▶ App, in the toolbar (right to left).
     /// The run group, right to left: App, device, build variant, capture. `combo_w`: picker width.
-    pub(super) fn run_controls(&mut self, ui: &mut Ui, combo_w: f32) {
-        let busy = self.gradle.is_some() || self.run.launching.is_some();
-        if crate::theme::button(
-            ui,
-            self.project.is_some() && !busy,
-            RichText::new(format!("{}  App", ic::PLAY)).color(crate::highlight::ok()),
-        )
-        .on_hover_text("Install the app (the picked build variant) on the device and start it")
-        .clicked()
-        {
-            self.run_on_device(Launch::App, &ui.ctx().clone());
-        }
+    /// At the bottom of the rail, one under the other, each `width` wide: the build variant, the
+    /// device and the App button.
+    pub(super) fn run_controls(&mut self, ui: &mut Ui, width: f32) {
+        let combo_w = width;
+        self.variant_combo(ui, width);
         let current = self
             .logcat
             .device
@@ -185,8 +181,20 @@ impl App {
             self.avds = a;
             self.avds_rx = None;
         }
-        self.variant_combo(ui);
-        self.capture_controls(ui);
+        ui.add_space(6.0);
+        let t = crate::theme::t();
+        let busy = self.gradle.is_some() || self.run.launching.is_some();
+        let app = egui::Button::new(RichText::new(format!("{}  App", ic::PLAY)).color(t.on_btn))
+            .fill(t.btn)
+            .corner_radius(6)
+            .min_size(egui::vec2(width, 32.0));
+        if ui
+            .add_enabled(self.project.is_some() && !busy, app)
+            .on_hover_text("Install the app (the picked build variant) on the device and start it")
+            .clicked()
+        {
+            self.run_on_device(Launch::App, &ui.ctx().clone());
+        }
     }
 }
 

@@ -247,7 +247,7 @@ impl App {
                 if self.tabs.get(self.active).is_some_and(|t| t.path == path)
                     && let Some(ctx) = self.ctx.clone()
                 {
-                    self.search_lib_usages(call, &ctx);
+                    self.search_again(|a| a.search_lib_usages(call, &ctx));
                 }
             }
             other => self.fetches.usages_again = other,

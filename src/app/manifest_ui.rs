@@ -1230,6 +1230,9 @@ mod tests {
             h.step();
             std::thread::sleep(Duration::from_millis(10));
         }
+        // the tab row scrolls a button that just came into view one frame later (it can be past
+        // the row's end beside the rail)
+        h.step();
         h.get_by_label("Merged Manifest").click();
         wait_loaded(h);
     }
