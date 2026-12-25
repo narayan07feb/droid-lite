@@ -185,9 +185,10 @@ impl App {
     /// The rail. Before a project is open it holds only the project menu.
     pub(super) fn rail(&mut self, ui: &mut Ui) {
         let t = theme::t();
-        // egui's own widgets on the green rail: light text, no edges, the rail's hover
+        // egui's own widgets on the grey rail: light text, no edges, the rail's hover
         let v = ui.visuals_mut();
         v.override_text_color = Some(t.rail_text);
+        v.indent_has_left_vline = false; // egui's indent line showed down the rail's left edge
         for w in [
             &mut v.widgets.inactive,
             &mut v.widgets.hovered,
