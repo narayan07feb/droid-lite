@@ -2497,6 +2497,13 @@ impl App {
                         self.status = "kotlin-lsp could not sync the project: its answers can be missing or old".into();
                     }
                 }
+                lsp::Event::Exited { code, reason } => {
+                    // a notice stays until dismissed; the status line would be written over
+                    let name = self.lsp.as_ref().map_or_else(|| "kotlin-lsp".to_string(), |l| l.name.clone());
+                    self.notice(lsp_exit_line(&name, code, &reason));
+                    self.lsp = None; // not started again: it would end the same way
+                    break;
+                }
                 lsp::Event::References(locs) => {
                     let mut texts: HashMap<PathBuf, Option<String>> = HashMap::new();
                     let mut found = Vec::new();
@@ -6411,6 +6418,19 @@ fn loading_card(ui: &mut Ui, old: Option<&egui::TextureHandle>) {
         p.rect_filled(slice.intersect(rect), 0.0, egui::Color32::from_white_alpha(a as u8));
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// One plain line for a language server that ended by itself, with the reason it printed.
+fn lsp_exit_line(name: &str, code: Option<i32>, reason: &str) -> String {
+    let how = match code {
+        Some(c) => format!("stopped (exit {c})"),
+        None => "was stopped by a signal".to_string(),
+    };
+    if reason.is_empty() {
+        format!("{name} {how} and gave no reason")
+    } else {
+        format!("{name} {how}: {reason}")
+    }
 }
 
 /// The real step under the loading cards, and a thin bar: filling when the count is known, else a

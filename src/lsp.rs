@@ -33,6 +33,37 @@ pub enum Event {
     /// The Gradle sync failed, so the server may know no module and answer with nothing.
     /// `limited`: no one-variant sync of this server has worked yet, so the limit may be the reason.
     SyncFailed { limited: bool },
+    /// The server process ended by itself. `reason`: its last plain line of output (for example
+    /// "This build of kotlin-server has expired"), empty when it printed none.
+    Exited { code: Option<i32>, reason: String },
+}
+
+/// What the server printed outside the protocol, newest last: the reason when it ends by itself.
+#[derive(Default)]
+struct Said {
+    lines: std::collections::VecDeque<String>,
+    /// The reader of stderr reached its end: nothing more will come.
+    done: bool,
+}
+
+impl Said {
+    fn add(&mut self, line: &str) {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            return;
+        }
+        if self.lines.len() == 20 {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.chars().take(200).collect());
+    }
+
+    /// The last line that is not part of a stack trace (those start with white space).
+    fn reason(&self) -> String {
+        let plain = |l: &&String| !l.starts_with(char::is_whitespace);
+        let line = self.lines.iter().rev().find(plain).or(self.lines.back());
+        line.map(|l| l.trim().to_string()).unwrap_or_default()
+    }
 }
 
 /// Limits kotlin-lsp's Gradle sync to one build variant (what it does is written in the file).
@@ -142,6 +173,10 @@ pub struct Lsp {
     one_variant: Arc<Mutex<Option<Scripts>>>,
     /// A sync of this server worked.
     synced: bool,
+    said: Arc<Mutex<Said>>,
+    wake: egui::Context,
+    /// The process ended by itself, since when; `poll` has reported it (true).
+    ended: Option<(std::process::ExitStatus, std::time::Instant, bool)>,
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -206,9 +241,26 @@ impl Lsp {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()?;
+        // read to the end always: a full pipe would stop the server. Kept: its last lines.
+        let said = Arc::new(Mutex::new(Said::default()));
+        if let Some(err) = child.stderr.take() {
+            let (said, wake) = (said.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(err);
+                let mut line = Vec::new();
+                while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                    said.lock().unwrap().add(&String::from_utf8_lossy(&line));
+                    line.clear();
+                }
+                said.lock().unwrap().done = true;
+                wake.request_repaint(); // `poll` reports a server that ended
+            });
+        }
+        let plain = said.clone();
+        let wake_poll = ctx.clone();
         let one_variant = Arc::new(Mutex::new(scripts));
         let scripts = one_variant.clone();
         let mut stdin = child.stdin.take()?;
@@ -240,6 +292,7 @@ impl Lsp {
                 loop {
                     let mut line = String::new();
                     if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        ctx.request_repaint(); // `poll` reports a server that ended
                         return;
                     }
                     let line = line.trim();
@@ -248,6 +301,8 @@ impl Lsp {
                     }
                     if let Some(v) = line.strip_prefix("Content-Length:") {
                         len = v.trim().parse().unwrap_or(0);
+                    } else if !line.starts_with("Content-Type:") {
+                        plain.lock().unwrap().add(line); // not the protocol: a message for people
                     }
                 }
                 let mut buf = vec![0; len];
@@ -286,6 +341,9 @@ impl Lsp {
             sent: HashMap::new(),
             one_variant,
             synced: false,
+            said,
+            wake: wake_poll,
+            ended: None,
         };
         let params = json!({
             "processId": std::process::id(),
@@ -492,7 +550,31 @@ impl Lsp {
         );
     }
 
+    /// The server ended by itself: reported once, when its last output is read (or 1 s later).
+    fn ended_event(&mut self) -> Option<Event> {
+        if self.ended.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.ended = Some((status, std::time::Instant::now(), false));
+        }
+        let (status, since, told) = self.ended.as_mut()?;
+        let said = self.said.lock().unwrap();
+        if *told {
+            return None;
+        }
+        // a child of the server (a Gradle daemon) can hold its stderr open: wait 1 s at most
+        if !said.done && since.elapsed() < std::time::Duration::from_secs(1) {
+            self.wake.request_repaint_after(std::time::Duration::from_millis(200));
+            return None;
+        }
+        *told = true;
+        Some(Event::Exited { code: status.code(), reason: said.reason() })
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
+        if let Some(e) = self.ended_event() {
+            return vec![e];
+        }
         if !self.busy() {
             for (p, t) in std::mem::take(&mut self.held) {
                 self.did_change(&p, &t);
@@ -700,6 +782,31 @@ pub fn offset(text: &str, line: u32, col: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_of_an_exit_is_the_last_line_that_is_not_a_stack_trace() {
+        let mut said = Said::default();
+        assert_eq!(said.reason(), "", "nothing printed");
+        said.add("starting\n");
+        said.add("  \n");
+        said.add("Exception in thread \"main\" java.lang.IllegalStateException: This build of kotlin-server has expired\n");
+        said.add("\tat com.jetbrains.ls.Main.main(Main.kt:12)\n");
+        said.add("\tat java.base/java.lang.Thread.run(Thread.java:1583)\n");
+        assert_eq!(
+            said.reason(),
+            "Exception in thread \"main\" java.lang.IllegalStateException: This build of kotlin-server has expired"
+        );
+        // only the newest 20 lines are kept, each cut at 200 characters
+        for i in 0..30 {
+            said.add(&format!("line {i} {}", "x".repeat(300)));
+        }
+        assert_eq!(said.lines.len(), 20);
+        assert!(said.reason().starts_with("line 29 ") && said.reason().chars().count() == 200);
+        // a trace alone still gives a line
+        let mut trace = Said::default();
+        trace.add("\tat a.b.C.d(C.kt:1)");
+        assert_eq!(trace.reason(), "at a.b.C.d(C.kt:1)");
+    }
 
     #[test]
     fn reads_both_workspace_edit_forms() {
