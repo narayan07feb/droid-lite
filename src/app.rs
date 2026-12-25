@@ -5465,14 +5465,10 @@ impl App {
             }
             tabs.finish(ui);
         });
-        // the old toolbar's Gradle task and device captures, on their own row in their room's tab
-        // (beside the tabs they would be cut off in a narrow window)
-        if matches!(self.bottom, Bottom::Build | Bottom::Logcat) {
+        // the old toolbar's Gradle task, on its own row in the Build tab (beside the tabs it would
+        // be cut off in a narrow window); the device captures are in Logcat's own row
+        if self.bottom == Bottom::Build {
             ui.horizontal_wrapped(|ui| {
-                if self.bottom == Bottom::Logcat {
-                    self.capture_controls(ui);
-                    return;
-                }
                 self.build_controls(ui);
                 if ui.small_button("Reload stability").clicked()
                     && let Some(p) = self.project.take()
@@ -5859,12 +5855,10 @@ impl eframe::App for App {
             let mut open = self.show_bottom && !hidden;
             // limits from the window, not from what the panels before left over
             let max = ui.ctx().content_rect().height() * 0.6;
-            let low = if self.bottom == Bottom::Logcat { 190.0 } else { 160.0 };
             let r = egui::Panel::bottom("bottom")
                 .resizable(true)
                 .default_size(self.settings.panels[0])
-                // 160: a tab's controls and list still fit; Logcat has a row of captures more
-                .size_range(low..=max.max(low))
+                .size_range(160.0..=max.max(160.0)) // 160: Logcat's controls and list still fit
                 .show_collapsible(ui, &mut open, |ui| theme::pinned(ui, |ui| self.bottom_panel(ui)));
             if !hidden {
                 self.show_bottom = open; // dragged closed, or open again

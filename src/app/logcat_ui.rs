@@ -279,8 +279,7 @@ impl App {
     }
 
     pub(super) fn logcat_panel(&mut self, ui: &mut Ui) {
-        let lc = &mut self.logcat;
-        if matches!(lc.adb, Some(None)) {
+        if matches!(self.logcat.adb, Some(None)) {
             crate::theme::centred(ui, |ui| {
                 ui.label(
                     "adb not found. Install Android SDK platform-tools (Android Studio's SDK Manager), \
@@ -290,6 +289,11 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
+            // 📷 and ⏺ first in the row (the old toolbar had them): no row of their own, so the
+            // panel's 160 pt still fits a list
+            self.capture_controls(ui);
+            ui.separator();
+            let lc = &mut self.logcat;
             let current = lc
                 .devices
                 .iter()
@@ -346,6 +350,7 @@ impl App {
                 RichText::new(format!("{} lines", lc.view.len())).color(crate::theme::t().weak),
             );
         });
+        let lc = &mut self.logcat;
         ui.separator();
         if lc.device.is_none() {
             ui.label(
