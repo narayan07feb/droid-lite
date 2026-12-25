@@ -42,8 +42,18 @@ pub enum Event {
 #[derive(Default)]
 struct Said {
     lines: std::collections::VecDeque<String>,
-    /// The reader of stderr reached its end: nothing more will come.
-    done: bool,
+    /// The readers of stderr (0) and stdout (1) that reached the end: nothing more comes from them.
+    ended: [bool; 2],
+}
+
+/// Marks a reader thread's end, however it returns, and wakes the window: `poll` reports the exit.
+struct AtEnd(Arc<Mutex<Said>>, egui::Context, usize);
+
+impl Drop for AtEnd {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().ended[self.2] = true;
+        self.1.request_repaint();
+    }
 }
 
 impl Said {
@@ -245,21 +255,22 @@ impl Lsp {
             .spawn()
             .ok()?;
         // read to the end always: a full pipe would stop the server. Kept: its last lines.
+        // A child of the server that keeps stderr open (a Gradle daemon) keeps this thread until
+        // that child ends, also after the Lsp is dropped.
         let said = Arc::new(Mutex::new(Said::default()));
-        if let Some(err) = child.stderr.take() {
-            let (said, wake) = (said.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let mut r = BufReader::new(err);
-                let mut line = Vec::new();
-                while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                    said.lock().unwrap().add(&String::from_utf8_lossy(&line));
-                    line.clear();
-                }
-                said.lock().unwrap().done = true;
-                wake.request_repaint(); // `poll` reports a server that ended
-            });
-        }
-        let plain = said.clone();
+        let err = child.stderr.take()?;
+        let at_end = AtEnd(said.clone(), ctx.clone(), 0);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(err);
+            let mut line = Vec::new();
+            // 4 KiB at most per read: output without a line end cannot grow the buffer
+            while r.by_ref().take(4096).read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                let text = String::from_utf8_lossy(&line); // not under the lock
+                at_end.0.lock().unwrap().add(&text);
+                line.clear();
+            }
+        });
+        let plain = AtEnd(said.clone(), ctx.clone(), 1);
         let wake_poll = ctx.clone();
         let one_variant = Arc::new(Mutex::new(scripts));
         let scripts = one_variant.clone();
@@ -292,9 +303,9 @@ impl Lsp {
                 loop {
                     let mut line = String::new();
                     if r.read_line(&mut line).unwrap_or(0) == 0 {
-                        ctx.request_repaint(); // `poll` reports a server that ended
                         return;
                     }
+                    let raw = &line;
                     let line = line.trim();
                     if line.is_empty() {
                         break;
@@ -302,7 +313,8 @@ impl Lsp {
                     if let Some(v) = line.strip_prefix("Content-Length:") {
                         len = v.trim().parse().unwrap_or(0);
                     } else if !line.starts_with("Content-Type:") {
-                        plain.lock().unwrap().add(line); // not the protocol: a message for people
+                        // not the protocol: a message for people (untrimmed: a stack frame is known by its indent)
+                        plain.0.lock().unwrap().add(raw);
                     }
                 }
                 let mut buf = vec![0; len];
@@ -552,19 +564,23 @@ impl Lsp {
 
     /// The server ended by itself: reported once, when its last output is read (or 1 s later).
     fn ended_event(&mut self) -> Option<Event> {
-        if self.ended.is_none()
-            && let Ok(Some(status)) = self.child.try_wait()
-        {
-            self.ended = Some((status, std::time::Instant::now(), false));
+        let again = std::time::Duration::from_millis(200);
+        if self.ended.is_none() {
+            match self.child.try_wait() {
+                Ok(Some(status)) => self.ended = Some((status, std::time::Instant::now(), false)),
+                // stdout is at its end but the process is not gone yet: nothing else would ask again
+                _ if self.said.lock().unwrap().ended[1] => self.wake.request_repaint_after(again),
+                _ => {}
+            }
         }
         let (status, since, told) = self.ended.as_mut()?;
         let said = self.said.lock().unwrap();
         if *told {
             return None;
         }
-        // a child of the server (a Gradle daemon) can hold its stderr open: wait 1 s at most
-        if !said.done && since.elapsed() < std::time::Duration::from_secs(1) {
-            self.wake.request_repaint_after(std::time::Duration::from_millis(200));
+        // a child of the server (a Gradle daemon) can hold a stream open: wait 1 s at most
+        if said.ended != [true; 2] && since.elapsed() < std::time::Duration::from_secs(1) {
+            self.wake.request_repaint_after(again);
             return None;
         }
         *told = true;
@@ -572,9 +588,8 @@ impl Lsp {
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
-        if let Some(e) = self.ended_event() {
-            return vec![e];
-        }
+        // asked before the answers are taken: all that the ended reader sent is in `rx` by now
+        let ended = self.ended_event();
         if !self.busy() {
             for (p, t) in std::mem::take(&mut self.held) {
                 self.did_change(&p, &t);
@@ -673,6 +688,7 @@ impl Lsp {
                 self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
             }
         }
+        out.extend(ended); // last: the answers before it still count
         out
     }
 }

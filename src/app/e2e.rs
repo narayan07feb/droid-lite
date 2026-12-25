@@ -458,7 +458,8 @@ fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
     let script = f.root.parent().unwrap().join("expired-lsp.sh");
     std::fs::write(
         &script,
-        "echo 'starting kotlin-server' >&2\necho 'This build of kotlin-server has expired' >&2\nexit 7\n",
+        // the reason on stdout, after a line on stderr: both streams are read to the end
+        "echo 'starting kotlin-server' >&2\nsleep 0.3\necho 'This build of kotlin-server has expired'\nexit 7\n",
     )
     .unwrap();
     // SAFETY: tests run one at a time (SERIAL)
@@ -476,7 +477,7 @@ fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
     assert_eq!(super::lsp_exit_line("kotlin-lsp", None, ""), "kotlin-lsp was stopped by a signal and gave no reason");
 }
 
-, opens UserCard.kt and
+/// Starts the fake kotlin-lsp (reading each change `delay` seconds late), opens UserCard.kt and
 /// puts the cursor at its end.
 fn slow_lsp_at_end(name: &str, delay: &str) -> (Fixture, Harness<'static, App>, PathBuf) {
     let f = Fixture::new(name);

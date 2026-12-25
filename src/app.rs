@@ -4033,9 +4033,6 @@ impl App {
         }
     }
 
-    /// The window while a project opens: a card with the project's name, each step (done, under
-    /// way, to come), a bar with the step count and the files found, and the elapsed time, over
-    /// a still skeleton of the code. Nothing moves, so reduced motion changes nothing here.
     /// While a project opens: its name, the step under way above the thin bar, then the plain list of
     /// steps (redesign B, picture B2-9). No card and no skeleton.
     fn opening_view(&self, ui: &mut Ui) {
