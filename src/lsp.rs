@@ -646,16 +646,14 @@ impl Lsp {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        let new_text =
-                                            i.pointer("/textEdit/newText").and_then(Value::as_str);
+                                        let new_text = i.pointer("/textEdit/newText");
                                         // kotlin-lsp sends an empty newText and applies the entry
                                         // with its own command, which we do not run: the bare name
-                                        // then; an entry without one is left out
-                                        let insert = match new_text {
+                                        // then; an entry without one is left out. Else as before
+                                        let insert = match new_text.and_then(Value::as_str) {
                                             Some("") => Some(bare_name(&label)?),
-                                            Some(t) => Some(t.to_string()),
-                                            None => i
-                                                .get("insertText")
+                                            _ => new_text
+                                                .or(i.get("insertText"))
                                                 .and_then(Value::as_str)
                                                 .map(String::from),
                                         };
