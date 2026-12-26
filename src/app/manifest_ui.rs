@@ -1639,6 +1639,7 @@ mod tests {
                     template: None,
                 }],
                 own: Vec::new(),
+                cursor: 0,
                 selected: 0,
                 asked: true,
             });

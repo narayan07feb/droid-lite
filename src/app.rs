@@ -490,6 +490,8 @@ struct Completion {
     /// Our own entries as first listed: each answer of kotlin-lsp is merged with these, not with
     /// an earlier answer
     own: Vec<Item>,
+    /// the cursor `own` was listed for
+    cursor: usize,
     selected: usize,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
@@ -2484,10 +2486,12 @@ impl App {
                             .collect();
                         // as before: the server's entries, then ours that add an import or a template
                         let rich = |i: &Item| i.import.is_some() || i.template.is_some();
-                        lsp_items.extend(c.own.iter().filter(|i| rich(i)).cloned());
+                        lsp_items.extend(c.items.drain(..).filter(|i| rich(i)));
                         // then ours of a name it did not send: it can miss a name the file already
-                        // imports, or a library it did not load
-                        for i in c.own.iter().filter(|i| !rich(i)) {
+                        // imports, or a library it did not load. Only for the cursor they were
+                        // listed for
+                        let plain = c.own.iter().filter(|i| cursor == c.cursor && !rich(i));
+                        for i in plain {
                             if lsp_items.iter().all(|l| l.label != i.label) {
                                 lsp_items.push(i.clone());
                             }
@@ -4814,6 +4818,7 @@ impl App {
             path: self.tabs[self.active].path.clone(),
             start,
             own: items.clone(),
+            cursor: self.tabs[self.active].cursor,
             items,
             selected: 0,
             asked,

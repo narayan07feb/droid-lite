@@ -7129,6 +7129,7 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
             template: None,
         }],
         own: Vec::new(),
+        cursor: 0,
         selected: 0,
         asked: true,
     });
