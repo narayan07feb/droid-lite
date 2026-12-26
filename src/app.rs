@@ -487,6 +487,9 @@ struct Completion {
     path: PathBuf,
     start: usize,
     items: Vec<Item>,
+    /// Our own entries as first listed: each answer of kotlin-lsp is merged with these, not with
+    /// an earlier answer
+    own: Vec<Item>,
     selected: usize,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
@@ -2479,11 +2482,15 @@ impl App {
                                 template: None,
                             })
                             .collect();
-                        lsp_items.extend(
-                            c.items
-                                .drain(..)
-                                .filter(|i| i.import.is_some() || i.template.is_some()),
-                        );
+                        // the server's entries first; ours that it did not send stay after them: it
+                        // can miss a name the file already imports, or a library it did not load
+                        let ours: Vec<Item> = c
+                            .own
+                            .iter()
+                            .filter(|i| lsp_items.iter().all(|l| l.label != i.label))
+                            .cloned()
+                            .collect();
+                        lsp_items.extend(ours);
                         c.items = lsp_items;
                         c.items.truncate(80);
                         c.selected = c.selected.min(c.items.len().saturating_sub(1));
@@ -4805,6 +4812,7 @@ impl App {
         self.completion = Some(Completion {
             path: self.tabs[self.active].path.clone(),
             start,
+            own: items.clone(),
             items,
             selected: 0,
             asked,
