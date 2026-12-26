@@ -461,7 +461,7 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
     unsafe {
         std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository=UserRepository()");
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository");
     }
     let mut h = f.harness();
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
@@ -484,22 +484,58 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     assert_eq!(labels[0], "lspSuggestion", "{labels:?}");
     // `User` is imported already (no import to add): before, the answer dropped it
     assert!(labels.iter().any(|l| l == "User"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "UserRepository"), "{labels:?}");
     assert_eq!(labels.iter().filter(|l| *l == "UserCard").count(), 1, "{labels:?}");
-    // on the same name, ours wins when it adds the import: accepting it still imports the class
-    let items = &h.state().completion.as_ref().unwrap().items;
-    let repo: Vec<_> = items.iter().filter(|i| i.label == "UserRepository").collect();
-    assert_eq!(repo.len(), 1, "{labels:?}");
-    assert_eq!(repo[0].import.as_deref(), Some("com.demo.data.UserRepository"));
-    assert_eq!(repo[0].insert, "UserRepository()", "the server's insert text stays");
     let server = labels.iter().position(|l| l == "UserCard").unwrap();
     let ours = labels.iter().position(|l| l == "User").unwrap();
     assert!(server < ours, "the server's entries come first: {labels:?}");
+    // our entry that adds the import stays next to the server's entry of that name, as before
+    let items = &h.state().completion.as_ref().unwrap().items;
+    assert!(
+        items.iter().any(|i| i.label == "UserRepository"
+            && i.import.as_deref() == Some("com.demo.data.UserRepository")),
+        "{labels:?}"
+    );
 }
 
 #[test]
-fn e2e_a_template_and_a_name_of_one_label_both_stay_and_the_exact_template_first() {
-    // a top-level `row` in another package (it needs an import) and the `row` template: the server
-    // answer, with or without a `row` of its own, keeps both, the exact template first for Tab
+fn e2e_a_full_kotlin_lsp_answer_still_leaves_room_for_our_import_entry() {
+    // 79 server entries leave one place under the cap of 80: our entry that adds an import keeps
+    // it, our plain ones come after it
+    let f = Fixture::new("keep-own-full");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    let labels: Vec<String> = (0..77).map(|i| format!("UseFiller{i}")).collect();
+    // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", labels.join(","));
+    }
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started and read its environment
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
+    }
+    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "Use");
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+    });
+    let items = &h.state().completion.as_ref().unwrap().items;
+    assert_eq!(items.len(), 80);
+    let repo = items.iter().find(|i| i.label == "UserRepository").expect("our import entry under the cap");
+    assert_eq!(repo.import.as_deref(), Some("com.demo.data.UserRepository"));
+}
+
+#[test]
+fn e2e_a_template_and_a_name_of_one_label_both_stay_after_a_kotlin_lsp_answer() {
+    // a top-level `row` in another package (it needs an import) and the `row` template: the answer,
+    // with or without a `row` of its own, keeps both
     for extra in ["", "row"] {
         let f = Fixture::new(&format!("keep-own-row{}", extra.len()));
         std::fs::write(f.path("app/src/main/java/com/demo/data/Rows.kt"), "package com.demo.data\n\nfun row() = 1\n").unwrap();
@@ -526,129 +562,10 @@ fn e2e_a_template_and_a_name_of_one_label_both_stay_and_the_exact_template_first
                 .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:row"))
         });
         let items = &h.state().completion.as_ref().unwrap().items;
-        assert!(items[0].label == "row" && items[0].template.is_some(), "server {extra:?}: exact template first");
-        let names: Vec<_> = items.iter().filter(|i| i.label == "row" && i.template.is_none()).collect();
-        assert_eq!(names.len(), 1, "server {extra:?}: one `row` name");
-        assert_eq!(names[0].import.as_deref(), Some("com.demo.data.row"), "server {extra:?}");
-        assert_eq!(items.iter().filter(|i| i.template.is_some() && i.label == "row").count(), 1);
+        let rows = |f: fn(&Item) -> bool| items.iter().filter(|i| i.label == "row" && f(i)).count();
+        assert_eq!(rows(|i| i.template.is_some()), 1, "server {extra:?}: the template");
+        assert_eq!(rows(|i| i.import.as_deref() == Some("com.demo.data.row")), 1, "server {extra:?}: the name");
     }
-}
-
-#[test]
-fn e2e_a_long_kotlin_lsp_answer_keeps_our_import_entry_in_its_place() {
-    // the list is cut at 80: our entry that adds the import takes the server's place, not the end
-    let f = Fixture::new("keep-own-long");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
-    // the same name twice from the server still shows our entry once
-    let mut labels = vec!["UserRepository".to_string(), "UserRepository".to_string()];
-    labels.extend((0..90).map(|i| format!("UseFiller{i}")));
-    // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
-    unsafe {
-        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", labels.join(","));
-    }
-    let mut h = f.harness();
-    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
-    open(&mut h, &card);
-    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
-    // SAFETY: as above; the server has started and read its environment
-    unsafe {
-        std::env::remove_var("DROID_LITE_LSP");
-        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
-    }
-    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    type_text(&mut h, "Use");
-    wait(&mut h, "lsp completion", |a| {
-        a.completion
-            .as_ref()
-            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
-    });
-    let items = &h.state().completion.as_ref().unwrap().items;
-    let repo: Vec<usize> = (0..items.len()).filter(|&i| items[i].label == "UserRepository").collect();
-    assert_eq!(repo.len(), 1, "one UserRepository in {} items", items.len());
-    assert!(repo[0] < 5, "in the server's place, at {}", repo[0]);
-    assert_eq!(items[repo[0]].import.as_deref(), Some("com.demo.data.UserRepository"));
-}
-
-#[test]
-fn e2e_a_full_kotlin_lsp_answer_leaves_room_for_our_import_entry_first() {
-    // 79 server entries leave one place under the cap of 80: our entry that adds an import gets it,
-    // before our plain ones
-    let f = Fixture::new("keep-own-full");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
-    let labels: Vec<String> = (0..77).map(|i| format!("UseFiller{i}")).collect();
-    // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
-    unsafe {
-        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", labels.join(","));
-    }
-    let mut h = f.harness();
-    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
-    open(&mut h, &card);
-    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
-    // SAFETY: as above; the server has started and read its environment
-    unsafe {
-        std::env::remove_var("DROID_LITE_LSP");
-        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
-    }
-    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    type_text(&mut h, "Use");
-    wait(&mut h, "lsp completion", |a| {
-        a.completion
-            .as_ref()
-            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
-    });
-    let items = &h.state().completion.as_ref().unwrap().items;
-    assert_eq!(items.len(), 80);
-    let repo = items.iter().find(|i| i.label == "UserRepository").expect("our import entry under the cap");
-    assert_eq!(repo.import.as_deref(), Some("com.demo.data.UserRepository"));
-}
-
-#[test]
-fn e2e_a_late_kotlin_lsp_answer_keeps_the_row_the_user_picked() {
-    // the answer reorders the list: the row the user moved to stays picked, with its import
-    let f = Fixture::new("lsp-picked");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
-    let gate = f.path("answer-now");
-    // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
-    unsafe {
-        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_GATE", &gate);
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserRepository");
-    }
-    let mut h = f.harness();
-    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
-    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
-    // SAFETY: as above; the server has started and read its environment
-    unsafe {
-        for v in ["DROID_LITE_LSP", "FAKE_LSP_GATE", "FAKE_LSP_COMPLETION_LABEL"] {
-            std::env::remove_var(v);
-        }
-    }
-    let end = tab(&h).text.len();
-    h.state_mut().tabs.last_mut().unwrap().goto = Some(end);
-    steps(&mut h, 3);
-    type_text(&mut h, "\nval x = Use");
-    let c = h.state().completion.as_ref().expect("our own entries");
-    assert!(!c.items.iter().any(|i| i.label == "typed:Use"), "picked before the answer");
-    let at = c.items.iter().position(|i| i.label == "UserRepository").expect("UserRepository listed");
-    // the user moves to it with the arrow keys; the server answers only after that
-    for _ in 0..at {
-        key(&mut h, Modifiers::NONE, Key::ArrowDown);
-    }
-    assert_eq!(h.state().completion.as_ref().unwrap().selected, at);
-    std::fs::write(&gate, "").unwrap();
-    wait(&mut h, "lsp completion", |a| {
-        a.completion
-            .as_ref()
-            .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:Use"))
-    });
-    let c = h.state().completion.as_ref().unwrap();
-    let picked = &c.items[c.selected];
-    assert_eq!(picked.label, "UserRepository");
-    assert_eq!(picked.import.as_deref(), Some("com.demo.data.UserRepository"));
 }
 
 #[test]
@@ -7212,7 +7129,6 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
             template: None,
         }],
         own: Vec::new(),
-        moved: false,
         selected: 0,
         asked: true,
     });

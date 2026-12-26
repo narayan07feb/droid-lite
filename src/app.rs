@@ -491,8 +491,6 @@ struct Completion {
     /// an earlier answer
     own: Vec<Item>,
     selected: usize,
-    /// the user moved the selection (arrow keys): an answer keeps that entry selected
-    moved: bool,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
 }
@@ -2469,12 +2467,6 @@ impl App {
                 lsp::Event::Completion { path, at, cursor, items } => {
                     // an answer for an earlier keystroke of the same word would replace a newer list
                     let current = self.tabs.get(self.active).is_some_and(|t| t.cursor == cursor);
-                    // the typed word: a template of exactly that name stays first, so Tab expands it
-                    let typed = self
-                        .tabs
-                        .get(self.active)
-                        .and_then(|t| t.text.get(at..cursor))
-                        .map(str::to_string);
                     if let Some(c) = self
                         .completion
                         .as_mut()
@@ -2490,56 +2482,18 @@ impl App {
                                 template: None,
                             })
                             .collect();
-                        // the row the user moved to, to follow it when the answer reorders the list
-                        let picked = c.moved.then(|| c.items.get(c.selected).cloned()).flatten();
-                        // the server's entries first; ours that it did not send stay after them: it
-                        // can miss a name the file already imports, or a library it did not load. On
-                        // the same name, the server's entry gets our import (in place: the cap below
-                        // must not cut it; its own insert text stays). A template inserts something
-                        // else, so it never joins a server entry
-                        let mut replaced = std::collections::HashSet::new();
-                        lsp_items.retain_mut(|l| {
-                            let Some(i) = c.own.iter().find(|i| {
-                                i.label == l.label && i.import.is_some() && i.template.is_none()
-                            }) else {
-                                return true;
-                            };
-                            l.import = i.import.clone();
-                            replaced.insert(i.label.clone())
-                        });
-                        // imports and templates before the plain ones: the cap keeps them first
+                        // as before: the server's entries, then ours that add an import or a template
                         let rich = |i: &Item| i.import.is_some() || i.template.is_some();
-                        for keep_rich in [true, false] {
-                            for i in c.own.iter().filter(|i| rich(i) == keep_rich) {
-                                // once per name and kind: a template never hides a name, nor a
-                                // name a template
-                                let listed = lsp_items.iter().any(|l| {
-                                    l.label == i.label && l.template.is_some() == i.template.is_some()
-                                });
-                                if !listed {
-                                    lsp_items.push(i.clone());
-                                }
+                        lsp_items.extend(c.own.iter().filter(|i| rich(i)).cloned());
+                        // then ours of a name it did not send: it can miss a name the file already
+                        // imports, or a library it did not load
+                        for i in c.own.iter().filter(|i| !rich(i)) {
+                            if lsp_items.iter().all(|l| l.label != i.label) {
+                                lsp_items.push(i.clone());
                             }
-                        }
-                        if let Some(at) = lsp_items
-                            .iter()
-                            .position(|i| i.template.is_some() && Some(&i.label) == typed.as_ref())
-                        {
-                            let exact = lsp_items.remove(at);
-                            lsp_items.insert(0, exact);
                         }
                         c.items = lsp_items;
                         c.items.truncate(80);
-                        let same = |i: &Item, p: &Item| {
-                            i.label == p.label
-                                && i.import == p.import
-                                && i.template.is_some() == p.template.is_some()
-                        };
-                        if let Some(at) =
-                            picked.and_then(|p| c.items.iter().position(|i| same(i, &p)))
-                        {
-                            c.selected = at;
-                        }
                         c.selected = c.selected.min(c.items.len().saturating_sub(1));
                     }
                 }
@@ -4185,11 +4139,9 @@ impl App {
         {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
-                c.moved = true;
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 c.selected = c.selected.saturating_sub(1);
-                c.moved = true;
             }
             accept = ui.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Enter)
@@ -4862,7 +4814,6 @@ impl App {
             path: self.tabs[self.active].path.clone(),
             start,
             own: items.clone(),
-            moved: false,
             items,
             selected: 0,
             asked,
