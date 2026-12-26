@@ -533,6 +533,24 @@ fn e2e_a_full_kotlin_lsp_answer_still_leaves_room_for_our_import_entry() {
 }
 
 #[test]
+fn e2e_an_outside_change_that_reloads_the_file_closes_its_completion() {
+    let f = Fixture::new("keep-own-reload");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    place_cursor(&mut h, "user: User", "user: Use".len());
+    h.state_mut().update_completion(true);
+    assert!(h.state().completion.is_some(), "a list for `Use`");
+    // the word under the cursor is now another one, at the same offsets
+    let text = CARD_KT.replace("user: User", "user: Long");
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::File(card.clone(), text, None)], &ctx);
+    assert_eq!(tab(&h).text.matches("user: Long").count(), 1, "reloaded");
+    assert!(h.state().completion.is_none(), "no entries for the text that is gone");
+}
+
+#[test]
 fn e2e_a_template_and_a_name_of_one_label_both_stay_after_a_kotlin_lsp_answer() {
     // a top-level `row` in another package (it needs an import) and the `row` template: the answer,
     // with or without a `row` of its own, keeps both

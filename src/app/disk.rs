@@ -176,6 +176,10 @@ impl App {
                             if let Some(l) = self.lsp.as_mut() {
                                 l.did_change(&t.path, &t.text);
                             }
+                            // its entries were for the text that is gone
+                            if self.completion.as_ref().is_some_and(|c| c.path == path) {
+                                self.completion = None;
+                            }
                             self.status =
                                 format!("Reloaded {} (changed on disk)", t.path.display());
                         } else {
