@@ -496,6 +496,42 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
 }
 
 #[test]
+fn e2e_a_long_kotlin_lsp_answer_keeps_our_import_entry_in_its_place() {
+    // the list is cut at 80: our entry that adds the import takes the server's place, not the end
+    let f = Fixture::new("keep-own-long");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    let mut labels = vec!["UserRepository".to_string()];
+    labels.extend((0..90).map(|i| format!("UseFiller{i}")));
+    // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", labels.join(","));
+    }
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started and read its environment
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
+    }
+    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "Use");
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+    });
+    let items = &h.state().completion.as_ref().unwrap().items;
+    let repo: Vec<usize> = (0..items.len()).filter(|&i| items[i].label == "UserRepository").collect();
+    assert_eq!(repo.len(), 1, "one UserRepository in {} items", items.len());
+    assert!(repo[0] < 5, "in the server's place, at {}", repo[0]);
+    assert_eq!(items[repo[0]].import.as_deref(), Some("com.demo.data.UserRepository"));
+}
+
+#[test]
 fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
     // the reason on one stream, after a line on the other: a stream that is not read fails one turn
     for (name, first, last) in [("lsp-exit-out", " >&2", ""), ("lsp-exit-err", "", " >&2")] {
