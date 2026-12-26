@@ -1638,6 +1638,8 @@ mod tests {
                     import: None,
                     template: None,
                 }],
+                own: Vec::new(),
+                typed: String::new(),
                 selected: 0,
                 asked: true,
             });

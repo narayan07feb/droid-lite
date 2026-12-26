@@ -97,8 +97,10 @@ while True:
         # a second item names the word at the cursor in the text the server holds, so a test sees what it was sent
         pos, text = params["position"], docs.get(params["textDocument"]["uri"], "")
         typed = word_at(text, pos["line"], pos["character"]) if pos["line"] < text.count("\n") + 1 else ""
-        send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": [
-            {"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]}})
+        items = [{"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]
+        for label in filter(None, os.environ.get("FAKE_LSP_COMPLETION_LABEL", "").split(",")):  # names the editor lists too
+            items.append({"label": label, "detail": "from fake lsp"})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
     elif method == "textDocument/definition":
         uri = params["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]})

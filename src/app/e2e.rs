@@ -453,6 +453,157 @@ fn e2e_typing_with_kotlin_lsp_sends_the_text_but_analyses_at_the_pause() {
 /// kotlin-lsp that ends as it starts (an expired build: exit 7) is named in one plain line with
 /// its reason, kept until dismissed, and is not started again.
 #[test]
+fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
+    // the server can miss a name the file already imports (or a library it did not load): our
+    // entries stay after its own, each name once
+    let f = Fixture::new("keep-own");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository");
+    }
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started and read its environment
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
+    }
+    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "Use");
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+    });
+    let labels: Vec<String> = h.state().completion.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect();
+    assert_eq!(labels[0], "lspSuggestion", "{labels:?}");
+    // `User` is imported already (no import to add): before, the answer dropped it
+    assert!(labels.iter().any(|l| l == "User"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "UserRepository"), "{labels:?}");
+    assert_eq!(labels.iter().filter(|l| *l == "UserCard").count(), 1, "{labels:?}");
+    let server = labels.iter().position(|l| l == "UserCard").unwrap();
+    let ours = labels.iter().position(|l| l == "User").unwrap();
+    assert!(server < ours, "the server's entries come first: {labels:?}");
+    // our entry that adds the import stays next to the server's entry of that name, as before
+    let items = &h.state().completion.as_ref().unwrap().items;
+    assert!(
+        items.iter().any(|i| i.label == "UserRepository"
+            && i.import.as_deref() == Some("com.demo.data.UserRepository")),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn e2e_a_full_kotlin_lsp_answer_still_leaves_room_for_our_import_entry() {
+    // 79 server entries leave one place under the cap of 80: our entry that adds an import keeps
+    // it, our plain ones come after it
+    let f = Fixture::new("keep-own-full");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    let labels: Vec<String> = (0..77).map(|i| format!("UseFiller{i}")).collect();
+    // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", labels.join(","));
+    }
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started and read its environment
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
+    }
+    place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "Use");
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "lspSuggestion"))
+    });
+    let items = &h.state().completion.as_ref().unwrap().items;
+    assert_eq!(items.len(), 80);
+    let repo = items.iter().find(|i| i.label == "UserRepository").expect("our import entry under the cap");
+    assert_eq!(repo.import.as_deref(), Some("com.demo.data.UserRepository"));
+}
+
+#[test]
+fn e2e_an_outside_change_that_reloads_the_file_closes_its_completion() {
+    let f = Fixture::new("keep-own-reload");
+    let mut h = f.harness();
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    open(&mut h, &card);
+    place_cursor(&mut h, "user: User", "user: Use".len());
+    h.state_mut().update_completion(true);
+    assert!(h.state().completion.is_some(), "a list for `Use`");
+    // the word under the cursor is now another one, at the same offsets
+    let text = CARD_KT.replace("user: User", "user: Long");
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_disk_changes(vec![super::disk::DiskChange::File(card.clone(), text, None)], &ctx);
+    assert_eq!(tab(&h).text.matches("user: Long").count(), 1, "reloaded");
+    assert!(h.state().completion.is_none(), "no entries for the text that is gone");
+}
+
+#[test]
+fn e2e_a_completion_ends_when_an_edit_that_is_no_typing_puts_another_word_there() {
+    // a line command (Delete Line, Move Line) changes the text without typing: same offsets,
+    // another word, so Enter must not accept the old list
+    let f = Fixture::new("keep-own-line-edit");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    place_cursor(&mut h, "user: User", "user: Use".len());
+    h.state_mut().update_completion(true);
+    assert!(h.state().completion.is_some(), "a list for `Use`");
+    let app = h.state_mut();
+    let t = &mut app.tabs[app.active];
+    t.text = t.text.replace("user: User", "user: Long");
+    steps(&mut h, 2);
+    assert!(h.state().completion.is_none(), "no list for the word that is gone");
+}
+
+#[test]
+fn e2e_a_template_and_a_name_of_one_label_both_stay_after_a_kotlin_lsp_answer() {
+    // a top-level `row` in another package (it needs an import) and the `row` template: the answer,
+    // with or without a `row` of its own, keeps both
+    for extra in ["", "row"] {
+        let f = Fixture::new(&format!("keep-own-row{}", extra.len()));
+        std::fs::write(f.path("app/src/main/java/com/demo/data/Rows.kt"), "package com.demo.data\n\nfun row() = 1\n").unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+        // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
+        unsafe {
+            std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+            std::env::set_var("FAKE_LSP_COMPLETION_LABEL", extra);
+        }
+        let mut h = f.harness();
+        open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+        wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+        // SAFETY: as above; the server has started and read its environment
+        unsafe {
+            std::env::remove_var("DROID_LITE_LSP");
+            std::env::remove_var("FAKE_LSP_COMPLETION_LABEL");
+        }
+        place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        type_text(&mut h, "row");
+        wait(&mut h, "lsp completion for row", |a| {
+            a.completion
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:row"))
+        });
+        let items = &h.state().completion.as_ref().unwrap().items;
+        let rows = |f: fn(&Item) -> bool| items.iter().filter(|i| i.label == "row" && f(i)).count();
+        assert_eq!(rows(|i| i.template.is_some()), 1, "server {extra:?}: the template");
+        assert_eq!(rows(|i| i.import.as_deref() == Some("com.demo.data.row")), 1, "server {extra:?}: the name");
+    }
+}
+
+#[test]
 fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
     // the reason on one stream, after a line on the other: a stream that is not read fails one turn
     for (name, first, last) in [("lsp-exit-out", " >&2", ""), ("lsp-exit-err", "", " >&2")] {
@@ -7012,6 +7163,8 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
             import: None,
             template: None,
         }],
+        own: Vec::new(),
+        typed: String::new(),
         selected: 0,
         asked: true,
     });

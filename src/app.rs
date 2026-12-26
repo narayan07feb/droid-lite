@@ -487,6 +487,11 @@ struct Completion {
     path: PathBuf,
     start: usize,
     items: Vec<Item>,
+    /// Our own entries as first listed: each answer of kotlin-lsp is merged with these, not with
+    /// an earlier answer
+    own: Vec<Item>,
+    /// the word it was listed for: the list ends when another word stands there
+    typed: String,
     selected: usize,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
@@ -2464,6 +2469,8 @@ impl App {
                 lsp::Event::Completion { path, at, cursor, items } => {
                     // an answer for an earlier keystroke of the same word would replace a newer list
                     let current = self.tabs.get(self.active).is_some_and(|t| t.cursor == cursor);
+                    let word = self.tabs.get(self.active).and_then(|t| t.text.get(at..cursor));
+                    let word = word.map(str::to_string);
                     if let Some(c) = self
                         .completion
                         .as_mut()
@@ -2479,11 +2486,19 @@ impl App {
                                 template: None,
                             })
                             .collect();
-                        lsp_items.extend(
-                            c.items
-                                .drain(..)
-                                .filter(|i| i.import.is_some() || i.template.is_some()),
-                        );
+                        // as before: the server's entries, then ours that add an import or a template
+                        let rich = |i: &Item| i.import.is_some() || i.template.is_some();
+                        lsp_items.extend(c.items.drain(..).filter(|i| rich(i)));
+                        // then ours of a name it did not send: it can miss a name the file already
+                        // imports, or a library it did not load. Only for the word they were
+                        // listed for
+                        let same_word = word.as_ref() == Some(&c.typed);
+                        let plain = c.own.iter().filter(|i| same_word && !rich(i));
+                        for i in plain {
+                            if lsp_items.iter().all(|l| l.label != i.label) {
+                                lsp_items.push(i.clone());
+                            }
+                        }
                         c.items = lsp_items;
                         c.items.truncate(80);
                         c.selected = c.selected.min(c.items.len().saturating_sub(1));
@@ -4797,6 +4812,7 @@ impl App {
                 }
             }
         }
+        let typed = prefix.to_string();
         let asked = self.ask_completion(start);
         if items.is_empty() && self.lsp.is_none() {
             self.completion = None;
@@ -4805,6 +4821,8 @@ impl App {
         self.completion = Some(Completion {
             path: self.tabs[self.active].path.clone(),
             start,
+            own: items.clone(),
+            typed,
             items,
             selected: 0,
             asked,
@@ -4817,7 +4835,12 @@ impl App {
         let (Some(c), Some(t)) = (&self.completion, self.tabs.get(self.active)) else {
             return false;
         };
-        t.path == c.path && t.cursor >= c.start && word_bounds(&t.text, t.cursor).0 == c.start
+        // and the word is still the one it was listed for: an edit that is no typing (a line
+        // command, a reload) can put another word at the same offsets
+        t.path == c.path
+            && t.cursor >= c.start
+            && word_bounds(&t.text, t.cursor).0 == c.start
+            && t.text.get(c.start..t.cursor) == Some(c.typed.as_str())
     }
 
     /// Asks kotlin-lsp for completions at the cursor; false while it is starting or behind
