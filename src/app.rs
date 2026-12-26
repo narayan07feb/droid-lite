@@ -490,8 +490,8 @@ struct Completion {
     /// Our own entries as first listed: each answer of kotlin-lsp is merged with these, not with
     /// an earlier answer
     own: Vec<Item>,
-    /// the cursor `own` was listed for
-    cursor: usize,
+    /// the word `own` was listed for: an answer for other text keeps none of them
+    typed: String,
     selected: usize,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
@@ -2469,6 +2469,8 @@ impl App {
                 lsp::Event::Completion { path, at, cursor, items } => {
                     // an answer for an earlier keystroke of the same word would replace a newer list
                     let current = self.tabs.get(self.active).is_some_and(|t| t.cursor == cursor);
+                    let word = self.tabs.get(self.active).and_then(|t| t.text.get(at..cursor));
+                    let word = word.map(str::to_string);
                     if let Some(c) = self
                         .completion
                         .as_mut()
@@ -2488,9 +2490,10 @@ impl App {
                         let rich = |i: &Item| i.import.is_some() || i.template.is_some();
                         lsp_items.extend(c.items.drain(..).filter(|i| rich(i)));
                         // then ours of a name it did not send: it can miss a name the file already
-                        // imports, or a library it did not load. Only for the cursor they were
+                        // imports, or a library it did not load. Only for the word they were
                         // listed for
-                        let plain = c.own.iter().filter(|i| cursor == c.cursor && !rich(i));
+                        let same_word = word.as_ref() == Some(&c.typed);
+                        let plain = c.own.iter().filter(|i| same_word && !rich(i));
                         for i in plain {
                             if lsp_items.iter().all(|l| l.label != i.label) {
                                 lsp_items.push(i.clone());
@@ -4809,6 +4812,7 @@ impl App {
                 }
             }
         }
+        let typed = prefix.to_string();
         let asked = self.ask_completion(start);
         if items.is_empty() && self.lsp.is_none() {
             self.completion = None;
@@ -4818,7 +4822,7 @@ impl App {
             path: self.tabs[self.active].path.clone(),
             start,
             own: items.clone(),
-            cursor: self.tabs[self.active].cursor,
+            typed,
             items,
             selected: 0,
             asked,
