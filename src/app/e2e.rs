@@ -461,7 +461,7 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
     unsafe {
         std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository");
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository=UserRepository()");
     }
     let mut h = f.harness();
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
@@ -490,6 +490,7 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     let repo: Vec<_> = items.iter().filter(|i| i.label == "UserRepository").collect();
     assert_eq!(repo.len(), 1, "{labels:?}");
     assert_eq!(repo[0].import.as_deref(), Some("com.demo.data.UserRepository"));
+    assert_eq!(repo[0].insert, "UserRepository()", "the server's insert text stays");
     let server = labels.iter().position(|l| l == "UserCard").unwrap();
     let ours = labels.iter().position(|l| l == "User").unwrap();
     assert!(server < ours, "the server's entries come first: {labels:?}");
@@ -610,10 +611,11 @@ fn e2e_a_late_kotlin_lsp_answer_keeps_the_row_the_user_picked() {
     // the answer reorders the list: the row the user moved to stays picked, with its import
     let f = Fixture::new("lsp-picked");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    let gate = f.path("answer-now");
     // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
     unsafe {
         std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_DELAY", "1");
+        std::env::set_var("FAKE_LSP_GATE", &gate);
         std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserRepository");
     }
     let mut h = f.harness();
@@ -621,7 +623,7 @@ fn e2e_a_late_kotlin_lsp_answer_keeps_the_row_the_user_picked() {
     wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
     // SAFETY: as above; the server has started and read its environment
     unsafe {
-        for v in ["DROID_LITE_LSP", "FAKE_LSP_DELAY", "FAKE_LSP_COMPLETION_LABEL"] {
+        for v in ["DROID_LITE_LSP", "FAKE_LSP_GATE", "FAKE_LSP_COMPLETION_LABEL"] {
             std::env::remove_var(v);
         }
     }
@@ -632,8 +634,12 @@ fn e2e_a_late_kotlin_lsp_answer_keeps_the_row_the_user_picked() {
     let c = h.state().completion.as_ref().expect("our own entries");
     assert!(!c.items.iter().any(|i| i.label == "typed:Use"), "picked before the answer");
     let at = c.items.iter().position(|i| i.label == "UserRepository").expect("UserRepository listed");
-    assert!(at > 0);
-    h.state_mut().completion.as_mut().unwrap().selected = at;
+    // the user moves to it with the arrow keys; the server answers only after that
+    for _ in 0..at {
+        key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    }
+    assert_eq!(h.state().completion.as_ref().unwrap().selected, at);
+    std::fs::write(&gate, "").unwrap();
     wait(&mut h, "lsp completion", |a| {
         a.completion
             .as_ref()
@@ -7206,6 +7212,7 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
             template: None,
         }],
         own: Vec::new(),
+        moved: false,
         selected: 0,
         asked: true,
     });

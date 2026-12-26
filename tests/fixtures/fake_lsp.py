@@ -99,7 +99,13 @@ while True:
         typed = word_at(text, pos["line"], pos["character"]) if pos["line"] < text.count("\n") + 1 else ""
         items = [{"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]
         for label in filter(None, os.environ.get("FAKE_LSP_COMPLETION_LABEL", "").split(",")):  # names the editor lists too
-            items.append({"label": label, "detail": "from fake lsp"})
+            label, _, insert = label.partition("=")  # `Name=Name()`: its own insert text
+            items.append({"label": label, "detail": "from fake lsp", **({"insertText": insert} if insert else {})})
+        gate = os.environ.get("FAKE_LSP_GATE")  # a test answers only once it created this file
+        for _ in range(500):
+            if not gate or os.path.exists(gate):
+                break
+            time.sleep(0.02)
         send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
     elif method == "textDocument/definition":
         uri = params["textDocument"]["uri"]

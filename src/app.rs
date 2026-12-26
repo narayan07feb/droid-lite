@@ -491,6 +491,8 @@ struct Completion {
     /// an earlier answer
     own: Vec<Item>,
     selected: usize,
+    /// the user moved the selection (arrow keys): an answer keeps that entry selected
+    moved: bool,
     /// kotlin-lsp was asked; not yet when it was starting or behind
     asked: bool,
 }
@@ -2489,14 +2491,12 @@ impl App {
                             })
                             .collect();
                         // the row the user moved to, to follow it when the answer reorders the list
-                        let picked = (c.selected > 0)
-                            .then(|| c.items.get(c.selected).cloned())
-                            .flatten();
+                        let picked = c.moved.then(|| c.items.get(c.selected).cloned()).flatten();
                         // the server's entries first; ours that it did not send stay after them: it
                         // can miss a name the file already imports, or a library it did not load. On
-                        // the same name, ours takes the server's place when it adds the import (in
-                        // place: the cap below must not cut it). A template inserts something else,
-                        // so it never replaces a server entry
+                        // the same name, the server's entry gets our import (in place: the cap below
+                        // must not cut it; its own insert text stays). A template inserts something
+                        // else, so it never joins a server entry
                         let mut replaced = std::collections::HashSet::new();
                         lsp_items.retain_mut(|l| {
                             let Some(i) = c.own.iter().find(|i| {
@@ -2504,7 +2504,7 @@ impl App {
                             }) else {
                                 return true;
                             };
-                            *l = i.clone();
+                            l.import = i.import.clone();
                             replaced.insert(i.label.clone())
                         });
                         // imports and templates before the plain ones: the cap keeps them first
@@ -4185,9 +4185,11 @@ impl App {
         {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
+                c.moved = true;
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 c.selected = c.selected.saturating_sub(1);
+                c.moved = true;
             }
             accept = ui.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Enter)
@@ -4860,6 +4862,7 @@ impl App {
             path: self.tabs[self.active].path.clone(),
             start,
             own: items.clone(),
+            moved: false,
             items,
             selected: 0,
             asked,
