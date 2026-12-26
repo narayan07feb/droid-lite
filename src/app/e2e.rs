@@ -551,6 +551,23 @@ fn e2e_an_outside_change_that_reloads_the_file_closes_its_completion() {
 }
 
 #[test]
+fn e2e_a_completion_ends_when_an_edit_that_is_no_typing_puts_another_word_there() {
+    // a line command (Delete Line, Move Line) changes the text without typing: same offsets,
+    // another word, so Enter must not accept the old list
+    let f = Fixture::new("keep-own-line-edit");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    place_cursor(&mut h, "user: User", "user: Use".len());
+    h.state_mut().update_completion(true);
+    assert!(h.state().completion.is_some(), "a list for `Use`");
+    let app = h.state_mut();
+    let t = &mut app.tabs[app.active];
+    t.text = t.text.replace("user: User", "user: Long");
+    steps(&mut h, 2);
+    assert!(h.state().completion.is_none(), "no list for the word that is gone");
+}
+
+#[test]
 fn e2e_a_template_and_a_name_of_one_label_both_stay_after_a_kotlin_lsp_answer() {
     // a top-level `row` in another package (it needs an import) and the `row` template: the answer,
     // with or without a `row` of its own, keeps both

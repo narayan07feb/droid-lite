@@ -490,7 +490,7 @@ struct Completion {
     /// Our own entries as first listed: each answer of kotlin-lsp is merged with these, not with
     /// an earlier answer
     own: Vec<Item>,
-    /// the word `own` was listed for: an answer for other text keeps none of them
+    /// the word it was listed for: the list ends when another word stands there
     typed: String,
     selected: usize,
     /// kotlin-lsp was asked; not yet when it was starting or behind
@@ -4835,7 +4835,12 @@ impl App {
         let (Some(c), Some(t)) = (&self.completion, self.tabs.get(self.active)) else {
             return false;
         };
-        t.path == c.path && t.cursor >= c.start && word_bounds(&t.text, t.cursor).0 == c.start
+        // and the word is still the one it was listed for: an edit that is no typing (a line
+        // command, a reload) can put another word at the same offsets
+        t.path == c.path
+            && t.cursor >= c.start
+            && word_bounds(&t.text, t.cursor).0 == c.start
+            && t.text.get(c.start..t.cursor) == Some(c.typed.as_str())
     }
 
     /// Asks kotlin-lsp for completions at the cursor; false while it is starting or behind
