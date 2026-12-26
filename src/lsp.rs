@@ -825,19 +825,19 @@ pub fn offset(text: &str, line: u32, col: u32) -> usize {
     text.len()
 }
 
-/// The name a completion label starts with: a backticked name whole (`` `is valid` ``), else its
-/// leading identifier characters (`load` of `load(x: Int)`, `List` of `List<T>`). None without one.
+/// The name a completion label starts with: its leading identifier characters (`load` of
+/// `load(x: Int)`, `List` of `List<T>`). None when it does not start with a letter or `_`: a
+/// backticked name (`` `is valid` ``) is left out, as the editor replaces only the identifier part
+/// of the typed word and would double a typed backtick.
 fn bare_name(label: &str) -> Option<String> {
-    let name = if let Some(rest) = label.strip_prefix('`') {
-        let end = rest.find('`')?;
-        &label[..end + 2]
-    } else {
-        let end = label
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(label.len());
-        &label[..end]
-    };
-    (!name.is_empty() && name != "``").then(|| name.to_string())
+    let end = label
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(label.len());
+    let name = &label[..end];
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        .then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -850,7 +850,9 @@ mod tests {
             ("load(x: Int)", Some("load")),
             ("List<T>", Some("List")),
             ("UseCall<T>(x: T)", Some("UseCall")),
-            ("`Use case`(x: Int)", Some("`Use case`")),
+            ("`Use case`(x: Int)", None),
+            ("123abc()", None),
+            ("_hidden", Some("_hidden")),
             ("plain", Some("plain")),
             ("", None),
             (" (com.demo)", None),
