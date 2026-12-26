@@ -646,19 +646,18 @@ impl Lsp {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        let edit = i
-                                            .pointer("/textEdit/newText")
-                                            .or(i.get("insertText"))
-                                            .and_then(Value::as_str);
+                                        let new_text =
+                                            i.pointer("/textEdit/newText").and_then(Value::as_str);
                                         // kotlin-lsp sends an empty newText and applies the entry
                                         // with its own command, which we do not run: the bare name
-                                        // then, never parameters a label may carry
-                                        let insert = match edit {
-                                            Some("") => label
-                                                .split(['(', ' '])
-                                                .next()
+                                        // then; an entry without one is left out
+                                        let insert = match new_text {
+                                            Some("") => Some(bare_name(&label)?),
+                                            Some(t) => Some(t.to_string()),
+                                            None => i
+                                                .get("insertText")
+                                                .and_then(Value::as_str)
                                                 .map(String::from),
-                                            e => e.map(String::from),
                                         };
                                         Some((label, detail, insert))
                                     })
@@ -826,9 +825,42 @@ pub fn offset(text: &str, line: u32, col: u32) -> usize {
     text.len()
 }
 
+/// The name a completion label starts with: a backticked name whole (`` `is valid` ``), else its
+/// leading identifier characters (`load` of `load(x: Int)`, `List` of `List<T>`). None without one.
+fn bare_name(label: &str) -> Option<String> {
+    let name = if let Some(rest) = label.strip_prefix('`') {
+        let end = rest.find('`')?;
+        &label[..end + 2]
+    } else {
+        let end = label
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(label.len());
+        &label[..end]
+    };
+    (!name.is_empty() && name != "``").then(|| name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_name_is_the_label_s_leading_identifier() {
+        let cases = [
+            ("load(x: Int)", Some("load")),
+            ("List<T>", Some("List")),
+            ("UseCall<T>(x: T)", Some("UseCall")),
+            ("`Use case`(x: Int)", Some("`Use case`")),
+            ("plain", Some("plain")),
+            ("", None),
+            (" (com.demo)", None),
+            ("`open", None),
+            ("``", None),
+        ];
+        for (label, want) in cases {
+            assert_eq!(bare_name(label).as_deref(), want, "{label:?}");
+        }
+    }
 
     #[test]
     fn the_reason_of_an_exit_is_the_last_line_that_is_not_a_stack_trace() {
