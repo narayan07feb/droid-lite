@@ -604,6 +604,45 @@ fn e2e_a_template_and_a_name_of_one_label_both_stay_after_a_kotlin_lsp_answer() 
 }
 
 #[test]
+fn e2e_accepting_a_kotlin_lsp_entry_with_an_empty_edit_inserts_its_name() {
+    // kotlin-lsp sends `newText: ""` and applies the entry with its own command: we insert the bare
+    // name, never the parameters or the package of its label details, nor a label's parameters
+    for (entry, name) in [("UseServerOnly|(seat: Int) (com.demo.data)", "UseServerOnly"), ("UseCall(x: Int)", "UseCall")] {
+        let f = Fixture::new(&format!("lsp-empty-edit-{}", name.len()));
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+        // SAFETY: the Fixture holds the SERIAL lock, so no other test reads the environment now.
+        unsafe {
+            std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+            std::env::set_var("FAKE_LSP_EMPTY_EDIT", "1");
+            std::env::set_var("FAKE_LSP_COMPLETION_LABEL", entry);
+        }
+        let mut h = f.harness();
+        open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+        wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+        // SAFETY: as above; the server has started and read its environment
+        unsafe {
+            for v in ["DROID_LITE_LSP", "FAKE_LSP_EMPTY_EDIT", "FAKE_LSP_COMPLETION_LABEL"] {
+                std::env::remove_var(v);
+            }
+        }
+        place_cursor(&mut h, "Column(modifier) {", "Column(modifier) {".len());
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        type_text(&mut h, "Use");
+        let label = entry.split('|').next().unwrap();
+        wait(&mut h, "lsp completion", |a| {
+            a.completion.as_ref().is_some_and(|c| c.items.iter().any(|i| i.label == label))
+        });
+        let c = h.state_mut().completion.as_mut().unwrap();
+        c.selected = c.items.iter().position(|i| i.label == label).unwrap();
+        h.state_mut().accept_completion();
+        // the new line after `Column(modifier) {` holds exactly the name
+        let text = tab(&h).text.clone();
+        let line = text.lines().skip_while(|l| !l.ends_with("Column(modifier) {")).nth(1);
+        assert_eq!(line.map(str::trim), Some(name), "{text}");
+    }
+}
+
+#[test]
 fn e2e_a_kotlin_lsp_that_exits_at_start_says_why_in_one_line() {
     // the reason on one stream, after a line on the other: a stream that is not read fails one turn
     for (name, first, last) in [("lsp-exit-out", " >&2", ""), ("lsp-exit-err", "", " >&2")] {

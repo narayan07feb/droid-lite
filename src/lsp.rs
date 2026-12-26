@@ -646,11 +646,20 @@ impl Lsp {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        let insert = i
+                                        let edit = i
                                             .pointer("/textEdit/newText")
                                             .or(i.get("insertText"))
-                                            .and_then(Value::as_str)
-                                            .map(String::from);
+                                            .and_then(Value::as_str);
+                                        // kotlin-lsp sends an empty newText and applies the entry
+                                        // with its own command, which we do not run: the bare name
+                                        // then, never parameters a label may carry
+                                        let insert = match edit {
+                                            Some("") => label
+                                                .split(['(', ' '])
+                                                .next()
+                                                .map(String::from),
+                                            e => e.map(String::from),
+                                        };
                                         Some((label, detail, insert))
                                     })
                                     .collect()

@@ -99,7 +99,11 @@ while True:
         typed = word_at(text, pos["line"], pos["character"]) if pos["line"] < text.count("\n") + 1 else ""
         items = [{"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]
         for label in filter(None, os.environ.get("FAKE_LSP_COMPLETION_LABEL", "").split(",")):  # names the editor lists too
-            items.append({"label": label, "detail": "from fake lsp"})
+            label, _, where = label.partition("|")  # `Name|(x: Int) (com.pkg)`: kotlin-lsp's labelDetails
+            items.append({"label": label, "labelDetails": {"detail": where}} if where else {"label": label, "detail": "from fake lsp"})
+        if os.environ.get("FAKE_LSP_EMPTY_EDIT"):  # as kotlin-lsp: an empty edit, applied by its own command
+            for i in items:
+                i["textEdit"] = {"newText": ""}
         send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
     elif method == "textDocument/definition":
         uri = params["textDocument"]["uri"]
