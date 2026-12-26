@@ -2467,6 +2467,12 @@ impl App {
                 lsp::Event::Completion { path, at, cursor, items } => {
                     // an answer for an earlier keystroke of the same word would replace a newer list
                     let current = self.tabs.get(self.active).is_some_and(|t| t.cursor == cursor);
+                    // the typed word: a template of exactly that name stays first, so Tab expands it
+                    let typed = self
+                        .tabs
+                        .get(self.active)
+                        .and_then(|t| t.text.get(at..cursor))
+                        .map(str::to_string);
                     if let Some(c) = self
                         .completion
                         .as_mut()
@@ -2505,14 +2511,22 @@ impl App {
                         let rich = |i: &Item| i.import.is_some() || i.template.is_some();
                         for keep_rich in [true, false] {
                             for i in c.own.iter().filter(|i| rich(i) == keep_rich) {
-                                // a template stays next to a server entry of its name, once
+                                // once per name and kind: a template never hides a name, nor a
+                                // name a template
                                 let listed = lsp_items.iter().any(|l| {
-                                    l.label == i.label && (i.template.is_none() || l.template.is_some())
+                                    l.label == i.label && l.template.is_some() == i.template.is_some()
                                 });
                                 if !listed {
                                     lsp_items.push(i.clone());
                                 }
                             }
+                        }
+                        if let Some(at) = lsp_items
+                            .iter()
+                            .position(|i| i.template.is_some() && Some(&i.label) == typed.as_ref())
+                        {
+                            let exact = lsp_items.remove(at);
+                            lsp_items.insert(0, exact);
                         }
                         c.items = lsp_items;
                         c.items.truncate(80);
