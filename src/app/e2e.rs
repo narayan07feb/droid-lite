@@ -461,7 +461,7 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
     unsafe {
         std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard");
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository");
     }
     let mut h = f.harness();
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
@@ -484,8 +484,12 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     assert_eq!(labels[0], "lspSuggestion", "{labels:?}");
     // `User` is imported already (no import to add): before, the answer dropped it
     assert!(labels.iter().any(|l| l == "User"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "UserRepository"), "{labels:?}");
     assert_eq!(labels.iter().filter(|l| *l == "UserCard").count(), 1, "{labels:?}");
+    // on the same name, ours wins when it adds the import: accepting it still imports the class
+    let items = &h.state().completion.as_ref().unwrap().items;
+    let repo: Vec<_> = items.iter().filter(|i| i.label == "UserRepository").collect();
+    assert_eq!(repo.len(), 1, "{labels:?}");
+    assert_eq!(repo[0].import.as_deref(), Some("com.demo.data.UserRepository"));
     let server = labels.iter().position(|l| l == "UserCard").unwrap();
     let ours = labels.iter().position(|l| l == "User").unwrap();
     assert!(server < ours, "the server's entries come first: {labels:?}");

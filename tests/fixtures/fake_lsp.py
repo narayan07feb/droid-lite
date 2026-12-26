@@ -98,8 +98,8 @@ while True:
         pos, text = params["position"], docs.get(params["textDocument"]["uri"], "")
         typed = word_at(text, pos["line"], pos["character"]) if pos["line"] < text.count("\n") + 1 else ""
         items = [{"label": "lspSuggestion", "detail": "from fake lsp"}, {"label": "typed:" + typed, "detail": "from fake lsp"}]
-        if os.environ.get("FAKE_LSP_COMPLETION_LABEL"):  # a name the editor lists too
-            items.append({"label": os.environ["FAKE_LSP_COMPLETION_LABEL"], "detail": "from fake lsp"})
+        for label in filter(None, os.environ.get("FAKE_LSP_COMPLETION_LABEL", "").split(",")):  # names the editor lists too
+            items.append({"label": label, "detail": "from fake lsp"})
         send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
     elif method == "textDocument/definition":
         uri = params["textDocument"]["uri"]

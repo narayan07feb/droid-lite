@@ -2483,11 +2483,14 @@ impl App {
                             })
                             .collect();
                         // the server's entries first; ours that it did not send stay after them: it
-                        // can miss a name the file already imports, or a library it did not load
+                        // can miss a name the file already imports, or a library it did not load. On
+                        // the same name, ours wins when it adds an import or expands a template
+                        let rich = |i: &Item| i.import.is_some() || i.template.is_some();
+                        lsp_items.retain(|l| !c.own.iter().any(|i| i.label == l.label && rich(i)));
                         let ours: Vec<Item> = c
                             .own
                             .iter()
-                            .filter(|i| lsp_items.iter().all(|l| l.label != i.label))
+                            .filter(|i| rich(i) || lsp_items.iter().all(|l| l.label != i.label))
                             .cloned()
                             .collect();
                         lsp_items.extend(ours);
