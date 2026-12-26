@@ -461,7 +461,7 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
     unsafe {
         std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
-        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository");
+        std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserCard,UserRepository,row");
     }
     let mut h = f.harness();
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
@@ -493,6 +493,18 @@ fn e2e_a_kotlin_lsp_answer_keeps_our_own_entries_after_its_own() {
     let server = labels.iter().position(|l| l == "UserCard").unwrap();
     let ours = labels.iter().position(|l| l == "User").unwrap();
     assert!(server < ours, "the server's entries come first: {labels:?}");
+    // a template of the same name as a server entry does not take its place: both stay
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    type_text(&mut h, "row");
+    wait(&mut h, "lsp completion for row", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:row"))
+    });
+    let items = &h.state().completion.as_ref().unwrap().items;
+    let rows: Vec<bool> = items.iter().filter(|i| i.label == "row").map(|i| i.template.is_some()).collect();
+    assert_eq!(rows, [false, true], "the server's row, then our template");
 }
 
 #[test]
@@ -565,6 +577,31 @@ fn e2e_a_full_kotlin_lsp_answer_leaves_room_for_our_import_entry_first() {
     assert_eq!(items.len(), 80);
     let repo = items.iter().find(|i| i.label == "UserRepository").expect("our import entry under the cap");
     assert_eq!(repo.import.as_deref(), Some("com.demo.data.UserRepository"));
+}
+
+#[test]
+fn e2e_a_late_kotlin_lsp_answer_keeps_the_row_the_user_picked() {
+    // the answer reorders the list: the row the user moved to stays picked, with its import
+    // SAFETY: tests run one at a time (SERIAL); slow_lsp_at_end starts the server with it
+    unsafe { std::env::set_var("FAKE_LSP_COMPLETION_LABEL", "UserRepository") };
+    let (_f, mut h, _) = slow_lsp_at_end("lsp-picked", "1");
+    // SAFETY: as above; the server has started and read its environment
+    unsafe { std::env::remove_var("FAKE_LSP_COMPLETION_LABEL") };
+    type_text(&mut h, "\nval x = Use");
+    let c = h.state().completion.as_ref().expect("our own entries");
+    assert!(!c.items.iter().any(|i| i.label == "typed:Use"), "picked before the answer");
+    let at = c.items.iter().position(|i| i.label == "UserRepository").expect("UserRepository listed");
+    assert!(at > 0);
+    h.state_mut().completion.as_mut().unwrap().selected = at;
+    wait(&mut h, "lsp completion", |a| {
+        a.completion
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.label == "typed:Use"))
+    });
+    let c = h.state().completion.as_ref().unwrap();
+    let picked = &c.items[c.selected];
+    assert_eq!(picked.label, "UserRepository");
+    assert_eq!(picked.import.as_deref(), Some("com.demo.data.UserRepository"));
 }
 
 #[test]

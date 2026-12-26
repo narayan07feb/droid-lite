@@ -2482,30 +2482,50 @@ impl App {
                                 template: None,
                             })
                             .collect();
+                        // the row the user moved to, to follow it when the answer reorders the list
+                        let picked = (c.selected > 0)
+                            .then(|| c.items.get(c.selected).cloned())
+                            .flatten();
                         // the server's entries first; ours that it did not send stay after them: it
                         // can miss a name the file already imports, or a library it did not load. On
-                        // the same name, ours takes the server's place when it adds an import or
-                        // expands a template (in place: the cap below must not cut it)
-                        let rich = |i: &Item| i.import.is_some() || i.template.is_some();
+                        // the same name, ours takes the server's place when it adds the import (in
+                        // place: the cap below must not cut it). A template inserts something else,
+                        // so it never replaces a server entry
                         let mut replaced = std::collections::HashSet::new();
                         lsp_items.retain_mut(|l| {
-                            let Some(i) = c.own.iter().find(|i| i.label == l.label && rich(i)) else {
+                            let Some(i) = c.own.iter().find(|i| {
+                                i.label == l.label && i.import.is_some() && i.template.is_none()
+                            }) else {
                                 return true;
                             };
                             *l = i.clone();
                             replaced.insert(i.label.clone())
                         });
-                        // those that add an import or a template before the plain ones: the cap
-                        // keeps them first
+                        // imports and templates before the plain ones: the cap keeps them first
+                        let rich = |i: &Item| i.import.is_some() || i.template.is_some();
                         for keep_rich in [true, false] {
                             for i in c.own.iter().filter(|i| rich(i) == keep_rich) {
-                                if lsp_items.iter().all(|l| l.label != i.label) {
+                                // a template stays next to a server entry of its name, once
+                                let listed = lsp_items.iter().any(|l| {
+                                    l.label == i.label && (i.template.is_none() || l.template.is_some())
+                                });
+                                if !listed {
                                     lsp_items.push(i.clone());
                                 }
                             }
                         }
                         c.items = lsp_items;
                         c.items.truncate(80);
+                        let same = |i: &Item, p: &Item| {
+                            i.label == p.label
+                                && i.import == p.import
+                                && i.template.is_some() == p.template.is_some()
+                        };
+                        if let Some(at) =
+                            picked.and_then(|p| c.items.iter().position(|i| same(i, &p)))
+                        {
+                            c.selected = at;
+                        }
                         c.selected = c.selected.min(c.items.len().saturating_sub(1));
                     }
                 }
