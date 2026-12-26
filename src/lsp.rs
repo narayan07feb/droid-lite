@@ -646,11 +646,17 @@ impl Lsp {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        let insert = i
-                                            .pointer("/textEdit/newText")
-                                            .or(i.get("insertText"))
-                                            .and_then(Value::as_str)
-                                            .map(String::from);
+                                        let new_text = i.pointer("/textEdit/newText");
+                                        // kotlin-lsp sends an empty newText and applies the entry
+                                        // with its own command, which we do not run: the bare name
+                                        // then; an entry without one is left out. Else as before
+                                        let insert = match new_text.and_then(Value::as_str) {
+                                            Some("") => Some(bare_name(&label)?),
+                                            _ => new_text
+                                                .or(i.get("insertText"))
+                                                .and_then(Value::as_str)
+                                                .map(String::from),
+                                        };
                                         Some((label, detail, insert))
                                     })
                                     .collect()
@@ -817,9 +823,44 @@ pub fn offset(text: &str, line: u32, col: u32) -> usize {
     text.len()
 }
 
+/// The name a completion label starts with: its leading identifier characters (`load` of
+/// `load(x: Int)`, `List` of `List<T>`). None when it does not start with a letter or `_`: a
+/// backticked name (`` `is valid` ``) is left out, as the editor replaces only the identifier part
+/// of the typed word and would double a typed backtick.
+fn bare_name(label: &str) -> Option<String> {
+    let end = label
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(label.len());
+    let name = &label[..end];
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        .then(|| name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_name_is_the_label_s_leading_identifier() {
+        let cases = [
+            ("load(x: Int)", Some("load")),
+            ("List<T>", Some("List")),
+            ("UseCall<T>(x: T)", Some("UseCall")),
+            ("`Use case`(x: Int)", None),
+            ("123abc()", None),
+            ("_hidden", Some("_hidden")),
+            ("plain", Some("plain")),
+            ("", None),
+            (" (com.demo)", None),
+            ("`open", None),
+            ("``", None),
+        ];
+        for (label, want) in cases {
+            assert_eq!(bare_name(label).as_deref(), want, "{label:?}");
+        }
+    }
 
     #[test]
     fn the_reason_of_an_exit_is_the_last_line_that_is_not_a_stack_trace() {
