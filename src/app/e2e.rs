@@ -13146,7 +13146,13 @@ type Step = fn(&mut Harness<'static, App>);
 fn e2e_c1_each_user_action_drops_a_waiting_jump() {
     let (_f, file, mut h) = c1_geo("c1table");
     let none: Step = |_| {};
-    let rows: [(&str, Step, Step); 9] = [
+    let rows: [(&str, Step, Step); 10] = [
+        ("a gutter usage count with several targets", none, |h| {
+            let file = tab(h).path.clone();
+            let hit = |offset| Hit { name: "find".into(), detail: String::new(), path: file.clone(), offset, score: 0 };
+            let ctx = h.ctx.clone();
+            h.state_mut().handle(super::gutter::Request::Pick("Usages of find".into(), vec![hit(0), hit(10)]), &ctx);
+        }),
         ("revert a change bar", none, |h| {
             let hunk = crate::git::Hunk { new_start: 0, new_len: 1, old: vec!["package com.demo.loc".into()] };
             h.state_mut().revert_hunk(&hunk);
@@ -13190,4 +13196,24 @@ fn e2e_c1_each_user_action_drops_a_waiting_jump() {
         }
     }
     assert!(opened.is_empty(), "the late answer opened after: {opened:?}");
+}
+
+#[test]
+fn e2e_c1_a_gutter_picker_over_the_jumps_own_picker_drops_kotlin_lsps_late_answer() {
+    let (f, mut h) = c1_lsp("c1lspgutter");
+    wait(&mut h, "the first answer", |a| a.tabs[a.active].cursor == 0);
+    place_cursor(&mut h, "UserCard(User(", 1);
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let hit = |offset| Hit { name: "UserCard".into(), detail: String::new(), path: card.clone(), offset, score: 0 };
+    let at = tab(&h).cursor;
+    // the jump's own picker; kotlin-lsp's answer still waits
+    h.state_mut().goto_defs("UserCard".into(), card.clone(), at, vec![hit(10), hit(20)]);
+    steps(&mut h, 3);
+    assert!(h.state().search.is_some(), "the jump's own picker");
+    // the user clicks a gutter usage count with several targets: a picker over the picker
+    let ctx = h.ctx.clone();
+    h.state_mut().handle(super::gutter::Request::Pick("Usages of UserCard".into(), vec![hit(10), hit(20)]), &ctx);
+    steps(&mut h, 3);
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).cursor, at, "kotlin-lsp's late answer opened over the user's picker");
 }

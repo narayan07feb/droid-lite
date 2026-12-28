@@ -522,7 +522,9 @@ impl App {
         out
     }
 
+    /// A click on a code lens or in the editor's context menu.
     pub(super) fn handle(&mut self, r: Request, ctx: &egui::Context) {
+        self.nav += 1; // the user's click
         match r {
             Request::Pick(_, hits) if hits.len() == 1 => {
                 self.open_file(&hits[0].path, Some(hits[0].offset))
