@@ -63,7 +63,14 @@ impl App {
                 std::thread::spawn(move || {
                     let mut changed = changed;
                     if let Some(root) = root {
-                        for d in new_dirs.iter().filter(|d| d.is_dir()) {
+                        // as the project's walk: no folder it leaves out, no link to a folder
+                        // (it may lead out of the project)
+                        let walked = |d: &&PathBuf| {
+                            d.symlink_metadata().is_ok_and(|m| m.is_dir())
+                                && d.strip_prefix(&root).is_ok_and(|r| !crate::project::skipped(r))
+                                && !crate::project::git_ignored(&root, d)
+                        };
+                        for d in new_dirs.iter().filter(walked) {
                             changed.extend(
                                 crate::project::walk(d).filter(|f| crate::project::accepts_in(&root, f)),
                             );

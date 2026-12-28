@@ -1994,17 +1994,39 @@ fn e2e_d_a_folder_moved_in_has_its_files_indexed() {
     let out = root.with_file_name(format!("droid-lite-e2e-movein-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(out.join("deep")).unwrap();
-    std::fs::write(out.join("Moved.kt"), "package com.demo.moved\nclass Moved\n").unwrap();
+    std::fs::write(out.join("Moved.kt"), "package com.demo.moved\nclass Moved { val movedword = 1 }\n").unwrap();
     std::fs::write(out.join("deep/Deeper.kt"), "package com.demo.moved.deep\nclass Deeper\n").unwrap();
+    // left out as the project's walk leaves them out, and moved in first: an ignored folder, a
+    // link to a folder outside the project
+    std::fs::write(root.join(".gitignore"), "gen-out/\n").unwrap();
+    let ign = root.with_file_name(format!("droid-lite-e2e-movein-ign-{}", std::process::id()));
+    let outside = root.with_file_name(format!("droid-lite-e2e-movein-ext-{}", std::process::id()));
+    for (d, name) in [(&ign, "Ignored"), (&outside, "External")] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join(format!("{name}.kt")), format!("package com.demo.x\nclass {name}\n")).unwrap();
+    }
+    std::fs::rename(&ign, f.path("app/src/main/java/com/demo/gen-out")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.path("app/src/main/java/com/demo/linked")).unwrap();
     let dir = f.path("app/src/main/java/com/demo/moved");
     std::fs::rename(&out, &dir).unwrap();
     wait(&mut h, "moved files indexed", |a| {
         let i = a.index.read();
         i.find_type("Moved").is_some() && i.find_type("Deeper").is_some()
     });
+    // search and find usages read the word index
+    wait(&mut h, "moved words", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("movedword").count() == 1
+    });
     let files = &h.state().project.as_ref().unwrap().files;
     assert!(files.iter().any(|p| p.ends_with("demo/moved/Moved.kt")));
     assert!(files.iter().any(|p| p.ends_with("demo/moved/deep/Deeper.kt")));
+    assert!(!files.iter().any(|p| p.ends_with("Ignored.kt") || p.ends_with("External.kt")));
+    let i = h.state().index.read();
+    assert!(i.find_type("Ignored").is_none() && i.find_type("External").is_none());
+    drop(i);
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 #[test]
