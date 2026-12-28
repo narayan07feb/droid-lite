@@ -153,6 +153,15 @@ enum Looked {
     /// No source can be had: a stub (its path, text and the member's offset) and why.
     Stub(PathBuf, String, Option<usize>, String),
     Chain(Vec<ChainRead>),
+    /// A library source from a jar, read on a worker for a new tab (None: it could not be read):
+    /// where it opens, and the declaration name and `line:col` to go to then.
+    Read {
+        path: PathBuf,
+        at: usize,
+        text: Option<String>,
+        name: String,
+        line: Option<(usize, usize)>,
+    },
     /// Not found: why, and the call with where it was asked (one with a fallback is looked up
     /// by name there).
     NotFound(String, Option<(LibCall, Option<Origin>)>),
@@ -352,7 +361,16 @@ impl App {
         std::thread::spawn(move || {
             #[cfg(test)]
             super::hold::wait(&super::hold::LOOKUP);
-            let _ = tx.send(lookup.run());
+            let looked = match lookup.run() {
+                // the one result's text too: a jar read would stall the editor
+                Looked::Found(h) if !fetch_only && h.len() == 1 && crate::libs::is_archive_path(&h[0].0) => {
+                    let (path, at, _) = h.into_iter().next().unwrap();
+                    let text = crate::libs::read_entry(&path);
+                    Looked::Read { path, at, text, name: String::new(), line: None }
+                }
+                l => l,
+            };
+            let _ = tx.send(looked);
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -460,6 +478,16 @@ impl App {
             Some(Looked::Fetch(fetch, jump)) => self.start_fetch(fetch, jump, true),
             Some(Looked::Found(hits)) => self.open_found(hits),
             Some(Looked::Stub(path, text, at, why)) => self.open_stub(path, text, at, why),
+            Some(Looked::Read { path, at, text, name, line }) => {
+                self.fetches.nav = None;
+                match text.or_else(|| self.fetches.stub_text(&path)) {
+                    Some(text) => {
+                        self.land_file(&path, Some(at), Some(super::Preread { text, readonly: true }));
+                        self.after_open(&path, at, &name, line);
+                    }
+                    None => self.status = format!("Cannot read {}", path.display()),
+                }
+            }
             Some(Looked::Chain(reads)) => {
                 let stubs = &mut self.fetches.chain_stubs;
                 if stubs.len() + reads.iter().filter(|r| r.stub && !stubs.contains_key(&r.path)).count() > 50 {
@@ -504,6 +532,33 @@ impl App {
             Some(Looked::NotFound(why, _)) => self.status = why,
             Some(Looked::Nothing) | None => {}
         }
+    }
+
+    /// Opens a library source from a jar in a new tab with its text read on a worker (a big jar
+    /// would stall the frame), then goes to `name` or `line` ([`App::after_open`]); dropped like a
+    /// lookup once the user moved on (`nav`). False when nothing waits: its tab is open, or it is
+    /// no jar entry (the caller opens it).
+    pub(super) fn open_lib_later(&mut self, path: &Path, at: usize, name: &str, line: Option<(usize, usize)>) -> bool {
+        if !crate::libs::is_archive_path(path) || self.tabs.iter().any(|t| t.path == path) {
+            return false;
+        }
+        // an older jump (one waiting for a download too) gives way to this one
+        self.fetches.cancel();
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        let (path, name) = (path.to_path_buf(), name.to_string());
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::LOOKUP);
+            let text = crate::libs::read_entry(&path);
+            let _ = tx.send(Looked::Read { path, at, text, name, line });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.fetches.looking = Some(rx);
+        self.fetches.nav = Some(self.nav);
+        true
     }
 
     /// One fitting declaration opens; several that fit as well go to the picker.

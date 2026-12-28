@@ -1261,6 +1261,12 @@ impl App {
     fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         // the user went elsewhere: a jump still waiting does not pull them back
         self.nav += 1;
+        self.land_file(path, offset, text);
+    }
+
+    /// [`App::open_file_text`] without raising `nav`: the end of a read the jump waited for, whose
+    /// kotlin-lsp answer (asked for the same jump) may still come, as after a direct open.
+    fn land_file(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
@@ -1317,6 +1323,19 @@ impl App {
         self.recent.truncate(MAX_RECENT);
         let tab = &mut self.tabs[self.active];
         tab.goto = Some(offset.unwrap_or(tab.cursor));
+    }
+
+    /// After a chosen hit opened: a library hit with no offset ([`libs_ui::lib_hit`]) goes to its
+    /// declaration, a `line:col` of the query to that line.
+    fn after_open(&mut self, path: &Path, at: usize, name: &str, line: Option<(usize, usize)>) {
+        if at == 0 {
+            self.goto_lib_decl(path, name);
+        }
+        if let Some((line, col)) = line
+            && let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.path == path)
+        {
+            t.goto = edit::line_offset(&t.text, &format!("{line}:{col}"));
+        }
     }
 
     fn back(&mut self) {
@@ -1837,6 +1856,12 @@ impl App {
             return;
         }
         match rx.try_recv() {
+            // the file was reloaded from disk meanwhile: the answer is for text that is gone
+            Ok(_) if !self.tabs.get(self.active).is_some_and(|t| t.path == path && t.rev == rev) => {
+                if self.status.starts_with("Reading `") {
+                    self.status.clear();
+                }
+            }
             Ok(res) => {
                 // run it with this answer (it does not ask again)
                 self.one_res = Some((path, rev, at, res));
@@ -1955,8 +1980,10 @@ impl App {
                     }
                     1 => {
                         let Hit { path, name, .. } = found.into_iter().next().unwrap();
-                        self.open_file(&path, None);
-                        self.goto_lib_decl(&path, &name);
+                        if !self.open_lib_later(&path, 0, &name, None) {
+                            self.open_file(&path, None);
+                            self.goto_lib_decl(&path, &name);
+                        }
                     }
                     n => self.pick(format!("`{word}` in {n} libraries"), found),
                 }
@@ -3242,19 +3269,19 @@ impl App {
                     self.run(*a, ctx);
                 }
             } else {
-                self.open_file(&p, Some(o));
-                if o == 0 {
-                    // a library hit has no offset ([`libs_ui::lib_hit`])
-                    self.goto_lib_decl(&p, &name);
-                }
                 // `Main.kt:12`: the hit opens at that line, as in Android Studio
-                if matches!(
+                let line = matches!(
                     s.kind,
                     SearchKind::Class | SearchKind::Symbol | SearchKind::File | SearchKind::Everywhere
-                ) && let Some((line, col)) = index::goto_line(&s.query)
-                    && let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.path == p)
-                {
-                    t.goto = edit::line_offset(&t.text, &format!("{line}:{col}"));
+                )
+                .then(|| index::goto_line(&s.query))
+                .flatten();
+                // a new navigation by the user: a jump still waiting (kotlin-lsp) is dropped now,
+                // not when the read lands
+                self.nav += 1;
+                if !self.open_lib_later(&p, o, &name, line) {
+                    self.open_file(&p, Some(o));
+                    self.after_open(&p, o, &name, line);
                 }
             }
             return;
