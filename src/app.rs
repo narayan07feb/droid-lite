@@ -796,6 +796,9 @@ pub struct App {
     watcher: Option<crate::watch::Watcher>,
     /// Disk changes being read and scanned on worker threads.
     disk_rx: Vec<Receiver<Vec<disk::DiskChange>>>,
+    /// Paths the watcher's next batch reads again: a file of another kind whose tab opened from a
+    /// worker's read, as a change since that read had no tab to go to.
+    disk_recheck: Vec<PathBuf>,
     git: git_ui::GitState,
     /// The sidebar's Pull requests view.
     prs: prs_ui::PrsState,
@@ -989,6 +992,7 @@ impl App {
             undo: None,
             watcher: None,
             disk_rx: Vec::new(),
+            disk_recheck: Vec::new(),
             git: Default::default(),
             prs: Default::default(),
             branch: None,

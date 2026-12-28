@@ -8,6 +8,20 @@ use egui::RichText;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
+/// `path` and what is under it leave [`crate::project::Project::other`] at the end of the batch,
+/// with what this batch added under it so far.
+fn other_gone(
+    adds: &mut std::collections::BTreeSet<PathBuf>,
+    dels: &mut std::collections::HashSet<PathBuf>,
+    path: PathBuf,
+) {
+    let under: Vec<PathBuf> = adds.range(path.clone()..).take_while(|f| f.starts_with(&path)).cloned().collect();
+    for f in under {
+        adds.remove(&f);
+    }
+    dels.insert(path);
+}
+
 /// What the word index is told of a path, in the order of the events.
 #[derive(Clone, Copy, PartialEq)]
 enum WordOp {
@@ -23,9 +37,10 @@ pub(super) enum DiskChange {
     /// It exists but cannot be read as text (not UTF-8, no permission, a folder): why.
     Unreadable(PathBuf, String),
     Gone(PathBuf),
-    /// A file of a kind the project does not index that the open walk's rules list: its name
-    /// only, for Go to File ([`crate::project::Project::other`]); it was not read.
-    Listed(PathBuf),
+    /// The files of kinds the project does not index that the open walk's rules list under a
+    /// path (a file or a folder), sorted: names only, for Go to File
+    /// ([`crate::project::Project::other`]); they were not read.
+    Other(PathBuf, Vec<PathBuf>),
 }
 
 #[cfg(test)]
@@ -49,7 +64,12 @@ impl App {
     // still has files listed and is not walked. A new watcher design would close both.
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
-            let changed = w.changed();
+            let mut changed = w.changed();
+            if !self.disk_recheck.is_empty() {
+                changed.append(&mut self.disk_recheck);
+                changed.sort();
+                changed.dedup();
+            }
             if !changed.is_empty() {
                 // now, as a file the worker does not read (a skipped folder's) sends no change
                 self.git.changes_stale = true;
@@ -75,25 +95,47 @@ impl App {
                     let mut changed = changed;
                     let mut listed = Vec::new();
                     if let Some(root) = root {
-                        // one walk for the batch, the project's own (see `walk_only`): the new
-                        // folders, and the files of other kinds, which are not read
-                        let mut dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        let dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        // the places whose files of other kinds the walk settles: the new folders,
+                        // a changed file of another kind (not read unless a tab shows it), the
+                        // folder of a changed ignore file
+                        let mut places = dirs.clone();
                         changed.retain(|p| {
                             let named = !crate::project::indexed_kind(p) && p.is_file();
                             if named {
-                                dirs.push(p.clone());
+                                places.push(p.clone());
+                            }
+                            if p.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore")
+                                && let Some(d) = p.parent()
+                            {
+                                places.push(d.to_path_buf());
                             }
                             !named || shown.contains(p)
                         });
-                        if !dirs.is_empty() {
-                            for f in crate::project::walk_only(&root, dirs) {
-                                match crate::project::indexed_kind(&f) {
-                                    true => changed.push(f),
-                                    false => listed.push(DiskChange::Listed(f)),
-                                }
-                            }
+                        places.sort();
+                        places.dedup();
+                        if !places.is_empty() {
+                            // one walk for the batch, the project's own: see `walk_only`
+                            let (mut code, mut other): (Vec<PathBuf>, Vec<PathBuf>) =
+                                crate::project::walk_only(&root, places.clone())
+                                    .partition(|f| crate::project::indexed_kind(f));
+                            // only a new folder's code files are read
+                            code.retain(|f| dirs.iter().any(|d| f.starts_with(d)));
+                            changed.extend(code);
                             changed.sort();
                             changed.dedup();
+                            other.sort();
+                            // (sorted: a place under an earlier one is covered by it)
+                            let mut last: Option<&PathBuf> = None;
+                            for place in &places {
+                                if last.is_some_and(|l| place.starts_with(l)) {
+                                    continue;
+                                }
+                                last = Some(place);
+                                let i = other.partition_point(|f| f < place);
+                                let n = other[i..].iter().take_while(|f| f.starts_with(place)).count();
+                                listed.push(DiskChange::Other(place.clone(), other[i..i + n].to_vec()));
+                            }
                         }
                     }
                     let mut out: Vec<DiskChange> = changed
@@ -133,7 +175,7 @@ impl App {
                 DiskChange::File(p, ..)
                 | DiskChange::Unreadable(p, _)
                 | DiskChange::Gone(p)
-                | DiskChange::Listed(p) => {
+                | DiskChange::Other(p, _) => {
                     p.components().any(|c| c.as_os_str() == "res")
                         || p.file_name().is_some_and(|n| n == "AndroidManifest.xml")
                 }
@@ -149,7 +191,7 @@ impl App {
                 DiskChange::File(p, ..)
                 | DiskChange::Unreadable(p, _)
                 | DiskChange::Gone(p)
-                | DiskChange::Listed(p) => p.clone(),
+                | DiskChange::Other(p, _) => p.clone(),
             }))
         });
         if let Some(l) = self.lsp.as_mut() {
@@ -158,7 +200,7 @@ impl App {
                 .filter_map(|c| match c {
                     DiskChange::File(p, _, Some(_)) => Some((p.clone(), 2)),
                     DiskChange::Gone(p) => Some((p.clone(), 3)),
-                    DiskChange::File(..) | DiskChange::Unreadable(..) | DiskChange::Listed(_) => None,
+                    DiskChange::File(..) | DiskChange::Unreadable(..) | DiskChange::Other(..) => None,
                 })
                 .collect();
             l.files_changed(&watched);
@@ -168,6 +210,10 @@ impl App {
         // what the word index is told, in the order of the events: a folder deleted and a file
         // made again in it must not end with the file gone
         let mut words: Vec<(WordOp, PathBuf)> = Vec::new();
+        // the list of other kinds changes once per batch: thousands of assets deleted one by one
+        // must not shift or scan it per path
+        let mut other_adds = std::collections::BTreeSet::new();
+        let mut other_dels = std::collections::HashSet::new();
         for change in changes {
             let Some(project) = self.project.as_mut() else {
                 return;
@@ -262,13 +308,12 @@ impl App {
                         t.unreadable = Some(why);
                     }
                 }
-                DiskChange::Listed(path) => {
-                    if let Err(at) = project.other.binary_search(&path) {
-                        project.other.insert(at, path);
-                    }
+                DiskChange::Other(place, found) => {
+                    other_gone(&mut other_adds, &mut other_dels, place);
+                    other_adds.extend(found);
                 }
                 DiskChange::Gone(path) => {
-                    project.other.retain(|f| !f.starts_with(&path));
+                    other_gone(&mut other_adds, &mut other_dels, path.clone());
                     let before = project.files.len();
                     project.files.retain(|f| !f.starts_with(&path)); // a file, or a deleted folder
                     tree_dirty |= project.files.len() != before;
@@ -279,6 +324,16 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(project) = self.project.as_mut()
+            && !(other_adds.is_empty() && other_dels.is_empty())
+        {
+            if !other_dels.is_empty() {
+                project.other.retain(|f| !f.ancestors().any(|a| other_dels.contains(a)));
+            }
+            project.other.extend(other_adds);
+            project.other.sort(); // two sorted runs: a merge
+            project.other.dedup();
         }
         // the word index reads changed files again on its own thread; what is gone leaves it,
         // whatever the path is called (the watcher may name only a deleted folder, even

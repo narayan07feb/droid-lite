@@ -2254,6 +2254,94 @@ fn e2e_e_choosing_a_very_large_file_reads_off_the_frame_and_opens_nothing() {
 }
 
 #[test]
+fn e2e_e_an_ignore_rule_or_a_folder_in_a_files_place_counts_later_as_at_open() {
+    let f = e_fixture("eignore");
+    std::fs::write(f.path("keep.cfg"), "a=1\n").unwrap();
+    std::fs::write(f.path("touched.cfg"), "a=1\n").unwrap();
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let listed = |a: &App, q: &str| -> Vec<PathBuf> {
+        a.goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    assert_eq!(listed(h.state(), "keep.cfg"), [f.path("keep.cfg")]);
+    // a rule added: the files it names leave, a touched one and one not touched; a rule taken
+    // away: `trace.log`, not touched, comes in
+    std::fs::write(f.root.join(".gitignore"), "*.cfg\n").unwrap();
+    std::fs::write(f.path("touched.cfg"), "a=2\n").unwrap();
+    // a listed file replaced by a folder of the same name
+    std::fs::remove_file(f.path("run.sh")).unwrap();
+    std::fs::create_dir_all(f.path("run.sh")).unwrap();
+    std::fs::write(f.path("run.sh/child.sql"), "select 1;\n").unwrap();
+    wait(&mut h, "the lists as a new open would make them", |a| {
+        listed(a, "keep.cfg").is_empty()
+            && listed(a, "touched.cfg").is_empty()
+            && listed(a, "trace.log") == [f.path("trace.log")]
+            && listed(a, "child.sql") == [f.path("run.sh/child.sql")]
+            && listed(a, "run.sh").iter().all(|p| *p != f.path("run.sh"))
+    });
+}
+
+#[test]
+fn e2e_e_a_tab_of_another_kind_follows_the_disk() {
+    let f = e_fixture("etabdisk");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "run.sh");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "run.sh opened", |a| a.tabs.get(a.active).is_some_and(|t| t.path == f.path("run.sh")));
+    // a clean tab reloads
+    std::fs::write(f.path("run.sh"), "echo two\n").unwrap();
+    wait(&mut h, "reloaded", |a| a.tabs.iter().any(|t| t.path == f.path("run.sh") && t.text == "echo two\n"));
+    // a tab with edits gets the changed-on-disk bar
+    type_text(&mut h, "x");
+    assert!(tab(&h).dirty());
+    std::fs::write(f.path("run.sh"), "echo three\n").unwrap();
+    wait(&mut h, "the bar", |a| a.tabs.iter().any(|t| t.path == f.path("run.sh") && t.disk_changed));
+}
+
+#[test]
+fn e2e_e_a_later_choice_wins_over_a_held_read_of_another_kind() {
+    let f = e_fixture("elater2");
+    let big = f.path("dump.hprof");
+    std::fs::File::create(&big).unwrap().set_len(9 << 20).unwrap();
+    let mut h = f.harness();
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "dump.hprof");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().lib_reading());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "UserCard.kt");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    assert_eq!(tab(&h).path, card);
+    gate.open();
+    settle(&mut h, 1000);
+    assert_eq!(tab(&h).path, card);
+    assert!(!h.state().status.contains("too large"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_e_one_batch_changes_the_other_list_in_order_and_at_once() {
+    use super::disk::DiskChange::{Gone, Other};
+    let f = Fixture::new("ebatch");
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    let (x, y) = (f.path("x"), f.path("y"));
+    let many: Vec<PathBuf> = (0..20_000).map(|i| f.path(&format!("art/p{i:05}.png"))).collect();
+    h.state_mut().project.as_mut().unwrap().other.extend(many.iter().cloned());
+    h.state_mut().project.as_mut().unwrap().other.sort();
+    // an add then a delete of its folder, a delete then an add, each asset deleted by itself
+    let mut batch = vec![Other(x.clone(), vec![x.join("a.png")]), Gone(x.clone()), Gone(y.clone()), Other(y.clone(), vec![y.join("b.png")])];
+    batch.extend(many.iter().cloned().map(Gone));
+    let t = std::time::Instant::now();
+    h.state_mut().apply_disk_changes(batch, &ctx);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(h.state().project.as_ref().unwrap().other, [y.join("b.png")]);
+}
+
+#[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
     // project and drawn frames; the deadline only cleans up, and a window that waited for the

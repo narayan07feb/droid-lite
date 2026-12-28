@@ -483,7 +483,12 @@ impl App {
                 match text.or_else(|| self.fetches.stub_text(&path)) {
                     Some(text) => {
                         // a library source is read-only, a project file as it is protected
-                        let readonly = crate::libs::is_archive_path(&path) || self.write_protected(&path);
+                        let archive = crate::libs::is_archive_path(&path);
+                        let readonly = archive || self.write_protected(&path);
+                        if !archive {
+                            // a change since the worker read it had no tab and was not read
+                            self.disk_recheck.push(path.clone());
+                        }
                         self.land_file(&path, Some(at), Some(super::Preread { text, readonly }));
                         self.after_open(&path, at, &name, line);
                     }
