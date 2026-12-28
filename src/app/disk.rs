@@ -46,13 +46,14 @@ impl App {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
             if !changed.is_empty() {
-                // (the list is sorted: a listed path, or the first file under it, comes first from
-                // the path on)
+                // (the list is sorted, a folder's files right after the folder's own path: the
+                // first entry after the path itself is under it if anything is; a listed file
+                // replaced by a folder is a candidate, an edited file too, which `is_dir` drops)
                 let new_dirs: Vec<PathBuf> = self.project.as_ref().map_or_else(Vec::new, |p| {
                     changed
                         .iter()
                         .filter(|c| {
-                            let i = p.files.partition_point(|f| f < *c);
+                            let i = p.files.partition_point(|f| f <= *c);
                             !p.files.get(i).is_some_and(|f| f.starts_with(c))
                         })
                         .cloned()

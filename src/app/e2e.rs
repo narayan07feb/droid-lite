@@ -2070,6 +2070,14 @@ fn e2e_d_a_folder_moved_in_counts_as_the_open_walk_counts_it() {
     wait(&mut h, "the nested repository's folder indexed", |a| {
         a.index.read().find_type("InNested").is_some()
     });
+    // the walk itself, without the watcher: it never goes through the link
+    let real = root.canonicalize().unwrap();
+    let rj = real.join("src/main/java/com/demo");
+    assert_eq!(crate::project::walk_only(&real, vec![rj.join("linked/deep")]).count(), 0);
+    assert_eq!(
+        crate::project::walk_only(&real, vec![rj.join("lib/nested-out")]).collect::<Vec<_>>(),
+        vec![rj.join("lib/nested-out/InNested.kt")]
+    );
     let files = &h.state().project.as_ref().unwrap().files;
     let i = h.state().index.read();
     for name in ["UnderLink", "IgnoredAbove"] {
@@ -2080,6 +2088,33 @@ fn e2e_d_a_folder_moved_in_counts_as_the_open_walk_counts_it() {
     }
     drop(i);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn e2e_d_a_listed_file_replaced_by_a_folder_has_the_folder_indexed() {
+    // a checkout that turns `Swap.kt` into a folder `Swap.kt/`: both changes in one batch, and
+    // the path itself is still listed when the batch is read
+    let f = Fixture::new("swapdir");
+    let swap = f.path("app/src/main/java/com/demo/Swap.kt");
+    std::fs::write(&swap, "package com.demo\nclass Swap\n").unwrap();
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    assert!(h.state().index.read().find_type("Swap").is_some());
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let out = root.with_file_name(format!("droid-lite-e2e-swapdir-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Inner.kt"), "package com.demo\nclass Inner\n").unwrap();
+    std::fs::remove_file(&swap).unwrap();
+    std::fs::rename(&out, &swap).unwrap();
+    // no frame meanwhile: the watcher's events wait for one batch
+    std::thread::sleep(Duration::from_millis(300));
+    wait(&mut h, "the folder's file indexed", |a| {
+        a.index.read().find_type("Inner").is_some()
+    });
 }
 
 #[test]
