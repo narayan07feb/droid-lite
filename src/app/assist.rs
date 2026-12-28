@@ -239,6 +239,7 @@ impl App {
         if self.refuse_during_checkout() || self.active_editor_readonly() {
             return;
         }
+        self.nav += 1; // the user's edit
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -369,6 +370,7 @@ impl App {
         if self.active_editor_readonly() {
             return;
         }
+        self.nav += 1; // the user's edit
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };

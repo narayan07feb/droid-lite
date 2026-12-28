@@ -109,6 +109,10 @@ fn short_name(p: &Path) -> String {
         .into_owned()
 }
 
+/// The windows over the editor: the search or picker kind, then Settings, the shortcuts, a
+/// refactoring, local history, the usages dropdown.
+type Dialogs = (Option<SearchKind>, [bool; 5]);
+
 /// Test gates: a worker waits while its gate is set, so a test can act before the answer comes.
 #[cfg(test)]
 pub(crate) mod hold {
@@ -798,8 +802,8 @@ pub struct App {
     /// move or edit, a tab change, a dialog, Esc, a project opened). A waiting jump keeps the
     /// number it started under; its late answer is dropped once the number moved on.
     nav: u64,
-    /// The active file and whether a dialog was open when the number was last raised or checked.
-    nav_seen: (Option<PathBuf>, bool),
+    /// The active file and the windows open over the editor when the number was last checked.
+    nav_seen: (Option<PathBuf>, Dialogs),
     /// That answer, while the jump (or Find usages) it was asked for runs.
     one_res: Option<(PathBuf, u64, usize, crate::resolve::Res)>,
     /// A library Find usages under way: its call, when it started, and how its list came out.
@@ -976,7 +980,7 @@ impl App {
             lib_usages_note: None,
             goto_pending: None,
             nav: 0,
-            nav_seen: (None, false),
+            nav_seen: (None, (None, [false; 5])),
             one_res: None,
             compose_view: None,
             previews: Previews::default(),
@@ -1795,22 +1799,28 @@ impl App {
     }
 
     /// Raises the navigation number for what the user did outside a command: another active tab
-    /// (a click, a key, a session restore), a dialog opened (by a key or a click), Esc.
+    /// (a click, a key, a session restore), a window opened over the editor or replaced by another
+    /// (by a key or a click), Esc.
     fn track_nav(&mut self, ctx: &egui::Context) {
-        let seen = (
-            self.tabs.get(self.active).map(|t| t.path.clone()),
-            self.dialog_open(),
-        );
-        let opened = seen.1 && !self.nav_seen.1;
+        let seen = (self.tabs.get(self.active).map(|t| t.path.clone()), self.dialogs());
+        let opened = seen.1 != self.nav_seen.1 && (seen.1.0.is_some() || seen.1.1.contains(&true));
         if seen.0 != self.nav_seen.0 || opened || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.nav += 1;
         }
         self.nav_seen = seen;
     }
 
-    /// A window over the editor: a search or picker, Settings, the shortcuts.
-    fn dialog_open(&self) -> bool {
-        self.search.is_some() || self.show_settings || self.show_shortcuts
+    fn dialogs(&self) -> Dialogs {
+        (
+            self.search.as_ref().map(|s| s.kind),
+            [
+                self.show_settings,
+                self.show_shortcuts,
+                self.refactor.is_some(),
+                self.history_for.is_some(),
+                self.usages_popup.is_some(),
+            ],
+        )
     }
 
     /// A waiting Go to declaration or Find usages: run with the resolver's answer for its one
@@ -4162,7 +4172,7 @@ impl App {
         if let Some((i, merged)) = select {
             self.active = i;
             self.select_merged_manifest(merged);
-            self.fetches.cancel(); // a library jump still waiting is dropped
+            self.nav += 1; // the user's click: a jump still waiting is dropped
         }
         if self.merged_manifest_selected() {
             self.merged_manifest(ui);
@@ -4936,6 +4946,7 @@ impl App {
             self.completion = None;
             return;
         }
+        self.nav += 1; // the user's edit
         self.settle(true);
         let Some(c) = self.completion.take() else {
             return;
