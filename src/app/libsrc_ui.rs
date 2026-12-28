@@ -542,6 +542,8 @@ impl App {
         if !crate::libs::is_archive_path(path) || self.tabs.iter().any(|t| t.path == path) {
             return false;
         }
+        // an older jump (one waiting for a download too) gives way to this one
+        self.fetches.cancel();
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         let (path, name) = (path.to_path_buf(), name.to_string());
