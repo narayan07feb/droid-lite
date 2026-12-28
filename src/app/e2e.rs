@@ -13136,3 +13136,58 @@ fn e2e_c1_a_late_kotlin_lsp_answer_still_opens_when_the_user_waits_even_beside_i
     assert_eq!(tab(&h).cursor, at);
     wait(&mut h, "kotlin-lsp's answer beside the picker", |a| a.tabs[a.active].cursor == 0);
 }
+
+type Step = fn(&mut Harness<'static, App>);
+
+/// Each user action that raises the number outside a command, done while a library lookup
+/// waits: the late answer must not open. A row calls the action's handler (as its click or key
+/// does); a click on a sticky line is not driven here.
+#[test]
+fn e2e_c1_each_user_action_drops_a_waiting_jump() {
+    let (_f, file, mut h) = c1_geo("c1table");
+    let none: Step = |_| {};
+    let rows: [(&str, Step, Step); 9] = [
+        ("revert a change bar", none, |h| {
+            let hunk = crate::git::Hunk { new_start: 0, new_len: 1, old: vec!["package com.demo.loc".into()] };
+            h.state_mut().revert_hunk(&hunk);
+        }),
+        ("Diff: toggle", none, |h| h.state_mut().diff_ctl(super::diff_view::Ctl::Toggle)),
+        ("Diff: next change", none, |h| h.state_mut().diff_ctl(super::diff_view::Ctl::Jump(true))),
+        ("Find bar: next button", |h| h.state_mut().open_find(), |h| h.get_by_label("↓").click()),
+        ("accept a completion", none, |h| h.state_mut().accept_completion()),
+        ("apply a quick fix", none, |h| h.state_mut().apply_fix(crate::android_kit::Fix::default())),
+        ("expand a template", none, |h| {
+            let t = crate::android_kit::Template { abbr: "x", about: "", body: "", imports: &[] };
+            let at = tab(h).cursor;
+            h.state_mut().expand_template(at, at, &t);
+        }),
+        ("Extract variable: apply", none, |h| {
+            let (path, at) = (tab(h).path.clone(), tab(h).text.find("pin(2)").unwrap() + 4);
+            h.state_mut().apply_extract(&path, &(at..at + 1), "level");
+        }),
+        ("a window replaced by a click", |h| h.state_mut().search = Some(Search::new(SearchKind::GotoLine)), |h| {
+            h.state_mut().search = Some(Search::new(SearchKind::Everywhere))
+        }),
+    ];
+    let mut opened = Vec::new();
+    for (name, before, act) in rows {
+        open(&mut h, &file);
+        let a = h.state_mut();
+        (a.search, a.find, a.refactor) = (None, None, None);
+        steps(&mut h, 3);
+        before(&mut h);
+        steps(&mut h, 3);
+        place_cursor(&mut h, "pin(", 1);
+        let gate = Gate::shut(&super::hold::LOOKUP);
+        h.state_mut().goto_definition();
+        assert!(h.state().lib_reading(), "{name}: the jump waits");
+        act(&mut h);
+        steps(&mut h, 3);
+        gate.open();
+        settle(&mut h, 2000);
+        if tab(&h).path != file {
+            opened.push(name);
+        }
+    }
+    assert!(opened.is_empty(), "the late answer opened after: {opened:?}");
+}

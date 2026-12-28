@@ -235,7 +235,7 @@ impl App {
         self.apply_fix(p.fixes[i].clone());
     }
 
-    fn apply_fix(&mut self, f: Fix) {
+    pub(super) fn apply_fix(&mut self, f: Fix) {
         if self.refuse_during_checkout() || self.active_editor_readonly() {
             return;
         }
