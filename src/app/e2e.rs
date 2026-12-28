@@ -3766,6 +3766,67 @@ fn e2e_library_classes_search_completion_and_sources() {
 }
 
 #[test]
+fn e2e_a_single_library_hit_opens_at_its_declaration_not_at_the_top() {
+    let f = Fixture::new("libdecl");
+    let home = f.config.join("gradle-home");
+    if !crate::libs::tests::fake_cache(&home) {
+        eprintln!("no javac: skipped");
+        return;
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-ui = { module = \"demo.lib:ui\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let use_kt = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&use_kt, "package com.demo.ui\n\nfun show(repo: Repo, card: Card) {\n    CoreButton()\n}\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    let at_decl = |h: &Harness<'static, App>, decl: &str, name: &str| {
+        let t = tab(h);
+        assert!(crate::libs::is_archive_path(&t.path), "{}", t.path.display());
+        let want = t.text.find(decl).unwrap() + decl.find(name).unwrap();
+        assert_eq!(t.cursor, want, "{}", t.path.display());
+    };
+    // F3 on a library class with one indexed hit: at `interface Repo`, not line 1
+    open(&mut h, &use_kt);
+    place_cursor(&mut h, "repo: Repo", 6);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    steps(&mut h, 2);
+    at_decl(&h, "interface Repo", "Repo");
+    // F3 on a library function: at its `fun`
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    place_cursor(&mut h, "CoreButton()", 1);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    steps(&mut h, 2);
+    at_decl(&h, "fun CoreButton", "CoreButton");
+    // two libraries declare Card: the picker's item with sources opens at its declaration
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    place_cursor(&mut h, "card: Card", 7);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    let s = h.state_mut().search.as_mut().expect("the libraries picker");
+    s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    steps(&mut h, 2);
+    at_decl(&h, "class Card", "Card");
+    // ⇧⌘T twice (with non-project items: the project has UserRepository): a chosen library
+    // item opens at its declaration too
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Repo");
+    let s = h.state_mut().search.as_mut().unwrap();
+    let names: Vec<_> = s.hits.iter().map(|x| x.name.clone()).collect();
+    s.selected = names.iter().position(|x| x == "Repo").unwrap_or_else(|| panic!("Repo not in {names:?}"));
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    steps(&mut h, 2);
+    at_decl(&h, "interface Repo", "Repo");
+}
+
+#[test]
 fn e2e_change_bars_show_and_revert_uncommitted_lines() {
     let f = Fixture::new("bars");
     let mut h = f.harness();

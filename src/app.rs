@@ -1900,7 +1900,11 @@ impl App {
                         self.status =
                             format!("`{word}`: {} (no sources downloaded)", found[0].detail)
                     }
-                    1 => self.open_file(&found[0].path.clone(), None),
+                    1 => {
+                        let Hit { path, name, .. } = found.into_iter().next().unwrap();
+                        self.open_file(&path, None);
+                        self.goto_lib_decl(&path, &name);
+                    }
                     n => self.pick(format!("`{word}` in {n} libraries"), found),
                 }
             }
@@ -3078,7 +3082,7 @@ impl App {
         let Some(mut s) = self.search.take() else {
             return;
         };
-        let mut chosen: Option<(PathBuf, usize)> = None;
+        let mut chosen: Option<(PathBuf, usize, String)> = None;
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
@@ -3098,7 +3102,7 @@ impl App {
                 if let Some(t) = self.tabs.get(self.active)
                     && let Some(o) = edit::line_offset(&t.text, &s.query)
                 {
-                    chosen = Some((t.path.clone(), o));
+                    chosen = Some((t.path.clone(), o, String::new()));
                 }
                 close = true;
             } else if s.kind == SearchKind::FindInFiles {
@@ -3108,7 +3112,7 @@ impl App {
                 }
                 close = true;
             } else if let Some(h) = s.hits.get(s.selected) {
-                chosen = Some((h.path.clone(), h.offset));
+                chosen = Some((h.path.clone(), h.offset, h.name.clone()));
             }
         }
         let title = s.title.clone().unwrap_or_else(|| {
@@ -3158,7 +3162,7 @@ impl App {
                                 resp.inner.scroll_to_me(Some(Align::Center));
                             }
                             if resp.inner.clicked() {
-                                chosen = Some((h.path.clone(), h.offset));
+                                chosen = Some((h.path.clone(), h.offset, h.name.clone()));
                             }
                         }
                     });
@@ -3167,13 +3171,17 @@ impl App {
                     self.refresh(&mut s);
                 }
             });
-        if let Some((p, o)) = chosen {
+        if let Some((p, o, name)) = chosen {
             if s.kind == SearchKind::Actions {
                 if let Some(a) = keymap::ALL.get(o) {
                     self.run(*a, ctx);
                 }
             } else {
                 self.open_file(&p, Some(o));
+                if o == 0 {
+                    // a library hit has no offset ([`libs_ui::lib_hit`])
+                    self.goto_lib_decl(&p, &name);
+                }
                 // `Main.kt:12`: the hit opens at that line, as in Android Studio
                 if matches!(
                     s.kind,

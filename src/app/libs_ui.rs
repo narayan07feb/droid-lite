@@ -43,6 +43,21 @@ impl App {
         }
     }
 
+    /// After a library hit opened `path`: the cursor goes to its one declaration named `name`
+    /// ([`lib_decl_offset`]), found in the text the open already read (no new read).
+    pub(super) fn goto_lib_decl(&mut self, path: &Path, name: &str) {
+        // a file or line hit (`Foo.kt`, Go to Line) names no declaration: no walk over the scan
+        if name.is_empty() || name.contains('.') {
+            return;
+        }
+        if let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.path == path)
+            && is_lib_path(path)
+            && let Some(at) = lib_decl_offset(&t.syms, name)
+        {
+            t.goto = Some(at);
+        }
+    }
+
     /// Library hits for Go to class / symbol, ranked like project hits.
     /// `qualified`: a qualifier (`ui.Main`) also matches the package ([`index::rank_qualified`]).
     pub(super) fn lib_hits(
@@ -99,6 +114,23 @@ pub(super) fn hit_near(p: &Path, near: &dyn Fn(&Path) -> index::Near) -> index::
     n
 }
 
+/// The declaration a library hit ([`lib_hit`], which has no offset: the index keeps no text)
+/// opens at: the one top-level declaration named `name` that the index could list
+/// (`read_sources`: no `private`, no `internal`). None or several (overloads, a class and its
+/// factory function) give `None`: the file opens as before, never at a guessed line.
+pub(super) fn lib_decl_offset(syms: &crate::kotlin::FileSyms, name: &str) -> Option<usize> {
+    let mut d = syms.decls.iter().filter(|d| {
+        d.name == name
+            && d.container.is_none()
+            && !d.has_modifier("private")
+            && !d.has_modifier("internal")
+    });
+    match (d.next(), d.next()) {
+        (Some(d), None) => Some(d.offset),
+        _ => None,
+    }
+}
+
 pub(super) fn lib_hit(s: &LibSym, score: u32) -> Hit {
     let what = if s.composable {
         "@Composable fun"
@@ -147,6 +179,21 @@ pub(super) fn is_binary_archive(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_hit_goes_to_its_one_declaration_and_never_guesses() {
+        let at = |src: &str, name: &str| lib_decl_offset(&crate::kotlin::scan(src), name);
+        let src = "package p\nclass Card {\n    fun Card() {}\n}\n";
+        assert_eq!(at(src, "Card"), src.find("Card"), "a member of that name is not a rival");
+        // overloads, or a class and its factory function: no certain line
+        assert_eq!(at("package p\nfun map(a: Int) = 1\nfun map(a: String) = 2\n", "map"), None);
+        assert_eq!(at("package p\ninterface Scope\nfun Scope(): Scope = TODO()\n", "Scope"), None);
+        // what the index leaves out does not compete
+        let src = "package p\nprivate fun go(a: Int) {}\nfun go() {}\n";
+        assert_eq!(at(src, "go"), src.rfind("go"));
+        assert_eq!(at("package p\ninternal fun go() {}\n", "go"), None);
+        assert_eq!(at("package p\nclass Other\n", "Card"), None);
+    }
 
     #[test]
     fn library_items_of_one_name_go_with_source_first() {
