@@ -1981,6 +1981,33 @@ fn e2e_bulk_disk_changes_stay_within_a_cpu_budget_per_frame() {
 }
 
 #[test]
+fn e2e_d_a_folder_moved_in_has_its_files_indexed() {
+    // the watcher names only the folder (inotify and FSEvents alike): the files already in it
+    // get no event of their own
+    let f = Fixture::new("movein");
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let out = root.with_file_name(format!("droid-lite-e2e-movein-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(out.join("deep")).unwrap();
+    std::fs::write(out.join("Moved.kt"), "package com.demo.moved\nclass Moved\n").unwrap();
+    std::fs::write(out.join("deep/Deeper.kt"), "package com.demo.moved.deep\nclass Deeper\n").unwrap();
+    let dir = f.path("app/src/main/java/com/demo/moved");
+    std::fs::rename(&out, &dir).unwrap();
+    wait(&mut h, "moved files indexed", |a| {
+        let i = a.index.read();
+        i.find_type("Moved").is_some() && i.find_type("Deeper").is_some()
+    });
+    let files = &h.state().project.as_ref().unwrap().files;
+    assert!(files.iter().any(|p| p.ends_with("demo/moved/Moved.kt")));
+    assert!(files.iter().any(|p| p.ends_with("demo/moved/deep/Deeper.kt")));
+}
+
+#[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
     // project and drawn frames; the deadline only cleans up, and a window that waited for the
