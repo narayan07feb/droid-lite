@@ -40,7 +40,8 @@ impl App {
     /// files written into it before that get no event of their own.
     // shortcut: notify sends that event before it adds the watch, so a file written between the
     // walk (a frame later) and the watch is still missed; a folder deleted and made again at once
-    // still has files listed and is not walked. A new watcher design would close both.
+    // still has files listed and is not walked. A new watcher design would close both. A folder
+    // with no listed file in it (assets only) is walked again when an event names it.
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
@@ -63,20 +64,16 @@ impl App {
                 std::thread::spawn(move || {
                     let mut changed = changed;
                     if let Some(root) = root {
-                        // as the project's walk: no folder it leaves out, no link to a folder
-                        // (it may lead out of the project)
-                        let walked = |d: &&PathBuf| {
-                            d.symlink_metadata().is_ok_and(|m| m.is_dir())
-                                && d.strip_prefix(&root).is_ok_and(|r| !crate::project::skipped(r))
-                                && !crate::project::git_ignored(&root, d)
-                        };
-                        for d in new_dirs.iter().filter(walked) {
+                        // one walk for the batch, the project's own: see `walk_only`
+                        let dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        if !dirs.is_empty() {
                             changed.extend(
-                                crate::project::walk(d).filter(|f| crate::project::accepts_in(&root, f)),
+                                crate::project::walk_only(&root, dirs)
+                                    .filter(|f| crate::project::accepts_in(&root, f)),
                             );
+                            changed.sort();
+                            changed.dedup();
                         }
-                        changed.sort();
-                        changed.dedup();
                     }
                     let out: Vec<DiskChange> = changed
                         .into_iter()

@@ -2030,6 +2030,59 @@ fn e2e_d_a_folder_moved_in_has_its_files_indexed() {
 }
 
 #[test]
+fn e2e_d_a_folder_moved_in_counts_as_the_open_walk_counts_it() {
+    // the project is a subfolder of a repository; the rules of the walk at open hold for a
+    // folder moved in: a `.gitignore` above the project, a nested repository, a link not followed
+    let f = Fixture::new("walkrules");
+    let root = f.path("app");
+    let java = f.path("app/src/main/java/com/demo");
+    let pid = std::process::id();
+    let made = |tag: &str, name: &str| {
+        let d = f.root.with_file_name(format!("droid-lite-e2e-walkrules-{tag}-{pid}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("{name}.kt")), format!("package com.demo.x\nclass {name}\n")).unwrap();
+        d
+    };
+    std::fs::write(f.root.join(".gitignore"), "above-out/\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "nested-out/\n").unwrap();
+    // a nested repository: the project's `.gitignore` does not reach into it
+    std::fs::create_dir_all(java.join("lib")).unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(java.join("lib"))
+        .status()
+        .unwrap();
+    assert!(git.success());
+    // a link to a folder outside the project, there before the project opens
+    let outside = made("ext", "Placeholder");
+    std::os::unix::fs::symlink(&outside, java.join("linked")).unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    watcher_live(&mut h, &java.join("data/User.kt"));
+    // left out: a real folder under the link, a folder ignored above the project
+    std::fs::rename(made("deep", "UnderLink"), outside.join("deep")).unwrap();
+    std::fs::rename(made("above", "IgnoredAbove"), java.join("above-out")).unwrap();
+    // listed: a folder in the nested repository that the outer rule names
+    std::fs::rename(made("nested", "InNested"), java.join("lib/nested-out")).unwrap();
+    wait(&mut h, "the nested repository's folder indexed", |a| {
+        a.index.read().find_type("InNested").is_some()
+    });
+    let files = &h.state().project.as_ref().unwrap().files;
+    let i = h.state().index.read();
+    for name in ["UnderLink", "IgnoredAbove"] {
+        assert!(
+            !files.iter().any(|p| p.ends_with(format!("{name}.kt"))) && i.find_type(name).is_none(),
+            "{name} is left out at open, and so when moved in"
+        );
+    }
+    drop(i);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
     // project and drawn frames; the deadline only cleans up, and a window that waited for the
