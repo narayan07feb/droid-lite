@@ -793,6 +793,8 @@ fn read_sources(rows: &mut Vec<Row>, jar: &Path, file: usize) {
 
 /// Reads `archive!/entry` (a file inside a source jar) for a read-only editor tab.
 pub fn read_entry(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    READS.with(|r| r.set(r.get() + 1));
     let s = path.to_string_lossy();
     let (archive, entry) = s.split_once("!/")?;
     let mut z = zip::ZipArchive::new(std::fs::File::open(archive).ok()?).ok()?;
@@ -801,6 +803,13 @@ pub fn read_entry(path: &Path) -> Option<String> {
     let mut v = Vec::new();
     e.take(MAX_ENTRY + 1).read_to_end(&mut v).ok()?;
     (v.len() as u64 <= MAX_ENTRY).then(|| String::from_utf8_lossy(&v).into_owned())
+}
+
+// Archive reads made on this thread: the e2e tests run the editor on theirs, so this counts reads
+// on the UI thread (workers have their own).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The largest source file read out of a jar (16 MB).

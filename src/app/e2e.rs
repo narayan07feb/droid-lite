@@ -13217,3 +13217,145 @@ fn e2e_c1_a_gutter_picker_over_the_jumps_own_picker_drops_kotlin_lsps_late_answe
     settle(&mut h, 2500);
     assert_eq!(tab(&h).cursor, at, "kotlin-lsp's late answer opened over the user's picker");
 }
+
+/// Each way a library source opens in a new tab, from a jar: its archive read runs on a worker,
+/// never on the editor's thread (a big jar stalls the frame). All rows are run, then reported.
+#[test]
+fn e2e_c2_a_library_source_from_a_jar_is_read_off_the_ui_thread() {
+    let f = Fixture::new("c2reads");
+    let home = f.config.join("gradle-home");
+    if !crate::libs::tests::fake_cache(&home) {
+        eprintln!("no javac: skipped");
+        return;
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-ui = { module = \"demo.lib:ui\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let use_kt = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&use_kt, "package com.demo.ui\n\nfun show(repo: Repo, card: Card) {\n    CoreButton()\n}\n").unwrap();
+    let load_kt = f.path("app/src/main/java/com/demo/ui/Load.kt");
+    std::fs::write(&load_kt, "package com.demo.ui\n\nimport demo.core.Repo\n\nfun use(repo: Repo) {\n    repo.load()\n}\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    // no library tab open, so each row opens a new one (an open tab is not read again)
+    let fresh = |h: &mut Harness<'static, App>, file: &Path| {
+        h.state_mut().tabs.retain(|t| !crate::libs::is_archive_path(&t.path));
+        h.state_mut().active = 0;
+        open(h, file);
+        crate::libs::READS.with(|r| r.set(0));
+    };
+    let on = |a: &App, end: &str| a.tabs[a.active].path.to_string_lossy().ends_with(end);
+    let mut bad = Vec::new();
+    let mut check = |h: &mut Harness<'static, App>, row: &str, end: &str| {
+        wait(h, row, |a| on(a, end));
+        let n = crate::libs::READS.with(|r| r.get());
+        if n != 0 {
+            bad.push(format!("{row}: {n} archive read(s) on the UI thread"));
+        }
+    };
+    // a library member the lookup worker finds once (one result opens)
+    fresh(&mut h, &load_kt);
+    goto_at(&mut h, &load_kt, "repo.load()", 6);
+    check(&mut h, "one lookup result", "!/demo/core/Repo.kt");
+    // a library class with one indexed hit (F3 on the type)
+    fresh(&mut h, &use_kt);
+    place_cursor(&mut h, "repo: Repo", 6);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    check(&mut h, "one library class hit", "!/demo/core/Repo.kt");
+    // the picker of two libraries: the item with sources
+    fresh(&mut h, &use_kt);
+    place_cursor(&mut h, "card: Card", 7);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    let s = h.state_mut().search.as_mut().expect("the libraries picker");
+    s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    check(&mut h, "picker choice", "!/demo/zed/Card.kt");
+    // Go to class, second press (library items): a chosen library class
+    fresh(&mut h, &use_kt);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Repo");
+    let s = h.state_mut().search.as_mut().unwrap();
+    s.selected = s.hits.iter().position(|x| x.name == "Repo").expect("Repo listed");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    check(&mut h, "Go to class choice", "!/demo/core/Repo.kt");
+    let t = tab(&h);
+    assert_eq!(t.cursor, t.text.find("interface Repo").unwrap() + "interface ".len(), "at the declaration");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The picker's choice read on a worker still opens when the user does nothing meanwhile, at the
+/// declaration; a key the user presses first drops it.
+#[test]
+fn e2e_c2_a_chosen_library_item_opens_after_its_read_unless_the_user_moved_on() {
+    let f = Fixture::new("c2pick");
+    let home = f.config.join("gradle-home");
+    if !crate::libs::tests::fake_cache(&home) {
+        eprintln!("no javac: skipped");
+        return;
+    }
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-ui = { module = \"demo.lib:ui\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let use_kt = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&use_kt, "package com.demo.ui\n\nfun show(card: Card) {\n}\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    let choose = |h: &mut Harness<'static, App>| {
+        open(h, &use_kt);
+        place_cursor(h, "card: Card", 7);
+        key(h, Modifiers::NONE, Key::F3);
+        let s = h.state_mut().search.as_mut().expect("the libraries picker");
+        s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
+        key(h, Modifiers::NONE, Key::Enter);
+    };
+    // the user moves the caret while the read waits: it is dropped
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    choose(&mut h);
+    key(&mut h, Modifiers::NONE, Key::ArrowRight);
+    let at = tab(&h).cursor;
+    gate.open();
+    settle(&mut h, 1500);
+    assert_eq!(tab(&h).path, use_kt, "the read opened after the caret moved: {}", h.state().status);
+    assert_eq!(tab(&h).cursor, at);
+    // the user waits: it opens, at `class Card`
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    choose(&mut h);
+    settle(&mut h, 300);
+    gate.open();
+    wait(&mut h, "Card.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/zed/Card.kt"));
+    steps(&mut h, 2);
+    let t = tab(&h);
+    assert_eq!(t.cursor, t.text.find("class Card").unwrap() + "class ".len());
+}
+
+/// A file reloaded from disk while its jump waits for the resolver: the jump is dropped, not asked
+/// again for whatever word is at the caret now.
+#[test]
+fn e2e_c2_a_resolver_waiting_jump_is_dropped_by_an_outside_reload() {
+    let (_f, file, mut h) = c1_geo("c2reload");
+    let gate = Gate::shut(&super::hold::RESOLVE);
+    let a = h.state_mut();
+    a.tabs[a.active].rev = new_rev();
+    a.goto_definition();
+    assert!(a.goto_pending.is_some());
+    // the same offsets now hold `reset`, another library call
+    let text = C1_KT.replace("    s.pin(2)\n    l.reset(true)", "    l.reset(true)\n    s.pin(2)");
+    let ctx = h.ctx.clone();
+    h.state_mut().apply_disk_changes(vec![super::disk::DiskChange::File(file.clone(), text, None)], &ctx);
+    assert!(tab(&h).text.starts_with(&C1_KT[..C1_KT.find("    s.pin").unwrap()]) && tab(&h).text.contains("l.reset(true)\n    s.pin"), "reloaded");
+    gate.open();
+    settle(&mut h, 3000);
+    assert_eq!(tab(&h).path, file, "the jump opened after the reload: {}", h.state().status);
+    assert!(!h.state().lib_reading());
+}
