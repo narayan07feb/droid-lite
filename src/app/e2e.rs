@@ -13290,7 +13290,7 @@ fn e2e_c2_a_library_source_from_a_jar_is_read_off_the_ui_thread() {
 }
 
 /// The picker's choice read on a worker still opens when the user does nothing meanwhile, at the
-/// declaration; a key the user presses first drops it.
+/// declaration; a dialog the user opens first drops it.
 #[test]
 fn e2e_c2_a_chosen_library_item_opens_after_its_read_unless_the_user_moved_on() {
     let f = Fixture::new("c2pick");
@@ -13319,15 +13319,16 @@ fn e2e_c2_a_chosen_library_item_opens_after_its_read_unless_the_user_moved_on() 
         s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
         key(h, Modifiers::NONE, Key::Enter);
     };
-    // the user moves the caret while the read waits: it is dropped
+    // the user opens Go to line while the read waits: it is dropped
     let gate = Gate::shut(&super::hold::LOOKUP);
     choose(&mut h);
-    key(&mut h, Modifiers::NONE, Key::ArrowRight);
-    let at = tab(&h).cursor;
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    assert!(h.state().search.is_some(), "Go to line is open");
     gate.open();
     settle(&mut h, 1500);
-    assert_eq!(tab(&h).path, use_kt, "the read opened after the caret moved: {}", h.state().status);
-    assert_eq!(tab(&h).cursor, at);
+    assert_eq!(tab(&h).path, use_kt, "the read opened under the dialog: {}", h.state().status);
+    assert!(h.state().search.is_some(), "Go to line is still open");
+    key(&mut h, Modifiers::NONE, Key::Escape);
     // the user waits: it opens, at `class Card`
     let gate = Gate::shut(&super::hold::LOOKUP);
     choose(&mut h);
