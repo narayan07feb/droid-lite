@@ -619,6 +619,7 @@ impl App {
         if self.active_editor_readonly() {
             return false;
         }
+        self.nav += 1; // the user's edit
         self.tabs.get_mut(self.active).is_some_and(|t| {
             t.path == path
                 && match refactor::extract_variable(&t.text, sel.clone(), name) {

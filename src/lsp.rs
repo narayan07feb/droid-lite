@@ -23,7 +23,8 @@ pub enum Event {
         cursor: usize,
         items: Vec<(String, String, Option<String>)>,
     },
-    Definition(Vec<(PathBuf, u32, u32)>),
+    /// The navigation number of the question, and the places.
+    Definition(u64, Vec<(PathBuf, u32, u32)>),
     /// Text edits per file from a rename: (start line, start col, end line, end col, new text).
     /// Empty when the server failed or refused.
     Rename(WorkspaceEdits),
@@ -152,7 +153,8 @@ impl Drop for Scripts {
 enum Pending {
     Init,
     Completion(PathBuf, usize, usize),
-    Definition,
+    /// The navigation number it was asked under (an answer for an older one is dropped).
+    Definition(u64),
     Rename,
     References,
 }
@@ -567,9 +569,9 @@ impl Lsp {
         }
     }
 
-    pub fn definition(&mut self, path: &Path, line: u32, col: u32) {
+    pub fn definition(&mut self, path: &Path, line: u32, col: u32, nav: u64) {
         self.sync_all();
-        self.request("textDocument/definition", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Definition, false);
+        self.request("textDocument/definition", json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": col } }), Pending::Definition(nav), false);
     }
 
     pub fn rename(&mut self, path: &Path, line: u32, col: u32, new_name: &str) {
@@ -664,7 +666,7 @@ impl Lsp {
                             .unwrap_or_default();
                         out.push(Event::Completion { path, at, cursor, items });
                     }
-                    Some(Pending::Definition) => out.push(Event::Definition(locations(&result))),
+                    Some(Pending::Definition(nav)) => out.push(Event::Definition(nav, locations(&result))),
                     Some(Pending::Rename) => out.push(Event::Rename(workspace_edits(&result))),
                     Some(Pending::References) => out.push(Event::References(locations(&result))),
                     None => {}

@@ -522,7 +522,9 @@ impl App {
         out
     }
 
+    /// A click on a code lens or in the editor's context menu.
     pub(super) fn handle(&mut self, r: Request, ctx: &egui::Context) {
+        self.nav += 1; // the user's click
         match r {
             Request::Pick(_, hits) if hits.len() == 1 => {
                 self.open_file(&hits[0].path, Some(hits[0].offset))
@@ -577,6 +579,8 @@ impl App {
             title: Some(title),
             ..Search::new(SearchKind::Pick)
         });
+        // the jump's own picker is not the user moving on (kotlin-lsp's answer may still come)
+        self.nav_seen.1 = self.dialogs();
     }
 
     /// "Go to implementations" for the name under the cursor: a type's subclasses, or the

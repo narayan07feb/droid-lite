@@ -31,10 +31,14 @@ type Step = (Vec<(String, bool)>, usize);
 /// The project's compile SDK by project root, shared with the lookup workers.
 type ApiCache = Arc<std::sync::Mutex<Option<(PathBuf, Option<u32>)>>>;
 
+/// A running download: its key, whether Find usages wants it, and how it ended.
+type Download = (String, bool, Receiver<Result<(), String>>);
+
 /// Downloads of sources, and lookups on a worker.
 #[derive(Default)]
 pub(super) struct Fetches {
-    running: Vec<(String, Receiver<Result<(), String>>)>,
+    /// The downloads running (one Find usages wants is always told when it ends).
+    running: Vec<Download>,
     /// What each download is, for the status line ("Android 36 SDK sources").
     labels: HashMap<String, String>,
     /// How each download ended, and when.
@@ -43,8 +47,9 @@ pub(super) struct Fetches {
     waiting: Option<(String, Jump)>,
     /// A jump's lookup on a worker.
     looking: Option<Receiver<Looked>>,
-    /// The file the waiting or looking jump was made from: another active tab drops it.
-    from: Option<PathBuf>,
+    /// The navigation number the waiting or looking jump started under: once the user moved on
+    /// it is dropped.
+    nav: Option<u64>,
     /// Find usages' lookup: only fetches a missing source.
     prefetch: Option<Receiver<Looked>>,
     /// The library call whose Find usages were approximate (a source was missing): searched
@@ -77,7 +82,7 @@ impl Fetches {
     pub(super) fn cancel(&mut self) {
         self.waiting = None;
         self.looking = None;
-        self.from = None;
+        self.nav = None;
     }
 }
 
@@ -210,7 +215,7 @@ impl App {
                 .get(self.active)
                 .map(|t| (t.path.clone(), at, t.rev)),
         };
-        self.fetches.from = self.tabs.get(self.active).map(|t| t.path.clone());
+        self.fetches.nav = Some(self.nav);
         self.look(jump, false);
     }
 
@@ -257,6 +262,7 @@ impl App {
     /// A project opened: nothing of the last one's lookups or downloads is kept (its sources
     /// folders and repositories may differ).
     pub(super) fn reset_lib_lookups(&mut self) {
+        self.nav += 1; // another project: every waiting jump is dropped
         self.cancel_lib_jump();
         self.fetches.prefetch = None;
         self.fetches.usages_again = None;
@@ -344,6 +350,8 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::LOOKUP);
             let _ = tx.send(lookup.run());
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -382,50 +390,60 @@ impl App {
         } else {
             format!("Downloading {label} for the declaration… (the editor keeps working)")
         };
-        if self.fetches.running.iter().any(|(k, _)| *k == key) {
+        if let Some(r) = self.fetches.running.iter_mut().find(|(k, ..)| *k == key) {
+            r.1 |= !open;
             return;
         }
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::FETCH);
             let _ = tx.send(libsrc::fetch(&fetch));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
         self.fetches.labels.insert(key.clone(), label.clone());
-        self.fetches.running.push((key, rx));
+        self.fetches.running.push((key, !open, rx));
         self.fetches.started += 1;
     }
 
     /// A finished download looks again for the jump that waited for it (then the source is there,
     /// or the stub is shown) and runs approximate Find usages again; a finished lookup opens what
-    /// it found. A jump made from a file no longer active is dropped.
+    /// it found. A jump made before the user moved on (`nav`) is dropped; its download still
+    /// finishes and is kept, without a message over a newer one.
     pub(super) fn poll_fetches(&mut self) {
-        let active = self.tabs.get(self.active).map(|t| t.path.clone());
-        if self.fetches.from.is_some() && self.fetches.from != active {
-            self.fetches.cancel(); // another tab: by a click, a key, a session restore…
+        if self.fetches.nav.is_some_and(|n| n != self.nav) {
+            self.fetches.cancel();
         }
         let mut done = Vec::new();
-        self.fetches.running.retain(|(k, rx)| match rx.try_recv() {
+        self.fetches.running.retain(|(k, usages, rx)| match rx.try_recv() {
             Ok(r) => {
-                done.push((k.clone(), r));
+                done.push((k.clone(), *usages, r));
                 false
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
-                done.push((k.clone(), Err("the download stopped".into())));
+                done.push((k.clone(), *usages, Err("the download stopped".into())));
                 false
             }
         });
-        for (key, r) in done {
-            self.status = match &r {
-                Ok(()) => format!(
-                    "Downloaded {}",
-                    self.fetches.labels.get(&key).unwrap_or(&key)
-                ),
-                Err(e) => format!("Download failed: {e}"),
-            };
+        for (key, usages, r) in done {
+            let wanted = usages || self.fetches.waiting.as_ref().is_some_and(|(k, _)| *k == key);
+            if wanted {
+                self.status = match &r {
+                    Ok(()) => format!(
+                        "Downloaded {}",
+                        self.fetches.labels.get(&key).unwrap_or(&key)
+                    ),
+                    Err(e) => format!("Download failed: {e}"),
+                };
+            } else if let Some(label) = self.fetches.labels.get(&key)
+                && self.status.starts_with(&format!("Downloading {label}"))
+            {
+                self.status.clear(); // its own progress line, nothing newer
+            }
             self.fetches.ended.insert(key.clone(), (r, Instant::now()));
             match self.fetches.waiting.take() {
                 Some((wk, jump)) if wk == key => self.look(jump, false),
@@ -453,7 +471,7 @@ impl App {
                     if read.stub {
                         stubs.insert(path.clone(), text.clone());
                     }
-                    self.fetches.from = None;
+                    self.fetches.nav = None;
                     self.open_file_text(&path, Some(at), Some(super::Preread { text, readonly: true }));
                     return;
                 }
@@ -490,7 +508,7 @@ impl App {
 
     /// One fitting declaration opens; several that fit as well go to the picker.
     fn open_found(&mut self, hits: Vec<(PathBuf, usize, String)>) {
-        self.fetches.from = None;
+        self.fetches.nav = None;
         if let [(path, at, _)] = hits.as_slice() {
             self.open_file(&path.clone(), Some(*at));
             return;
@@ -514,7 +532,7 @@ impl App {
 
     /// The stub of a class without source, read-only, at the member when it can tell.
     fn open_stub(&mut self, path: PathBuf, text: String, at: Option<usize>, why: String) {
-        self.fetches.from = None;
+        self.fetches.nav = None;
         if let Some(t) = self.tabs.get(self.active) {
             // Back returns to the call, as after any jump
             super::push_capped(&mut self.history, (t.path.clone(), t.cursor));

@@ -106,6 +106,7 @@ while True:
                 i["textEdit"] = {"newText": ""}
         send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
     elif method == "textDocument/definition":
+        time.sleep(float(os.environ.get("FAKE_LSP_DEF_DELAY", "0")))  # a late answer
         uri = params["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]})
     elif method == "textDocument/references":

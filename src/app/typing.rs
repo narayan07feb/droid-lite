@@ -72,6 +72,7 @@ impl App {
             t.cursor = cursor;
             t.selection = cursor..cursor;
             t.mark_edited();
+            self.nav += 1; // the user's edit
         }
     }
 
