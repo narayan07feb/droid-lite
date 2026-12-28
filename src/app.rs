@@ -791,7 +791,15 @@ pub struct App {
     fetches: libsrc_ui::Fetches,
     /// A Go to declaration (or a Find usages: true) waiting for the resolver's answer for its one
     /// name: (file, version, the name's start, find usages, the answer).
-    goto_pending: Option<(PathBuf, u64, usize, bool, Receiver<crate::resolve::Res>)>,
+    /// A jump or Find usages waiting for the resolver: its navigation number, the file, version
+    /// and name start it asked for, Find usages or not, and the answer.
+    goto_pending: Option<(u64, PathBuf, u64, usize, bool, Receiver<crate::resolve::Res>)>,
+    /// The navigation number: only the user's actions raise it (a command, a file opened, a caret
+    /// move or edit, a tab change, a dialog, Esc, a project opened). A waiting jump keeps the
+    /// number it started under; its late answer is dropped once the number moved on.
+    nav: u64,
+    /// The active file and whether a dialog was open when the number was last raised or checked.
+    nav_seen: (Option<PathBuf>, bool),
     /// That answer, while the jump (or Find usages) it was asked for runs.
     one_res: Option<(PathBuf, u64, usize, crate::resolve::Res)>,
     /// A library Find usages under way: its call, when it started, and how its list came out.
@@ -967,6 +975,8 @@ impl App {
             fetches: Default::default(),
             lib_usages_note: None,
             goto_pending: None,
+            nav: 0,
+            nav_seen: (None, false),
             one_res: None,
             compose_view: None,
             previews: Previews::default(),
@@ -1245,13 +1255,14 @@ impl App {
     /// Like `open_file`. `text` is the file's content, already read by a worker; it is used only
     /// when a new tab opens and dropped when the tab exists.
     fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
-        // the user went elsewhere: a library jump still waiting does not pull them back
-        self.cancel_lib_jump();
+        // the user went elsewhere: a jump still waiting does not pull them back
+        self.nav += 1;
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
         }
         self.show_file_text(path, offset, text);
+        self.nav_seen.0 = self.tabs.get(self.active).map(|t| t.path.clone());
     }
 
     /// Opens or focuses a tab without touching the back/forward history.
@@ -1783,17 +1794,28 @@ impl App {
         self.goto_defs(word, path, at, defs);
     }
 
+    /// Raises the navigation number for what the user did outside a command: another active tab
+    /// (a click, a key, a session restore), a dialog opened, Esc.
+    fn track_nav(&mut self, ctx: &egui::Context) {
+        let seen = (
+            self.tabs.get(self.active).map(|t| t.path.clone()),
+            self.search.is_some(),
+        );
+        let opened = seen.1 && !self.nav_seen.1;
+        if seen.0 != self.nav_seen.0 || opened || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.nav += 1;
+        }
+        self.nav_seen = seen;
+    }
+
     /// A waiting Go to declaration or Find usages: run with the resolver's answer for its one
-    /// name; dropped when the cursor, the file or its text changed, or a newer question came.
+    /// name; dropped once the user moved on (see `nav`) or a newer question came.
     fn poll_goto_pending(&mut self, ctx: &egui::Context) {
-        let Some((path, rev, at, refs, rx)) = self.goto_pending.take() else {
+        let Some((nav, path, rev, at, refs, rx)) = self.goto_pending.take() else {
             return;
         };
-        let here = self.tabs.get(self.active).is_some_and(|t| {
-            t.path == path && t.rev == rev && word_bounds(&t.text, t.cursor).0 == at
-        });
-        if !here {
-            // the file, its text or the cursor changed: the answer is for something else
+        if nav != self.nav {
+            // the user moved on: the answer is for something else
             if self.status.starts_with("Reading `") {
                 self.status.clear();
             }
@@ -1811,7 +1833,7 @@ impl App {
                 self.one_res = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.goto_pending = Some((path, rev, at, refs, rx));
+                self.goto_pending = Some((nav, path, rev, at, refs, rx));
             }
             // a newer question replaced it, or the project closed
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1862,7 +1884,7 @@ impl App {
             hold::wait(&hold::RESOLVE);
             let _ = tx.send(res);
         });
-        self.goto_pending = Some((path, rev, at, refs, rx));
+        self.goto_pending = Some((self.nav, path, rev, at, refs, rx));
         self.status = format!("Reading `{word}`…");
         true
     }
@@ -1896,10 +1918,8 @@ impl App {
             });
             return;
         }
-        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready) {
-            let (line, col) = lsp::position(&self.tabs[self.active].text, at);
-            l.definition(&path, line, col);
-        }
+        // kotlin-lsp is asked after the project's answer opened: that open is not the user moving on
+        let lsp_at = lsp::position(&self.tabs[self.active].text, at);
         match defs.len() {
             // not in the project: a library class or function
             0 => {
@@ -1930,6 +1950,10 @@ impl App {
             _ => {
                 self.pick(format!("Declarations of `{word}`"), defs);
             }
+        }
+        let nav = self.nav;
+        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready) {
+            l.definition(&path, lsp_at.0, lsp_at.1, nav);
         }
     }
 
@@ -2394,6 +2418,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_previews(ctx);
+        self.track_nav(ctx);
         self.poll_goto_pending(ctx);
         if let Some(rx) = &self.indexing
             && let Ok((project, index, branch, tree, res)) = rx.try_recv()
@@ -2526,8 +2551,10 @@ impl App {
                         c.selected = c.selected.min(c.items.len().saturating_sub(1));
                     }
                 }
-                lsp::Event::Definition(locs) => {
-                    if let Some((p, line, col)) = locs.into_iter().next()
+                // an answer asked before the user moved on is dropped
+                lsp::Event::Definition(nav, locs) => {
+                    if nav == self.nav
+                        && let Some((p, line, col)) = locs.into_iter().next()
                         && let Ok(text) = std::fs::read_to_string(&p)
                     {
                         let o = lsp::offset(&text, line, col);
@@ -2855,6 +2882,10 @@ impl App {
             return;
         }
         self.settle(true);
+        // a command is the user moving on (saving or building leaves them where they are)
+        if !matches!(action, Action::Save | Action::Build) {
+            self.nav += 1;
+        }
         let open = |kind| Some(Search::new(kind));
         match action {
             Action::GotoClass => self.open_search(SearchKind::Class),
@@ -4386,6 +4417,8 @@ impl App {
             c.shown.as_ref().map(|(_, g)| g.clone()).expect("set above")
         };
         let mut changed = false;
+        // the user moved the caret (an app-made move comes through `goto`)
+        let mut user_moved = false;
         let mut hover_word: Option<HoverWord> = None;
         let mut cmd_click = false;
         let mut popup_pos = None;
@@ -4488,7 +4521,9 @@ impl App {
                         *selection =
                             picked.map_or(*cursor..*cursor, |r| r.start.min(*cursor)..*cursor);
                     } else if let Some(r) = out.cursor_range {
-                        *cursor = byte_of_char(text, r.primary.index.0);
+                        let at = byte_of_char(text, r.primary.index.0);
+                        user_moved |= at != *cursor;
+                        *cursor = at;
                         let other = byte_of_char(text, r.secondary.index.0);
                         *selection = (*cursor).min(other)..(*cursor).max(other);
                         popup_pos = Some(
@@ -4710,6 +4745,9 @@ impl App {
         tab.diff.scroll = scrolled.state.clamped_offset();
         tab.diff.left = split.map(|(_, left)| left);
         let path = tab.path.clone();
+        if changed || user_moved {
+            self.nav += 1;
+        }
         if changed {
             // analysis, the index and kotlin-lsp catch up after a typing pause (see `settle`)
             tab.mark_edited();
@@ -4722,6 +4760,7 @@ impl App {
             });
         }
         if cmd_click {
+            self.nav += 1;
             self.goto_definition();
         }
         if let (Some(i), Some(h)) = (revert_hunk, hunks) {
