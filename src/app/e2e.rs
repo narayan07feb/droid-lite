@@ -2330,6 +2330,10 @@ fn e2e_e_one_batch_changes_the_other_list_in_order_and_at_once() {
     let ctx = h.ctx.clone();
     let (x, y) = (f.path("x"), f.path("y"));
     let many: Vec<PathBuf> = (0..20_000).map(|i| f.path(&format!("art/p{i:05}.png"))).collect();
+    // the fixture's own files of other kinds stay
+    let mut want = h.state().project.as_ref().unwrap().other.clone();
+    want.push(y.join("b.png"));
+    want.sort();
     h.state_mut().project.as_mut().unwrap().other.extend(many.iter().cloned());
     h.state_mut().project.as_mut().unwrap().other.sort();
     // an add then a delete of its folder, a delete then an add, each asset deleted by itself
@@ -2338,7 +2342,7 @@ fn e2e_e_one_batch_changes_the_other_list_in_order_and_at_once() {
     let t = std::time::Instant::now();
     h.state_mut().apply_disk_changes(batch, &ctx);
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-    assert_eq!(h.state().project.as_ref().unwrap().other, [y.join("b.png")]);
+    assert_eq!(h.state().project.as_ref().unwrap().other, want);
 }
 
 #[test]
