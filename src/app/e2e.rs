@@ -13101,3 +13101,38 @@ fn e2e_c1_a_slow_jump_still_opens_when_the_user_waits() {
     drop(gate);
     assert_eq!(h.state().fetches.started, 1);
 }
+
+#[test]
+fn e2e_c1_a_slow_library_lookup_is_dropped_when_settings_open_by_a_click() {
+    let (_f, file, mut h) = c1_geo("c1looksettings");
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    assert!(h.state().lib_reading());
+    // as the rail's Settings button does (not a command)
+    h.state_mut().show_settings = true;
+    steps(&mut h, 3);
+    gate.open();
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).path, file, "the old jump opened behind Settings: {}", h.state().status);
+}
+
+#[test]
+fn e2e_c1_a_late_kotlin_lsp_answer_still_opens_when_the_user_waits_even_beside_its_own_picker() {
+    let (f, mut h) = c1_lsp("c1lspwaits");
+    // the user does nothing: kotlin-lsp's answer (the file's top) opens, as before
+    wait(&mut h, "kotlin-lsp's answer", |a| a.tabs[a.active].cursor == 0);
+    // several project declarations: the jump's own picker opens; kotlin-lsp may still answer
+    place_cursor(&mut h, "UserCard(User(", 1);
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let hit = |needle: &str| {
+        let offset = tab(&h).text.find(needle).unwrap() + 4;
+        Hit { name: needle[4..].into(), detail: String::new(), path: card.clone(), offset, score: 0 }
+    };
+    let defs = vec![hit("fun UserCard("), hit("fun UserCardPreview(")];
+    let at = tab(&h).cursor;
+    h.state_mut().goto_defs("UserCard".into(), card.clone(), at, defs);
+    steps(&mut h, 3);
+    assert!(h.state().search.is_some(), "the picker is open");
+    assert_eq!(tab(&h).cursor, at);
+    wait(&mut h, "kotlin-lsp's answer beside the picker", |a| a.tabs[a.active].cursor == 0);
+}

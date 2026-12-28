@@ -1795,17 +1795,22 @@ impl App {
     }
 
     /// Raises the navigation number for what the user did outside a command: another active tab
-    /// (a click, a key, a session restore), a dialog opened, Esc.
+    /// (a click, a key, a session restore), a dialog opened (by a key or a click), Esc.
     fn track_nav(&mut self, ctx: &egui::Context) {
         let seen = (
             self.tabs.get(self.active).map(|t| t.path.clone()),
-            self.search.is_some(),
+            self.dialog_open(),
         );
         let opened = seen.1 && !self.nav_seen.1;
         if seen.0 != self.nav_seen.0 || opened || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.nav += 1;
         }
         self.nav_seen = seen;
+    }
+
+    /// A window over the editor: a search or picker, Settings, the shortcuts.
+    fn dialog_open(&self) -> bool {
+        self.search.is_some() || self.show_settings || self.show_shortcuts
     }
 
     /// A waiting Go to declaration or Find usages: run with the resolver's answer for its one
@@ -2834,6 +2839,7 @@ impl App {
         if self.refuse_during_checkout() || self.active_editor_readonly() {
             return;
         }
+        self.nav += 1; // the user's edit
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -4584,6 +4590,7 @@ impl App {
                     };
                     if let Some(o) = aids.paint(ui) {
                         *goto = Some(o);
+                        user_moved = true; // a click on a sticky line
                     }
                     // dim branch bars first: the bright uncommitted ones paint over them
                     if let Some(h) = &branch_hunks {

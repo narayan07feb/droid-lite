@@ -213,6 +213,9 @@ impl App {
             all = ui.button("Replace all").clicked();
             close |= ui.button(ic::X).on_hover_text("Close  Esc").clicked();
         });
+        if one || all || next || prev {
+            self.nav += 1; // the user's click: the caret moves
+        }
         if close {
             self.find = None;
         } else if one {

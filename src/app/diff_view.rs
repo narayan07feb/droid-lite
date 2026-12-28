@@ -577,6 +577,7 @@ impl App {
 
     /// A click in the Diff controls; the editor keeps the keyboard afterwards.
     pub(super) fn diff_ctl(&mut self, c: Ctl) {
+        self.nav += 1; // the user's click
         match c {
             Ctl::Toggle => self.toggle_diff(),
             Ctl::Against(a) => {

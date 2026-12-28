@@ -577,6 +577,8 @@ impl App {
             title: Some(title),
             ..Search::new(SearchKind::Pick)
         });
+        // the jump's own picker is not the user moving on (kotlin-lsp's answer may still come)
+        self.nav_seen.1 = true;
     }
 
     /// "Go to implementations" for the name under the cursor: a type's subclasses, or the

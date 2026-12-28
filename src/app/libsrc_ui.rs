@@ -439,6 +439,10 @@ impl App {
                     ),
                     Err(e) => format!("Download failed: {e}"),
                 };
+            } else if let Some(label) = self.fetches.labels.get(&key)
+                && self.status.starts_with(&format!("Downloading {label}"))
+            {
+                self.status.clear(); // its own progress line, nothing newer
             }
             self.fetches.ended.insert(key.clone(), (r, Instant::now()));
             match self.fetches.waiting.take() {
