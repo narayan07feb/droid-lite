@@ -517,6 +517,7 @@ impl App {
             }
             p.files.sort();
             p.other.sort();
+            p.other_changed();
             self.tree = tree::build(p, self.tree_view);
         }
         self.index.remove(from.to_owned());

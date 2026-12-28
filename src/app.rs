@@ -3591,7 +3591,16 @@ impl App {
         // (names only), so a code query's first items are as they were
         let listed = |q: &str, limit| -> Vec<Hit> {
             let mut a = files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), limit, false).into_iter().peekable();
-            let mut b = files(q, &mut self.project.iter().flat_map(|p| p.other.iter()), limit, false).into_iter().peekable();
+            // an entry without a letter of the query cannot match it (a `!` asks for one missing)
+            let want = if q.contains('!') { 0 } else { crate::project::letters(q) };
+            let want = if want == u64::MAX { 0 } else { want };
+            let path = q.contains('/');
+            let other = &mut self.project.iter().flat_map(|p| {
+                p.other.iter().zip(&p.other_letters).filter_map(move |(f, &(name, full))| {
+                    ((if path { full } else { name }) & want == want).then_some(f)
+                })
+            });
+            let mut b = files(q, other, limit, false).into_iter().peekable();
             let mut v = Vec::new();
             while v.len() < limit {
                 let next = match (a.peek(), b.peek()) {

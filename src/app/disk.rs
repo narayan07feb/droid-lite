@@ -334,6 +334,7 @@ impl App {
             project.other.extend(other_adds);
             project.other.sort(); // two sorted runs: a merge
             project.other.dedup();
+            project.other_changed();
         }
         // the word index reads changed files again on its own thread; what is gone leaves it,
         // whatever the path is called (the watcher may name only a deleted folder, even

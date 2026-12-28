@@ -37,6 +37,10 @@ pub struct Project {
     /// The open walk's files of every other kind (scripts, configs, assets), sorted: names only,
     /// for Go to File; never read or indexed.
     pub other: Vec<PathBuf>,
+    /// [`letters`] of each [`Project::other`] entry's name and of its path from the root's
+    /// parent: Go to File skips an entry that lacks a letter of the query. Kept by
+    /// [`Project::other_changed`].
+    pub other_letters: Vec<(u64, u64)>,
     /// Module directory → index in `modules`, so `module_of` walks up a path instead of
     /// testing every module (578 modules × 11 721 files took 651 ms; now ~10 ms).
     module_dirs: std::collections::HashMap<PathBuf, usize>,
@@ -109,6 +113,22 @@ fn walk_where(
 /// [`git_ignored`] for the `.gitignore` half of the walk's rules.
 pub fn accepts_in(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|rel| !skipped(rel) && indexed_kind(path))
+}
+
+/// The ASCII letters and digits of `s`, folded to lower case, one bit each. A text outside ASCII
+/// has every bit (its letters may fold to any). `.`, `_`, `-` and the rest count for nothing: a
+/// query's separators need not be in the name.
+pub fn letters(s: &str) -> u64 {
+    if !s.is_ascii() {
+        return u64::MAX;
+    }
+    s.bytes().fold(0, |m, b| {
+        m | match b.to_ascii_lowercase() {
+            c @ b'a'..=b'z' => 1 << (c - b'a'),
+            c @ b'0'..=b'9' => 1 << (26 + c - b'0'),
+            _ => 0,
+        }
+    })
 }
 
 /// Whether a file's extension is one the file list reads and indexes (the rest go to
@@ -228,14 +248,30 @@ impl Project {
             .enumerate()
             .map(|(i, m)| (m.dir.clone(), i))
             .collect();
-        Project {
+        let mut p = Project {
             root,
             name,
             modules,
             files,
             other,
+            other_letters: Vec::new(),
             module_dirs,
-        }
+        };
+        p.other_changed();
+        p
+    }
+
+    /// Makes [`Project::other_letters`] again, after [`Project::other`] changed.
+    pub fn other_changed(&mut self) {
+        let base = self.root.parent().unwrap_or(&self.root);
+        self.other_letters = self
+            .other
+            .iter()
+            .map(|p| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                (letters(&name), letters(&p.strip_prefix(base).unwrap_or(p).to_string_lossy()))
+            })
+            .collect();
     }
 
     /// A copy that keeps the root and modules but not the file list, cheap to move to a worker.
@@ -246,6 +282,7 @@ impl Project {
             modules: self.modules.clone(),
             files: Vec::new(),
             other: Vec::new(),
+            other_letters: Vec::new(),
             module_dirs: self.module_dirs.clone(),
         }
     }
@@ -315,6 +352,14 @@ fn settings_name(settings: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_fold_case_and_leave_out_separators() {
+        assert_eq!(letters("Ab-9.z_"), letters("abz9"));
+        assert_eq!(letters(""), 0);
+        assert_eq!(letters("é"), u64::MAX);
+        assert_ne!(letters("a") & letters("b"), letters("a"));
+    }
 
     #[test]
     fn prose_is_markdown_and_text_files_without_rules() {

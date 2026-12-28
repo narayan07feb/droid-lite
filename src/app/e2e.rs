@@ -2187,6 +2187,11 @@ fn e2e_e_an_indexed_file_ranks_before_another_kind_on_an_equal_match() {
     std::fs::write(f.path("app/src/main/java/com/demo/deploy.xml"), "<a/>\n").unwrap();
     let mut h = f.harness();
     let xml = f.path("app/src/main/java/com/demo/deploy.xml");
+    // the letter filter of the other kinds drops no match: case, humps, pieces, a path, a star
+    for q in ["DEPLOY", "dpl", "loy dep", "demo/dpl", "de*oy", "deploy.yml"] {
+        assert!(e_goto_file(&mut h, q).contains(&f.path("demo/deploy.yml")), "{q}");
+    }
+    assert!(e_goto_file(&mut h, "deployz").is_empty());
     for q in ["deploy", "demo/deploy"] {
         let v = e_goto_file(&mut h, q);
         assert_eq!(v.iter().position(|p| *p == xml), Some(0), "{q}: {v:?}");
