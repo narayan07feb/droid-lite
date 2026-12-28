@@ -12910,3 +12910,194 @@ fn e2e_opening_view_shows_the_step_above_the_thin_bar_and_plain_steps() {
     }
     assert!(h.get_by_label("4 files").rect().top() > bar.bottom());
 }
+
+// One owner for a waiting jump: a late answer opens only while the user has not moved on.
+
+/// Shuts a test gate ([`super::hold`]) for the life of the value; a failed test opens it too.
+struct Gate(&'static std::sync::atomic::AtomicBool);
+
+impl Gate {
+    fn shut(g: &'static std::sync::atomic::AtomicBool) -> Gate {
+        g.store(true, std::sync::atomic::Ordering::SeqCst);
+        Gate(g)
+    }
+    fn open(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// Runs frames for `ms` milliseconds, whatever happens (a late answer has time to land).
+fn settle(h: &mut Harness<'static, App>, ms: u64) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(ms) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const C1_KT: &str = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator, s: Locator.Spot) {\n    s.pin(2)\n    l.reset(true)\n}\n";
+
+/// The library `demo.lib:geo` whose sources jar must be downloaded; Find.kt open and resolved,
+/// the caret on `pin`.
+fn c1_geo(name: &str) -> (Fixture, PathBuf, Harness<'static, App>) {
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE)];
+    let (f, file) = maven_fixture(name, &java, Some(&java), C1_KT).unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    open(&mut h, &file);
+    wait(&mut h, "resolved", |a| {
+        let t = &a.tabs[a.active];
+        a.xref.for_file(&t.path, t.rev).is_some()
+    });
+    place_cursor(&mut h, "pin(", 1);
+    (f, file, h)
+}
+
+fn on_locator(a: &App) -> bool {
+    a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/geo/Locator.java")
+}
+
+/// The fake kotlin-lsp answers Go to declaration a second late, always with the file's top.
+fn c1_lsp(name: &str) -> (Fixture, Harness<'static, App>) {
+    let f = Fixture::new(name);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL), so no other thread reads the environment now.
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_DEF_DELAY", "1");
+    }
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started with them
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_DEF_DELAY");
+    }
+    place_cursor(&mut h, "UserCard(User(", 1);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("UserCard(user: User"), "the project's answer");
+    (f, h)
+}
+
+#[test]
+fn e2e_c1_a_late_kotlin_lsp_answer_is_dropped_after_the_user_moves_the_caret() {
+    let (_f, mut h) = c1_lsp("c1lspcaret");
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    let at = tab(&h).cursor;
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).cursor, at, "kotlin-lsp's late answer moved the caret");
+}
+
+#[test]
+fn e2e_c1_a_late_kotlin_lsp_answer_is_dropped_under_an_open_dialog() {
+    let (_f, mut h) = c1_lsp("c1lspdialog");
+    let at = tab(&h).cursor;
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    assert!(h.state().search.is_some(), "Go to line is open");
+    settle(&mut h, 2500);
+    assert!(h.state().search.is_some(), "Go to line is still open");
+    assert_eq!(tab(&h).cursor, at, "kotlin-lsp's late answer moved the caret under the dialog");
+}
+
+#[test]
+fn e2e_c1_a_resolver_waiting_jump_is_dropped_by_a_dialog_at_the_same_caret() {
+    let (_f, file, mut h) = c1_geo("c1resolvedialog");
+    let gate = Gate::shut(&super::hold::RESOLVE);
+    // a new revision: the file pass has not run, so the jump waits for the worker's answer
+    let a = h.state_mut();
+    a.tabs[a.active].rev = new_rev();
+    a.goto_definition();
+    assert!(a.goto_pending.is_some());
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    assert!(h.state().search.is_some(), "Go to line is open");
+    gate.open();
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).path, file, "the old jump opened under the dialog: {}", h.state().status);
+    assert!(h.state().search.is_some(), "Go to line is still open");
+}
+
+#[test]
+fn e2e_c1_a_slow_library_lookup_is_dropped_after_the_user_moves_the_caret() {
+    let (_f, file, mut h) = c1_geo("c1lookcaret");
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    assert!(h.state().lib_reading());
+    key(&mut h, Modifiers::NONE, Key::ArrowRight);
+    let at = tab(&h).cursor;
+    gate.open();
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).path, file, "the old jump opened after the caret moved: {}", h.state().status);
+    assert_eq!(tab(&h).cursor, at);
+}
+
+#[test]
+fn e2e_c1_a_slow_library_lookup_is_dropped_under_an_open_dialog() {
+    let (_f, file, mut h) = c1_geo("c1lookdialog");
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    assert!(h.state().lib_reading());
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    assert!(h.state().search.is_some(), "Go to line is open");
+    gate.open();
+    settle(&mut h, 2500);
+    assert_eq!(tab(&h).path, file, "the old jump opened under the dialog: {}", h.state().status);
+    assert!(h.state().search.is_some(), "Go to line is still open");
+}
+
+#[test]
+fn e2e_c1_a_dropped_download_finishes_and_writes_no_message_over_a_newer_one() {
+    let (f, file, mut h) = c1_geo("c1fetchmsg");
+    let gate = Gate::shut(&super::hold::FETCH);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    wait(&mut h, "downloading", |a| a.status.starts_with("Downloading demo.lib:geo:1.0 sources"));
+    key(&mut h, Modifiers::NONE, Key::ArrowRight);
+    h.state_mut().status = "a newer message".into();
+    gate.open();
+    wait(&mut h, "the download ended", |a| !a.fetches.ended.is_empty());
+    settle(&mut h, 1000);
+    assert_eq!(h.state().status, "a newer message");
+    assert_eq!(tab(&h).path, file, "the dropped jump opened");
+    assert!(f.config.join("sources/demo.lib/geo/1.0/geo-1.0-sources.jar").is_file(), "it is cached");
+    assert_eq!(h.state().fetches.started, 1);
+}
+
+#[test]
+fn e2e_c1_a_slow_jump_still_opens_when_the_user_waits() {
+    let (_f, file, mut h) = c1_geo("c1waits");
+    // a slow download
+    let gate = Gate::shut(&super::hold::FETCH);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    wait(&mut h, "downloading", |a| a.status.starts_with("Downloading demo.lib:geo:1.0 sources"));
+    settle(&mut h, 300);
+    gate.open();
+    wait(&mut h, "Locator.java after the download", on_locator);
+    // a slow lookup (the jar is cached now)
+    open(&mut h, &file);
+    place_cursor(&mut h, "pin(", 1);
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    assert!(h.state().lib_reading());
+    settle(&mut h, 300);
+    gate.open();
+    wait(&mut h, "Locator.java after the lookup", on_locator);
+    // a slow resolver answer
+    open(&mut h, &file);
+    place_cursor(&mut h, "pin(", 1);
+    let gate = Gate::shut(&super::hold::RESOLVE);
+    let a = h.state_mut();
+    a.tabs[a.active].rev = new_rev();
+    a.goto_definition();
+    assert!(a.goto_pending.is_some());
+    settle(&mut h, 300);
+    gate.open();
+    wait(&mut h, "Locator.java after the resolver", on_locator);
+    drop(gate);
+    assert_eq!(h.state().fetches.started, 1);
+}

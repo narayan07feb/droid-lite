@@ -109,6 +109,22 @@ fn short_name(p: &Path) -> String {
         .into_owned()
 }
 
+/// Test gates: a worker waits while its gate is set, so a test can act before the answer comes.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    pub static RESOLVE: AtomicBool = AtomicBool::new(false);
+    pub static LOOKUP: AtomicBool = AtomicBool::new(false);
+    pub static FETCH: AtomicBool = AtomicBool::new(false);
+    /// Blocks while `gate` is set (30 s at most, so a failed test cannot hang the next one).
+    pub fn wait(gate: &AtomicBool) {
+        let start = std::time::Instant::now();
+        while gate.load(Ordering::SeqCst) && start.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 /// A text version no tab had before: a tab opened again never repeats one, so a result worked
 /// out for an older text of its file is never taken for this one.
 fn new_rev() -> u64 {
@@ -1842,6 +1858,8 @@ impl App {
             .collect();
         let (tx, rx) = channel();
         self.xref.resolve_one(path.clone(), open, at, !refs, move |res| {
+            #[cfg(test)]
+            hold::wait(&hold::RESOLVE);
             let _ = tx.send(res);
         });
         self.goto_pending = Some((path, rev, at, refs, rx));

@@ -344,6 +344,8 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::LOOKUP);
             let _ = tx.send(lookup.run());
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -388,6 +390,8 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::FETCH);
             let _ = tx.send(libsrc::fetch(&fetch));
             if let Some(c) = ctx {
                 c.request_repaint();
