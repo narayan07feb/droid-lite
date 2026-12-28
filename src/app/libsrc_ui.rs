@@ -482,7 +482,7 @@ impl App {
                 self.fetches.nav = None;
                 match text.or_else(|| self.fetches.stub_text(&path)) {
                     Some(text) => {
-                        self.open_file_text(&path, Some(at), Some(super::Preread { text, readonly: true }));
+                        self.land_file(&path, Some(at), Some(super::Preread { text, readonly: true }));
                         self.after_open(&path, at, &name, line);
                     }
                     None => self.status = format!("Cannot read {}", path.display()),

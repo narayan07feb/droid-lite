@@ -3795,7 +3795,7 @@ fn e2e_a_single_library_hit_opens_at_its_declaration_not_at_the_top() {
     open(&mut h, &use_kt);
     place_cursor(&mut h, "repo: Repo", 6);
     key(&mut h, Modifiers::NONE, Key::F3);
-    steps(&mut h, 2);
+    wait(&mut h, "Repo.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/core/Repo.kt"));
     at_decl(&h, "interface Repo", "Repo");
     // F3 on a library function: at its `fun`
     key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
@@ -3810,7 +3810,7 @@ fn e2e_a_single_library_hit_opens_at_its_declaration_not_at_the_top() {
     let s = h.state_mut().search.as_mut().expect("the libraries picker");
     s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
     key(&mut h, Modifiers::NONE, Key::Enter);
-    steps(&mut h, 2);
+    wait(&mut h, "Card.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/zed/Card.kt"));
     at_decl(&h, "class Card", "Card");
     // ⇧⌘T twice (with non-project items: the project has UserRepository): a chosen library
     // item opens at its declaration too
@@ -3822,7 +3822,7 @@ fn e2e_a_single_library_hit_opens_at_its_declaration_not_at_the_top() {
     let names: Vec<_> = s.hits.iter().map(|x| x.name.clone()).collect();
     s.selected = names.iter().position(|x| x == "Repo").unwrap_or_else(|| panic!("Repo not in {names:?}"));
     key(&mut h, Modifiers::NONE, Key::Enter);
-    steps(&mut h, 2);
+    wait(&mut h, "Repo.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/core/Repo.kt"));
     at_decl(&h, "interface Repo", "Repo");
 }
 
@@ -12268,6 +12268,14 @@ fn e2e_r6_binary_overloads_are_listed() {
                 hit.path.to_string_lossy().ends_with("Address.java (return chain)")
                     && h.state().fetches.chain_stubs[&hit.path][hit.offset..].starts_with(signature)));
         }
+        // chosen: no file has that entry, so the stub opens, read-only, at the overload
+        let i = hits.iter().position(|hit| h.state().fetches.chain_stubs[&hit.path][hit.offset..].starts_with(signature)).unwrap();
+        h.state_mut().search.as_mut().unwrap().selected = i;
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        wait(&mut h, "the chosen stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Address.java (return chain)"));
+        steps(&mut h, 2);
+        assert!(tab(&h).readonly);
+        assert!(tab(&h).text[tab(&h).cursor..].starts_with(signature), "{}", &tab(&h).text[tab(&h).cursor..]);
     }
 }
 
@@ -13286,6 +13294,18 @@ fn e2e_c2_a_library_source_from_a_jar_is_read_off_the_ui_thread() {
     check(&mut h, "Go to class choice", "!/demo/core/Repo.kt");
     let t = tab(&h);
     assert_eq!(t.cursor, t.text.find("interface Repo").unwrap() + "interface ".len(), "at the declaration");
+    // `Repo:2:3`: at that line and column, not at the declaration
+    fresh(&mut h, &use_kt);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    type_text(&mut h, "Repo:2:3");
+    let s = h.state_mut().search.as_mut().unwrap();
+    s.selected = s.hits.iter().position(|x| x.name == "Repo").expect("Repo listed");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    check(&mut h, "Go to class choice with a line", "!/demo/core/Repo.kt");
+    steps(&mut h, 2);
+    let t = tab(&h);
+    assert_eq!(t.cursor, t.text.find("interface Repo").unwrap() + 2, "at line 2, column 3");
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
@@ -13359,4 +13379,58 @@ fn e2e_c2_a_resolver_waiting_jump_is_dropped_by_an_outside_reload() {
     settle(&mut h, 3000);
     assert_eq!(tab(&h).path, file, "the jump opened after the reload: {}", h.state().status);
     assert!(!h.state().lib_reading());
+}
+
+/// kotlin-lsp beside the reads on a worker. F3 on a library class with one hit: the read lands
+/// and kotlin-lsp's later answer still opens, as when the open was direct. A picker choice is the
+/// user's: kotlin-lsp's answer that comes while the read waits is dropped, and the choice opens.
+#[test]
+fn e2e_c2_kotlin_lsp_answers_beside_a_library_read() {
+    let f = Fixture::new("c2lsp");
+    let home = f.config.join("gradle-home");
+    if !crate::libs::tests::fake_cache(&home) {
+        eprintln!("no javac: skipped");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: the fixture holds the SERIAL lock.
+    unsafe {
+        std::env::set_var("DROID_LITE_GRADLE_HOME", &home);
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        std::env::set_var("FAKE_LSP_DEF_DELAY", "1");
+    }
+    std::fs::create_dir_all(f.path("gradle")).unwrap();
+    std::fs::write(
+        f.path("gradle/libs.versions.toml"),
+        "[libraries]\ndemo-ui = { module = \"demo.lib:ui\", version = \"1.0\" }\n",
+    )
+    .unwrap();
+    let use_kt = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&use_kt, "package com.demo.ui\n\nfun show(repo: Repo, card: Card) {\n}\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
+    open(&mut h, &use_kt);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above; the server has started with them
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_DEF_DELAY");
+    }
+    // one library class hit: Repo.kt opens, then kotlin-lsp's answer (the file's top)
+    place_cursor(&mut h, "repo: Repo", 6);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    wait(&mut h, "Repo.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/core/Repo.kt"));
+    wait(&mut h, "kotlin-lsp's answer after the read", |a| a.tabs[a.active].path == use_kt && a.tabs[a.active].cursor == 0);
+    // the picker's choice waits for its read past kotlin-lsp's answer: the choice opens
+    place_cursor(&mut h, "card: Card", 7);
+    key(&mut h, Modifiers::NONE, Key::F3);
+    let s = h.state_mut().search.as_mut().expect("the libraries picker");
+    s.selected = s.hits.iter().position(|x| x.path.to_string_lossy().ends_with("Card.kt")).expect("Card.kt listed");
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    settle(&mut h, 2000);
+    assert_eq!(tab(&h).path, use_kt, "nothing opened yet");
+    assert_ne!(tab(&h).cursor, 0, "kotlin-lsp's answer moved the caret after the choice");
+    gate.open();
+    wait(&mut h, "Card.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/zed/Card.kt"));
 }

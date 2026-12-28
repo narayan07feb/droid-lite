@@ -1261,6 +1261,12 @@ impl App {
     fn open_file_text(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         // the user went elsewhere: a jump still waiting does not pull them back
         self.nav += 1;
+        self.land_file(path, offset, text);
+    }
+
+    /// [`App::open_file_text`] without raising `nav`: the end of a read the jump waited for, whose
+    /// kotlin-lsp answer (asked for the same jump) may still come, as after a direct open.
+    fn land_file(&mut self, path: &Path, offset: Option<usize>, text: Option<Preread>) {
         if let Some(t) = self.tabs.get(self.active) {
             push_capped(&mut self.history, (t.path.clone(), t.cursor));
             self.forward.clear();
