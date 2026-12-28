@@ -34,13 +34,48 @@ thread_local! {
 impl App {
     /// Collects watcher events and hands them to a worker thread, which reads and scans the files.
     /// A `git checkout` of hundreds of files therefore never blocks the window.
+    ///
+    /// A folder the project lists nothing under yet (made, moved or renamed in) also stands for
+    /// the files in it: on Linux the watcher watches a new folder only after its own event, and
+    /// files written into it before that get no event of their own.
+    // shortcut: notify sends that event before it adds the watch, so a file written between the
+    // walk (a frame later) and the watch is still missed; a folder deleted and made again at once
+    // still has files listed and is not walked. A new watcher design would close both. A folder
+    // with no listed file in it (assets only) is walked again when an event names it.
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
             if !changed.is_empty() {
+                // (the list is sorted, a folder's files right after the folder's own path: the
+                // first entry after the path itself is under it if anything is; a listed file
+                // replaced by a folder is a candidate, an edited file too, which `is_dir` drops)
+                let new_dirs: Vec<PathBuf> = self.project.as_ref().map_or_else(Vec::new, |p| {
+                    changed
+                        .iter()
+                        .filter(|c| {
+                            let i = p.files.partition_point(|f| f <= *c);
+                            !p.files.get(i).is_some_and(|f| f.starts_with(c))
+                        })
+                        .cloned()
+                        .collect()
+                });
+                let root = self.project.as_ref().map(|p| p.root.clone());
                 let (tx, rx) = channel();
                 let c = ctx.clone();
                 std::thread::spawn(move || {
+                    let mut changed = changed;
+                    if let Some(root) = root {
+                        // one walk for the batch, the project's own: see `walk_only`
+                        let dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        if !dirs.is_empty() {
+                            changed.extend(
+                                crate::project::walk_only(&root, dirs)
+                                    .filter(|f| crate::project::accepts_in(&root, f)),
+                            );
+                            changed.sort();
+                            changed.dedup();
+                        }
+                    }
                     let out: Vec<DiskChange> = changed
                         .into_iter()
                         .map(|p| match std::fs::read_to_string(&p) {

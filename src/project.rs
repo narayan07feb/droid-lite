@@ -75,9 +75,26 @@ pub fn skipped(rel: &Path) -> bool {
 /// Every file under `dir` (the project root, or a folder created, moved or renamed in it) that is
 /// not left out by [`skipped_name`] or `.gitignore`. `dir` itself is not checked.
 pub fn walk(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    walk_where(dir, |_| true)
+}
+
+/// The files of [`walk`] from `root` that are under one of `dirs`: the same walk, which enters
+/// only the folders on the way to `dirs` and what is under them. So `.gitignore` files above the
+/// root, nested repositories, skipped names and links (never followed) count as at open.
+pub fn walk_only(root: &Path, dirs: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> {
+    walk_where(root, move |p| dirs.iter().any(|d| d.starts_with(p) || p.starts_with(d)))
+}
+
+fn walk_where(
+    dir: &Path,
+    enter: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> impl Iterator<Item = PathBuf> {
     ignore::WalkBuilder::new(dir)
         .hidden(true)
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(skipped_name))
+        .filter_entry(move |e| {
+            e.depth() == 0
+                || !e.file_name().to_str().is_some_and(skipped_name) && enter(e.path())
+        })
         .build()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))

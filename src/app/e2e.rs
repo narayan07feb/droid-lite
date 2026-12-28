@@ -1981,6 +1981,143 @@ fn e2e_bulk_disk_changes_stay_within_a_cpu_budget_per_frame() {
 }
 
 #[test]
+fn e2e_d_a_folder_moved_in_has_its_files_indexed() {
+    // the watcher names only the folder (inotify and FSEvents alike): the files already in it
+    // get no event of their own
+    let f = Fixture::new("movein");
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let out = root.with_file_name(format!("droid-lite-e2e-movein-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(out.join("deep")).unwrap();
+    std::fs::write(out.join("Moved.kt"), "package com.demo.moved\nclass Moved { val movedword = 1 }\n").unwrap();
+    std::fs::write(out.join("deep/Deeper.kt"), "package com.demo.moved.deep\nclass Deeper\n").unwrap();
+    // left out as the project's walk leaves them out, and moved in first: an ignored folder, a
+    // link to a folder outside the project
+    std::fs::write(root.join(".gitignore"), "gen-out/\n").unwrap();
+    let ign = root.with_file_name(format!("droid-lite-e2e-movein-ign-{}", std::process::id()));
+    let outside = root.with_file_name(format!("droid-lite-e2e-movein-ext-{}", std::process::id()));
+    for (d, name) in [(&ign, "Ignored"), (&outside, "External")] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join(format!("{name}.kt")), format!("package com.demo.x\nclass {name}\n")).unwrap();
+    }
+    std::fs::rename(&ign, f.path("app/src/main/java/com/demo/gen-out")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.path("app/src/main/java/com/demo/linked")).unwrap();
+    let dir = f.path("app/src/main/java/com/demo/moved");
+    std::fs::rename(&out, &dir).unwrap();
+    wait(&mut h, "moved files indexed", |a| {
+        let i = a.index.read();
+        i.find_type("Moved").is_some() && i.find_type("Deeper").is_some()
+    });
+    // search and find usages read the word index
+    wait(&mut h, "moved words", |a| {
+        a.xref.words.progress() == crate::words::Progress::Ready
+            && a.xref.words.lock().words().files_with("movedword").count() == 1
+    });
+    let files = &h.state().project.as_ref().unwrap().files;
+    assert!(files.iter().any(|p| p.ends_with("demo/moved/Moved.kt")));
+    assert!(files.iter().any(|p| p.ends_with("demo/moved/deep/Deeper.kt")));
+    assert!(!files.iter().any(|p| p.ends_with("Ignored.kt") || p.ends_with("External.kt")));
+    let i = h.state().index.read();
+    assert!(i.find_type("Ignored").is_none() && i.find_type("External").is_none());
+    drop(i);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn e2e_d_a_folder_moved_in_counts_as_the_open_walk_counts_it() {
+    // the project is a subfolder of a repository; the rules of the walk at open hold for a
+    // folder moved in: a `.gitignore` above the project, a nested repository, a link not followed
+    let f = Fixture::new("walkrules");
+    let root = f.path("app");
+    let java = f.path("app/src/main/java/com/demo");
+    let pid = std::process::id();
+    let made = |tag: &str, name: &str| {
+        let d = f.root.with_file_name(format!("droid-lite-e2e-walkrules-{tag}-{pid}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("{name}.kt")), format!("package com.demo.x\nclass {name}\n")).unwrap();
+        d
+    };
+    std::fs::write(f.root.join(".gitignore"), "above-out/\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "nested-out/\n").unwrap();
+    // a nested repository: the project's `.gitignore` does not reach into it
+    std::fs::create_dir_all(java.join("lib")).unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(java.join("lib"))
+        .status()
+        .unwrap();
+    assert!(git.success());
+    // a link to a folder outside the project, there before the project opens
+    let outside = made("ext", "Placeholder");
+    std::os::unix::fs::symlink(&outside, java.join("linked")).unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    watcher_live(&mut h, &java.join("data/User.kt"));
+    // left out: a real folder under the link, a folder ignored above the project
+    std::fs::rename(made("deep", "UnderLink"), outside.join("deep")).unwrap();
+    std::fs::rename(made("above", "IgnoredAbove"), java.join("above-out")).unwrap();
+    // listed: a folder in the nested repository that the outer rule names
+    std::fs::rename(made("nested", "InNested"), java.join("lib/nested-out")).unwrap();
+    wait(&mut h, "the nested repository's folder indexed", |a| {
+        a.index.read().find_type("InNested").is_some()
+    });
+    // the walk itself, without the watcher: it never goes through the link
+    let real = root.canonicalize().unwrap();
+    let rj = real.join("src/main/java/com/demo");
+    assert_eq!(crate::project::walk_only(&real, vec![rj.join("linked/deep")]).count(), 0);
+    assert_eq!(
+        crate::project::walk_only(&real, vec![rj.join("lib/nested-out")]).collect::<Vec<_>>(),
+        vec![rj.join("lib/nested-out/InNested.kt")]
+    );
+    let files = &h.state().project.as_ref().unwrap().files;
+    let i = h.state().index.read();
+    for name in ["UnderLink", "IgnoredAbove"] {
+        assert!(
+            !files.iter().any(|p| p.ends_with(format!("{name}.kt"))) && i.find_type(name).is_none(),
+            "{name} is left out at open, and so when moved in"
+        );
+    }
+    drop(i);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn e2e_d_a_listed_file_replaced_by_a_folder_has_the_folder_indexed() {
+    // a checkout that turns `Swap.kt` into a folder `Swap.kt/`: both changes in one batch, and
+    // the path itself is still listed when the batch is read
+    let f = Fixture::new("swapdir");
+    let swap = f.path("app/src/main/java/com/demo/Swap.kt");
+    std::fs::write(&swap, "package com.demo\nclass Swap\n").unwrap();
+    let mut h = f.harness();
+    let root = f.root.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_project(&root, &ctx);
+    wait(&mut h, "open", |a| a.project.is_some() && a.indexing.is_none());
+    assert!(h.state().index.read().find_type("Swap").is_some());
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let out = root.with_file_name(format!("droid-lite-e2e-swapdir-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Inner.kt"), "package com.demo\nclass Inner\n").unwrap();
+    std::fs::remove_file(&swap).unwrap();
+    std::fs::rename(&out, &swap).unwrap();
+    // no frame meanwhile: the watcher's events wait for one batch
+    std::thread::sleep(Duration::from_millis(300));
+    wait(&mut h, "the folder's file indexed", |a| {
+        a.index.read().find_type("Inner").is_some()
+    });
+}
+
+#[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
     // project and drawn frames; the deadline only cleans up, and a window that waited for the
