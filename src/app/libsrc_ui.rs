@@ -482,7 +482,9 @@ impl App {
                 self.fetches.nav = None;
                 match text.or_else(|| self.fetches.stub_text(&path)) {
                     Some(text) => {
-                        self.land_file(&path, Some(at), Some(super::Preread { text, readonly: true }));
+                        // a library source is read-only, a project file as it is protected
+                        let readonly = crate::libs::is_archive_path(&path) || self.write_protected(&path);
+                        self.land_file(&path, Some(at), Some(super::Preread { text, readonly }));
                         self.after_open(&path, at, &name, line);
                     }
                     None => self.status = format!("Cannot read {}", path.display()),
@@ -536,10 +538,12 @@ impl App {
 
     /// Opens a library source from a jar in a new tab with its text read on a worker (a big jar
     /// would stall the frame), then goes to `name` or `line` ([`App::after_open`]); dropped like a
-    /// lookup once the user moved on (`nav`). False when nothing waits: its tab is open, or it is
-    /// no jar entry (the caller opens it).
+    /// lookup once the user moved on (`nav`). A file Go to File lists by name only
+    /// ([`crate::project::Project::other`]) is read the same way: it may be large. False when
+    /// nothing waits: its tab is open, or it is neither (the caller opens it).
     pub(super) fn open_lib_later(&mut self, path: &Path, at: usize, name: &str, line: Option<(usize, usize)>) -> bool {
-        if !crate::libs::is_archive_path(path) || self.tabs.iter().any(|t| t.path == path) {
+        let other = self.project.as_ref().is_some_and(|p| p.other.binary_search_by(|f| f.as_path().cmp(path)).is_ok());
+        if !(other || crate::libs::is_archive_path(path)) || self.tabs.iter().any(|t| t.path == path) {
             return false;
         }
         // an older jump (one waiting for a download too) gives way to this one
@@ -550,8 +554,14 @@ impl App {
         std::thread::spawn(move || {
             #[cfg(test)]
             super::hold::wait(&super::hold::LOOKUP);
-            let text = crate::libs::read_entry(&path);
-            let _ = tx.send(Looked::Read { path, at, text, name, line });
+            let read = match other {
+                true => super::read_other(&path).map(Some),
+                false => Ok(crate::libs::read_entry(&path)),
+            };
+            let _ = tx.send(match read {
+                Ok(text) => Looked::Read { path, at, text, name, line },
+                Err(why) => Looked::NotFound(why, None),
+            });
             if let Some(c) = ctx {
                 c.request_repaint();
             }

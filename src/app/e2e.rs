@@ -2117,6 +2117,142 @@ fn e2e_d_a_listed_file_replaced_by_a_folder_has_the_folder_indexed() {
     });
 }
 
+/// Go to File's hits for `q` (the dialog is closed again): their paths.
+fn e_goto_file(h: &mut Harness<'static, App>, q: &str) -> Vec<PathBuf> {
+    key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R); // Eclipse: Open Resource
+    type_text(h, q);
+    let v = h.state().search.as_ref().unwrap().hits.iter().map(|x| x.path.clone()).collect();
+    key(h, Modifiers::NONE, Key::Escape);
+    v
+}
+
+/// A fixture with files of kinds the project does not index, written before it opens.
+fn e_fixture(name: &str) -> Fixture {
+    let f = Fixture::new(name);
+    std::fs::write(f.root.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(f.path("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+    std::fs::create_dir_all(f.path("db")).unwrap();
+    std::fs::write(f.path("db/schema.sql"), "create table t (a int);\n").unwrap();
+    std::fs::write(f.path("trace.log"), "ignored\n").unwrap();
+    f
+}
+
+#[test]
+fn e2e_e_go_to_file_lists_every_kind_the_open_walk_finds() {
+    let f = e_fixture("eopen");
+    let mut h = f.harness();
+    assert_eq!(e_goto_file(&mut h, "run.sh"), [f.path("run.sh")]);
+    assert_eq!(e_goto_file(&mut h, "schema"), [f.path("db/schema.sql")]);
+    // `.gitignore` and hidden names count as at open
+    assert!(e_goto_file(&mut h, "trace.log").is_empty());
+    assert!(e_goto_file(&mut h, "gitignore").is_empty());
+}
+
+#[test]
+fn e2e_e_a_file_of_another_kind_made_later_is_listed_as_the_open_walk_lists_it() {
+    let f = e_fixture("elater");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    std::fs::write(f.path("deploy.yml"), "on: push\n").unwrap();
+    std::fs::write(f.path("later.log"), "ignored\n").unwrap();
+    // a folder of assets only, moved in
+    let out = f.root.with_file_name(format!("droid-lite-e2e-elater-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("pic.png"), [0x89u8, b'P', b'N', b'G', 0]).unwrap();
+    std::fs::rename(&out, f.path("art")).unwrap();
+    std::fs::remove_file(f.path("run.sh")).unwrap();
+    let listed = |a: &App, q: &str| -> Vec<PathBuf> {
+        a.goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    wait(&mut h, "the new names listed and the deleted one gone", |a| {
+        listed(a, "deploy.yml") == [f.path("deploy.yml")]
+            && listed(a, "pic") == [f.path("art/pic.png")]
+            && listed(a, "run.sh").is_empty()
+    });
+    settle(&mut h, 300);
+    assert_eq!(e_goto_file(&mut h, "deploy.yml"), [f.path("deploy.yml")]);
+    assert_eq!(e_goto_file(&mut h, "pic"), [f.path("art/pic.png")]);
+    assert!(e_goto_file(&mut h, "later.log").is_empty(), "`.gitignore` leaves it out, as at open");
+    assert!(e_goto_file(&mut h, "run.sh").is_empty());
+}
+
+#[test]
+fn e2e_e_an_indexed_file_ranks_before_another_kind_on_an_equal_match() {
+    let f = Fixture::new("erank");
+    // the same score for `deploy`; by Android Studio's order alone `demo/deploy.yml` (fewer
+    // folders, a shorter folder for `demo/`) would come first
+    std::fs::create_dir_all(f.path("demo")).unwrap();
+    std::fs::write(f.path("demo/deploy.yml"), "on: push\n").unwrap();
+    std::fs::write(f.path("app/src/main/java/com/demo/deploy.xml"), "<a/>\n").unwrap();
+    let mut h = f.harness();
+    let xml = f.path("app/src/main/java/com/demo/deploy.xml");
+    for q in ["deploy", "demo/deploy"] {
+        let v = e_goto_file(&mut h, q);
+        assert_eq!(v.iter().position(|p| *p == xml), Some(0), "{q}: {v:?}");
+        assert!(v.contains(&f.path("demo/deploy.yml")), "{q}: {v:?}");
+    }
+    // Search Everywhere's files part too
+    let v: Vec<PathBuf> = h.state().goto_hits(SearchKind::Everywhere, "deploy", &mut super::Wide::default())
+        .into_iter().map(|x| x.path).filter(|p| p.file_stem().is_some_and(|s| s == "deploy")).collect();
+    assert_eq!(v, [xml, f.path("demo/deploy.yml")]);
+}
+
+#[test]
+fn e2e_e_choosing_a_text_file_of_another_kind_opens_it() {
+    let f = e_fixture("etext");
+    let mut h = f.harness();
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "run.sh");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "run.sh opened", |a| a.tabs.get(a.active).is_some_and(|t| t.path == f.path("run.sh")));
+    assert_eq!(tab(&h).text, "#!/bin/sh\necho run\n");
+    assert!(!tab(&h).readonly, "a project file is not read-only");
+}
+
+#[test]
+fn e2e_e_choosing_a_binary_file_shows_one_line_and_opens_nothing() {
+    let f = e_fixture("ebin");
+    std::fs::write(f.path("blob.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+    std::fs::write(f.path("zeros.dat"), [0u8; 64]).unwrap();
+    let mut h = f.harness();
+    for (q, name) in [("blob.bin", "blob.bin"), ("zeros.dat", "zeros.dat")] {
+        let tabs = h.state().tabs.len();
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+        type_text(&mut h, q);
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        wait(&mut h, "the line", |a| a.status.contains("is not text"));
+        assert!(h.state().status.contains(name), "{}", h.state().status);
+        assert_eq!(h.state().tabs.len(), tabs);
+        h.state_mut().status.clear();
+    }
+}
+
+#[test]
+fn e2e_e_choosing_a_very_large_file_reads_off_the_frame_and_opens_nothing() {
+    let f = e_fixture("ebig");
+    let big = f.path("dump.hprof");
+    std::fs::File::create(&big).unwrap().set_len(9 << 20).unwrap();
+    let mut h = f.harness();
+    let tabs = h.state().tabs.len();
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "dump.hprof");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    // the frame ran with the read held on its worker
+    assert!(h.state().lib_reading(), "read on a worker");
+    settle(&mut h, 100);
+    assert_eq!(h.state().tabs.len(), tabs);
+    gate.open();
+    wait(&mut h, "the line", |a| a.status.contains("too large"));
+    assert!(h.state().status.contains("dump.hprof"), "{}", h.state().status);
+    assert_eq!(h.state().tabs.len(), tabs);
+    // the same file from the window thread (Back, a tab reopened): the size is checked first
+    h.state_mut().open_file(&big, None);
+    assert!(h.state().status.contains("too large"));
+    assert_eq!(h.state().tabs.len(), tabs);
+}
+
 #[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a

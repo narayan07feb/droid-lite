@@ -533,6 +533,30 @@ struct Preread {
     readonly: bool,
 }
 
+/// A file of a kind the project does not index ([`Project::other`]) larger than this opens no tab.
+const OTHER_MAX_BYTES: u64 = 8 << 20;
+
+/// The text of a file of a kind the project does not index, or the one line that says why it does
+/// not open: too large (checked before any read), or not text (not UTF-8, or a NUL in it).
+fn read_other(path: &Path) -> Result<String, String> {
+    let name = path.display();
+    let len = std::fs::metadata(path).map_err(|e| format!("Cannot read {name}: {e}"))?.len();
+    if len > OTHER_MAX_BYTES {
+        return Err(format!(
+            "{name} is too large to open ({} MiB; the limit is {} MiB)",
+            len >> 20,
+            OTHER_MAX_BYTES >> 20
+        ));
+    }
+    let not_text = || format!("{name} is not text, so it does not open");
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(not_text()),
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(not_text()),
+        Err(e) => Err(format!("Cannot read {name}: {e}")),
+    }
+}
+
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
     // an offset from another version of the file is kept inside this one
     let mut o = o.min(text.len());
@@ -1294,6 +1318,14 @@ impl App {
                 Some(read.text)
             } else if crate::libs::is_archive_path(path) {
                 crate::libs::read_entry(path).or_else(|| self.fetches.stub_text(path))
+            } else if !crate::project::indexed_kind(path) {
+                match read_other(path) {
+                    Ok(text) => Some(text),
+                    Err(why) => {
+                        self.status = why;
+                        return;
+                    }
+                }
             } else {
                 std::fs::read_to_string(path).ok()
             };
@@ -3551,6 +3583,23 @@ impl App {
                 })
                 .collect()
         };
+        // the project's files: the indexed ones first of an equal score, then the other kinds
+        // (names only), so a code query's first items are as they were
+        let listed = |q: &str, limit| -> Vec<Hit> {
+            let mut a = files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), limit, false).into_iter().peekable();
+            let mut b = files(q, &mut self.project.iter().flat_map(|p| p.other.iter()), limit, false).into_iter().peekable();
+            let mut v = Vec::new();
+            while v.len() < limit {
+                let next = match (a.peek(), b.peek()) {
+                    (Some(x), Some(y)) if y.score > x.score => b.next(),
+                    (Some(_), _) => a.next(),
+                    (None, _) => b.next(),
+                };
+                let Some(h) = next else { break };
+                v.push(h);
+            }
+            v
+        };
         match kind {
             SearchKind::Class => {
                 let name = &index::goto_name(q, Some(true));
@@ -3568,12 +3617,7 @@ impl App {
                 v.truncate(60);
                 v
             }
-            SearchKind::File => files(
-                &index::goto_name(q, None),
-                &mut self.project.iter().flat_map(|p| p.files.iter()),
-                60,
-                false,
-            ),
+            SearchKind::File => listed(&index::goto_name(q, None), 60),
             SearchKind::Recent => files(q, &mut self.recent.iter(), 60, true),
             SearchKind::Everywhere => {
                 // each part reads the query as its own Go to does
@@ -3598,7 +3642,7 @@ impl App {
                     top.extend(files(name, recent, MAX_RECENT, true).into_iter().filter(live).take(15));
                 }
                 // Neither a file on top nor a stale project entry counts in the Files part's 15.
-                let mut f = files(name, &mut self.project.iter().flat_map(|p| p.files.iter()), 15 + checked.len(), false);
+                let mut f = listed(name, 15 + checked.len());
                 f.retain(|h| !checked.contains(&h.path));
                 f.truncate(15);
                 // the files keep their own order (by name without the extension), after the

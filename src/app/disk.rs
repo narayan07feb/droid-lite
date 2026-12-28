@@ -23,6 +23,9 @@ pub(super) enum DiskChange {
     /// It exists but cannot be read as text (not UTF-8, no permission, a folder): why.
     Unreadable(PathBuf, String),
     Gone(PathBuf),
+    /// A file of a kind the project does not index that the open walk's rules list: its name
+    /// only, for Go to File ([`crate::project::Project::other`]); it was not read.
+    Listed(PathBuf),
 }
 
 #[cfg(test)]
@@ -38,45 +41,62 @@ impl App {
     /// A folder the project lists nothing under yet (made, moved or renamed in) also stands for
     /// the files in it: on Linux the watcher watches a new folder only after its own event, and
     /// files written into it before that get no event of their own.
+    ///
+    /// A file of a kind the project does not index is not read (unless a tab shows it): the same
+    /// walk decides by name and `.gitignore` whether Go to File lists it.
     // shortcut: notify sends that event before it adds the watch, so a file written between the
     // walk (a frame later) and the watch is still missed; a folder deleted and made again at once
-    // still has files listed and is not walked. A new watcher design would close both. A folder
-    // with no listed file in it (assets only) is walked again when an event names it.
+    // still has files listed and is not walked. A new watcher design would close both.
     pub(super) fn poll_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changed = w.changed();
             if !changed.is_empty() {
+                // now, as a file the worker does not read (a skipped folder's) sends no change
+                self.git.changes_stale = true;
                 // (the list is sorted, a folder's files right after the folder's own path: the
                 // first entry after the path itself is under it if anything is; a listed file
                 // replaced by a folder is a candidate, an edited file too, which `is_dir` drops)
+                let under = |list: &[PathBuf], c: &PathBuf| {
+                    let i = list.partition_point(|f| f <= c);
+                    list.get(i).is_some_and(|f| f.starts_with(c))
+                };
                 let new_dirs: Vec<PathBuf> = self.project.as_ref().map_or_else(Vec::new, |p| {
                     changed
                         .iter()
-                        .filter(|c| {
-                            let i = p.files.partition_point(|f| f <= *c);
-                            !p.files.get(i).is_some_and(|f| f.starts_with(c))
-                        })
+                        .filter(|c| !under(&p.files, c) && !under(&p.other, c))
                         .cloned()
                         .collect()
                 });
                 let root = self.project.as_ref().map(|p| p.root.clone());
+                let shown: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
                 let (tx, rx) = channel();
                 let c = ctx.clone();
                 std::thread::spawn(move || {
                     let mut changed = changed;
+                    let mut listed = Vec::new();
                     if let Some(root) = root {
-                        // one walk for the batch, the project's own: see `walk_only`
-                        let dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        // one walk for the batch, the project's own (see `walk_only`): the new
+                        // folders, and the files of other kinds, which are not read
+                        let mut dirs: Vec<PathBuf> = new_dirs.into_iter().filter(|d| d.is_dir()).collect();
+                        changed.retain(|p| {
+                            let named = !crate::project::indexed_kind(p) && p.is_file();
+                            if named {
+                                dirs.push(p.clone());
+                            }
+                            !named || shown.contains(p)
+                        });
                         if !dirs.is_empty() {
-                            changed.extend(
-                                crate::project::walk_only(&root, dirs)
-                                    .filter(|f| crate::project::accepts_in(&root, f)),
-                            );
+                            for f in crate::project::walk_only(&root, dirs) {
+                                match crate::project::indexed_kind(&f) {
+                                    true => changed.push(f),
+                                    false => listed.push(DiskChange::Listed(f)),
+                                }
+                            }
                             changed.sort();
                             changed.dedup();
                         }
                     }
-                    let out: Vec<DiskChange> = changed
+                    let mut out: Vec<DiskChange> = changed
                         .into_iter()
                         .map(|p| match std::fs::read_to_string(&p) {
                             Ok(text) => {
@@ -90,6 +110,7 @@ impl App {
                             Err(e) => DiskChange::Unreadable(p, e.to_string()),
                         })
                         .collect();
+                    out.extend(listed);
                     let _ = tx.send(out);
                     c.request_repaint();
                 });
@@ -109,7 +130,10 @@ impl App {
         if !ready.is_empty() {
             self.git.changes_stale = true; // the Current changes tab's lists may have changed
             self.res_stale |= ready.iter().any(|c| match c {
-                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _) | DiskChange::Gone(p) => {
+                DiskChange::File(p, ..)
+                | DiskChange::Unreadable(p, _)
+                | DiskChange::Gone(p)
+                | DiskChange::Listed(p) => {
                     p.components().any(|c| c.as_os_str() == "res")
                         || p.file_name().is_some_and(|n| n == "AndroidManifest.xml")
                 }
@@ -122,9 +146,10 @@ impl App {
         #[cfg(test)]
         SEEN.with_borrow_mut(|seen| {
             seen.extend(changes.iter().map(|c| match c {
-                DiskChange::File(p, ..) | DiskChange::Unreadable(p, _) | DiskChange::Gone(p) => {
-                    p.clone()
-                }
+                DiskChange::File(p, ..)
+                | DiskChange::Unreadable(p, _)
+                | DiskChange::Gone(p)
+                | DiskChange::Listed(p) => p.clone(),
             }))
         });
         if let Some(l) = self.lsp.as_mut() {
@@ -133,7 +158,7 @@ impl App {
                 .filter_map(|c| match c {
                     DiskChange::File(p, _, Some(_)) => Some((p.clone(), 2)),
                     DiskChange::Gone(p) => Some((p.clone(), 3)),
-                    DiskChange::File(..) | DiskChange::Unreadable(..) => None,
+                    DiskChange::File(..) | DiskChange::Unreadable(..) | DiskChange::Listed(_) => None,
                 })
                 .collect();
             l.files_changed(&watched);
@@ -237,7 +262,13 @@ impl App {
                         t.unreadable = Some(why);
                     }
                 }
+                DiskChange::Listed(path) => {
+                    if let Err(at) = project.other.binary_search(&path) {
+                        project.other.insert(at, path);
+                    }
+                }
                 DiskChange::Gone(path) => {
+                    project.other.retain(|f| !f.starts_with(&path));
                     let before = project.files.len();
                     project.files.retain(|f| !f.starts_with(&path)); // a file, or a deleted folder
                     tree_dirty |= project.files.len() != before;
