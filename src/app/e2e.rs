@@ -2550,7 +2550,9 @@ fn e2e_e_enter_with_an_answer_already_queued_opens_the_highlighted_row() {
     tx.send(hits).unwrap();
     h.state_mut().search.as_mut().unwrap().other_rx = Some((k, rx));
     // Enter and the queued answer in one frame: the row highlighted before the answer opens
-    key(&mut h, Modifiers::NONE, Key::Enter);
+    // (`key` would first spend a frame on its modifiers, and that frame takes the answer)
+    h.event(Event::Key { key: Key::Enter, pressed: true, modifiers: Modifiers::NONE, repeat: false, physical_key: None });
+    steps(&mut h, 3);
     assert!(h.state().search.is_none(), "Enter opens");
     assert_eq!(tab(&h).path, kt);
 }
