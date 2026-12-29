@@ -14534,11 +14534,13 @@ fn e2e_problems_show_at_the_end_of_their_line() {
     assert_eq!(h.state().problem_count(), tab(&h).line_problems.1.len());
     // a new line above moves both messages down once the text is analysed again
     place_cursor(&mut h, "@Composable\nfun UserCard", 0);
-    type_text(&mut h, "\n");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(tab(&h).text.contains("\n\n\n@Composable\nfun UserCard"), "Enter made a line");
     wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none());
     steps(&mut h, 2);
+    let lints: Vec<usize> = tab(&h).lints.iter().map(|l| l.offset).collect();
     let lines: Vec<usize> = tab(&h).line_problems.1.iter().map(|p| p.0).collect();
-    assert_eq!(lines, vec![6, 7]);
+    assert_eq!(lines, vec![6, 7], "lint offsets {lints:?}");
 }
 
 /// UI-thread cost of the problems on a 5,000-line file with a problem on every other line: the
