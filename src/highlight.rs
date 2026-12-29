@@ -34,6 +34,11 @@ pub fn job(
         ..Default::default()
     };
     let toks = lex(text);
+    // marks by start: each token takes the first mark (in `marks` order) still open over it,
+    // in one pass (a search through every mark per token cost ~100 ms on 5,000 lines)
+    let mut by_start: Vec<usize> = (0..marks.len()).collect();
+    by_start.sort_by_key(|&i| marks[i].0.start);
+    let (mut next, mut open) = (0, Vec::new());
     let mut at = 0;
     for (i, t) in toks.iter().enumerate() {
         if t.range.start > at {
@@ -59,11 +64,13 @@ pub fn job(
             italics: t.kind == Tok::Comment,
             ..Default::default()
         };
-        if let Some((_, c)) = marks
-            .iter()
-            .find(|(r, _)| r.start < t.range.end && t.range.start < r.end)
-        {
-            f.underline = Stroke::new(1.5, *c);
+        while next < by_start.len() && marks[by_start[next]].0.start < t.range.end {
+            open.push(by_start[next]);
+            next += 1;
+        }
+        open.retain(|&i| t.range.start < marks[i].0.end);
+        if let Some(&i) = open.iter().min() {
+            f.underline = Stroke::new(1.5, marks[i].1);
         }
         append(&mut job, text, t.range.clone(), &f, bg);
         at = t.range.end;
@@ -197,6 +204,81 @@ pub fn patch(job: &mut LayoutJob, new: &str) {
     }
     job.sections = out;
     job.text = new.to_string();
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use egui::{Color32, FontId, Stroke};
+    use std::ops::Range;
+
+    /// The search `job` used before (each token looks through every mark), kept to check against.
+    fn old_underline(marks: &[(Range<usize>, Color32)], t: &Range<usize>) -> Stroke {
+        marks
+            .iter()
+            .find(|(r, _)| r.start < t.end && t.start < r.end)
+            .map_or(Stroke::NONE, |(_, c)| Stroke::new(1.5, *c))
+    }
+
+    /// Every section's underline is the one the old search gives its token (none between tokens).
+    fn same_as_old(text: &str, marks: &[(Range<usize>, Color32)], bg: &[(Range<usize>, Color32)]) {
+        let toks = crate::lexer::lex(text);
+        let job = super::job(text, FontId::monospace(13.0), marks, bg);
+        for sec in &job.sections {
+            let r = sec.byte_range.start.0..sec.byte_range.end.0;
+            let want = toks
+                .iter()
+                .find(|t| t.range.start <= r.start && r.end <= t.range.end)
+                .map_or(Stroke::NONE, |t| old_underline(marks, &t.range));
+            assert_eq!(sec.format.underline, want, "{r:?} {:?} marks {marks:?} bg {bg:?}", &text[r.clone()]);
+        }
+    }
+
+    #[test]
+    fn nested_overlapping_and_shared_marks_underline_as_before() {
+        let text = "fun a(x: Int) {\n    val count = compute(x, \"label\") // note\n}\n";
+        let (red, blue, green) = (Color32::RED, Color32::BLUE, Color32::GREEN);
+        // a problem inside a problem, either order
+        same_as_old(text, &[(4..40, red), (20..25, blue)], &[]);
+        same_as_old(text, &[(20..25, blue), (4..40, red)], &[]);
+        // two problems at one place, an empty one, one past the end
+        same_as_old(text, &[(20..25, blue), (20..25, green), (30..30, red), (60..90, red)], &[]);
+        // a find match inside a problem splits the token, the underline stays
+        same_as_old(text, &[(16..40, red)], &[(21..24, Color32::YELLOW)]);
+
+        // random marks and matches against the old search
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let mut marks: Vec<(Range<usize>, Color32)> = Vec::new();
+            for i in 0..next(10) {
+                let c = Color32::from_rgb(i as u8 * 20, 7, 9);
+                let r = match (next(4), marks.last()) {
+                    (0, Some((p, _))) => p.clone(), // the same place as the one before
+                    (1, Some((p, _))) => {
+                        let a = p.start + next(p.len() + 1);
+                        a..a + next(p.end - a + 1) // inside the one before
+                    }
+                    _ => {
+                        let a = next(text.len() + 4);
+                        a..a + next(16)
+                    }
+                };
+                marks.push((r, c));
+            }
+            let bg: Vec<(Range<usize>, Color32)> = (0..next(3))
+                .map(|_| {
+                    let a = next(text.len());
+                    (a..(a + 1 + next(8)).min(text.len()), Color32::YELLOW)
+                })
+                .collect();
+            same_as_old(text, &marks, &bg);
+        }
+    }
 }
 
 #[cfg(test)]
