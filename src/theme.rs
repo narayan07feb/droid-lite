@@ -681,6 +681,10 @@ mod readable_tests {
             for fg in [("ok", t.ok), ("warn", t.warn), ("error", t.error), ("info", t.info), ("link", t.link)] {
                 check(fg, &ui, 4.5);
             }
+            // a line's problem message also sits on the current line and on a selection
+            for fg in [("warn", t.warn), ("error", t.error), ("info", t.info)] {
+                check(fg, &[("current line", t.current_line), ("selection", t.selection)], 4.5);
+            }
             // the rail; its active room is drawn on the editor ground with `text` and `weak` (above)
             for fg in [("rail text", t.rail_text), ("rail weak", t.rail_weak)] {
                 check(fg, &[("rail", t.rail), ("rail hover", t.rail_hover)], 4.5);
