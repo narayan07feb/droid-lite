@@ -14414,6 +14414,41 @@ fn e2e_code_room_review_gives_the_drawer_back() {
     assert!(h.state().show_project && !h.state().prs.shown);
 }
 
+/// Review's saved drawer ends when the drawer closes another way than ⌘1: Code then leaves it
+/// closed (a drag, or focus mode and another panel's key).
+#[test]
+fn e2e_code_room_a_drawer_closed_in_review_stays_closed_in_code() {
+    let f = Fixture::new("code-review-close");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    assert!(h.state().show_project);
+    // dragged closed: the panel writes `show_project = false`
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.state_mut().show_project = false;
+    steps(&mut h, 2);
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project, "closed in Review by a drag, closed in Code");
+    // focus mode, then ⌘9 leaves it with only the right pane
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.state_mut().focus = true;
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::COMMAND, Key::Num9);
+    assert!(!h.state().focus && !h.state().show_project && h.state().show_right);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project, "closed by focus mode and ⌘9, closed in Code");
+}
+
 /// The status line lost its three panel buttons; each of their jobs has a mouse and a key way.
 #[test]
 fn e2e_code_room_status_bar_jobs_by_mouse_and_key() {
