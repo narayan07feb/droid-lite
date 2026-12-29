@@ -601,9 +601,9 @@ struct Search {
     /// ranking for a key, and the key and answer of the one running.
     other: Option<(OtherKey, Vec<Hit>)>,
     other_rx: Option<(OtherKey, Receiver<Vec<Hit>>)>,
-    /// Enter pressed on the first row while the ranking for this key ran: it acts when that answer
-    /// is in, and is dropped once the key changes or the user moves.
-    enter_wait: Option<OtherKey>,
+    /// A row the user moved to that a new ranking's interim list lacks: selected again when the
+    /// answer has it ([`App::refresh_keep`]).
+    keep: Option<(PathBuf, usize)>,
 }
 
 impl Search {
@@ -619,7 +619,7 @@ impl Search {
             wide: Wide::default(),
             other: None,
             other_rx: None,
-            enter_wait: None,
+            keep: None,
         }
     }
 }
@@ -3427,16 +3427,21 @@ impl App {
             hits
         };
         s.selected = 0;
+        s.keep = None;
         s.stale = false;
     }
 
-    /// [`App::refresh`] that keeps a row the user moved to selected while it is still listed (the
-    /// first row is not kept: a held Enter opens the new first hit).
+    /// [`App::refresh`] that keeps a row the user moved to selected while it is listed; one the
+    /// interim list of a running ranking lacks comes back when the answer has it.
     fn refresh_keep(&self, s: &mut Search) {
-        let picked = (s.selected != 0).then(|| s.hits.get(s.selected).map(|h| (h.path.clone(), h.offset))).flatten();
+        let picked = match s.selected {
+            0 => s.keep.take(),
+            i => s.hits.get(i).map(|h| (h.path.clone(), h.offset)),
+        };
         self.refresh(s);
-        if let Some(i) = picked.and_then(|p| s.hits.iter().position(|h| (&h.path, h.offset) == (&p.0, p.1))) {
-            s.selected = i;
+        match picked.as_ref().and_then(|p| s.hits.iter().position(|h| (&h.path, h.offset) == (&p.0, p.1))) {
+            Some(i) => s.selected = i,
+            None => s.keep = picked.filter(|_| s.other_rx.is_some()),
         }
     }
 
@@ -3517,29 +3522,11 @@ impl App {
         if s.stale && !s.wide.toggle {
             self.refresh(&mut s);
         }
-        self.poll_other(&mut s);
         if up || down {
-            s.enter_wait = None;
+            s.keep = None;
         }
-        // Enter on the first row waits for the files of other kinds still ranked (the first hit may
-        // be one) and acts on that answer only; a row the user moved to opens now (the answer may
-        // push it out of the list)
-        let running = s.other_rx.as_ref().map(|(k, _)| k.clone());
-        let enter = if enter && s.selected == 0 && running.is_some() {
-            s.enter_wait = running;
-            false
-        } else if enter {
-            s.enter_wait = None;
-            true
-        } else if let Some(k) = s.enter_wait.take() {
-            let answered = s.other.as_ref().is_some_and(|(o, _)| *o == k);
-            if !answered && running.as_ref() == Some(&k) {
-                s.enter_wait = Some(k);
-            }
-            answered
-        } else {
-            false
-        };
+        // Enter opens the row highlighted now, also while files of other kinds are still ranked;
+        // an answer is taken only after it (below), so it never changes what Enter opens
         if enter {
             if s.kind == SearchKind::GotoLine {
                 if let Some(t) = self.tabs.get(self.active)
@@ -3558,6 +3545,7 @@ impl App {
                 chosen = Some((h.path.clone(), h.offset, h.name.clone()));
             }
         }
+        self.poll_other(&mut s);
         let title = s.title.clone().unwrap_or_else(|| {
             format!(
                 "{}   {}",

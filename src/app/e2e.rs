@@ -2380,7 +2380,7 @@ fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
     let sync = |h: &Harness<'static, App>, q: &str| -> Vec<PathBuf> {
         h.state().goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
     };
-    let st = |a: &App| format!("{} | tabs {} | search {:?}", a.status, a.tabs.len(), a.search.as_ref().map(|s| (s.query.clone(), s.selected, s.other_rx.is_some(), s.enter_wait.clone(), s.hits.len())));
+    let st = |a: &App| format!("{} | tabs {} | search {:?}", a.status, a.tabs.len(), a.search.as_ref().map(|s| (s.query.clone(), s.selected, s.other_rx.is_some(), s.keep.clone(), s.hits.len())));
     let gate = Gate::shut(&super::hold::OTHER);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
     type_text(&mut h, "u");
