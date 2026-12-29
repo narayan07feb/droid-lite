@@ -258,7 +258,7 @@ const OTHER_LIMIT: usize = if 15 + MAX_RECENT > 60 { 15 + MAX_RECENT } else { 60
 #[derive(Clone, PartialEq, Debug)]
 struct OtherKey {
     name: String,
-    gen: u64,
+    list: u64,
     tabs: Vec<PathBuf>,
     active: Option<PathBuf>,
     nav: u64,
@@ -3446,7 +3446,7 @@ impl App {
         let p = self.project.as_ref()?;
         matches!(kind, SearchKind::File | SearchKind::Everywhere).then(|| OtherKey {
             name: name.to_string(),
-            gen: p.other_gen,
+            list: p.other_gen,
             tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
             active: self.tabs.get(self.active).map(|t| t.path.clone()),
             nav: self.nav,
