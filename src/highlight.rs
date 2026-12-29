@@ -34,11 +34,13 @@ pub fn job(
         ..Default::default()
     };
     let toks = lex(text);
-    // marks by start: each token takes the first mark (in `marks` order) still open over it,
-    // in one pass (a search through every mark per token cost ~100 ms on 5,000 lines)
+    // marks by start: each token takes the first mark (in `marks` order) still open over it, in
+    // one pass with a heap of open marks by index (a search through every mark per token cost
+    // ~100 ms on 5,000 lines); a mark that has ended leaves the heap when it comes to the top
     let mut by_start: Vec<usize> = (0..marks.len()).collect();
     by_start.sort_by_key(|&i| marks[i].0.start);
-    let (mut next, mut open) = (0, Vec::new());
+    let mut next = 0;
+    let mut open = std::collections::BinaryHeap::new();
     let mut at = 0;
     for (i, t) in toks.iter().enumerate() {
         if t.range.start > at {
@@ -65,12 +67,15 @@ pub fn job(
             ..Default::default()
         };
         while next < by_start.len() && marks[by_start[next]].0.start < t.range.end {
-            open.push(by_start[next]);
+            open.push(std::cmp::Reverse(by_start[next]));
             next += 1;
         }
-        open.retain(|&i| t.range.start < marks[i].0.end);
-        if let Some(&i) = open.iter().min() {
-            f.underline = Stroke::new(1.5, marks[i].1);
+        // tokens only move forward, so a mark that ended before this one never comes back
+        while open.peek().is_some_and(|&std::cmp::Reverse(m)| marks[m].0.end <= t.range.start) {
+            open.pop();
+        }
+        if let Some(&std::cmp::Reverse(m)) = open.peek() {
+            f.underline = Stroke::new(1.5, marks[m].1);
         }
         append(&mut job, text, t.range.clone(), &f, bg);
         at = t.range.end;
@@ -219,18 +224,26 @@ mod mark_tests {
             .map_or(Stroke::NONE, |(_, c)| Stroke::new(1.5, *c))
     }
 
-    /// Every section's underline is the one the old search gives its token (none between tokens).
+    /// Each byte's underline is the one the old search gives its token (none between tokens);
+    /// sections with the same format merge, so this is checked byte by byte over the whole text.
     fn same_as_old(text: &str, marks: &[(Range<usize>, Color32)], bg: &[(Range<usize>, Color32)]) {
         let toks = crate::lexer::lex(text);
         let job = super::job(text, FontId::monospace(13.0), marks, bg);
+        assert_eq!(job.text, text);
+        let mut at = 0;
         for sec in &job.sections {
             let r = sec.byte_range.start.0..sec.byte_range.end.0;
-            let want = toks
-                .iter()
-                .find(|t| t.range.start <= r.start && r.end <= t.range.end)
-                .map_or(Stroke::NONE, |t| old_underline(marks, &t.range));
-            assert_eq!(sec.format.underline, want, "{r:?} {:?} marks {marks:?} bg {bg:?}", &text[r.clone()]);
+            assert_eq!(r.start, at, "the sections cover the text without a gap");
+            at = r.end;
+            for b in r.clone() {
+                let want = toks
+                    .iter()
+                    .find(|t| t.range.contains(&b))
+                    .map_or(Stroke::NONE, |t| old_underline(marks, &t.range));
+                assert_eq!(sec.format.underline, want, "byte {b} in {r:?} {:?} marks {marks:?} bg {bg:?}", &text[r.clone()]);
+            }
         }
+        assert_eq!(at, text.len(), "the sections reach the end");
     }
 
     #[test]
@@ -240,8 +253,14 @@ mod mark_tests {
         // a problem inside a problem, either order
         same_as_old(text, &[(4..40, red), (20..25, blue)], &[]);
         same_as_old(text, &[(20..25, blue), (4..40, red)], &[]);
-        // two problems at one place, an empty one, one past the end
+        // two problems at one place, an empty one, one past the end, a reversed one
         same_as_old(text, &[(20..25, blue), (20..25, green), (30..30, red), (60..90, red)], &[]);
+        #[allow(clippy::reversed_empty_ranges)]
+        let reversed = 23..22;
+        same_as_old(text, &[(reversed, red)], &[]);
+        // many marks open over the same tokens
+        let wide: Vec<(Range<usize>, Color32)> = (0..500).map(|_| (0..text.len(), green)).collect();
+        same_as_old(text, &wide, &[]);
         // a find match inside a problem splits the token, the underline stays
         same_as_old(text, &[(16..40, red)], &[(21..24, Color32::YELLOW)]);
 
@@ -257,11 +276,15 @@ mod mark_tests {
             let mut marks: Vec<(Range<usize>, Color32)> = Vec::new();
             for i in 0..next(10) {
                 let c = Color32::from_rgb(i as u8 * 20, 7, 9);
-                let r = match (next(4), marks.last()) {
+                let r = match (next(5), marks.last()) {
                     (0, Some((p, _))) => p.clone(), // the same place as the one before
                     (1, Some((p, _))) => {
                         let a = p.start + next(p.len() + 1);
                         a..a + next(p.end - a + 1) // inside the one before
+                    }
+                    (2, _) => {
+                        let a = next(text.len() + 4);
+                        a..a.saturating_sub(next(4)) // reversed (start after end)
                     }
                     _ => {
                         let a = next(text.len() + 4);
