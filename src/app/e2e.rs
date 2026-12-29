@@ -14543,6 +14543,34 @@ fn e2e_problems_show_at_the_end_of_their_line() {
     assert_eq!(lines, vec![6, 7], "lint offsets {lints:?}");
 }
 
+/// A new message of the same length at the same place replaces the old one, and a new line above
+/// a problem that keeps its offset (a space became a line break) moves its message once analysed.
+#[test]
+fn e2e_line_problem_messages_follow_new_text_and_new_lines() {
+    let f = Fixture::new("line-end-follow");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    let at = tab(&h).text.find("Text(user.name)").unwrap();
+    let shown = |h: &Harness<'static, App>| tab(h).line_problems.1.clone();
+    for msg in ["Unknown foo", "Unknown bar"] {
+        let t = h.state_mut().tabs.last_mut().unwrap();
+        t.diagnostics = vec![(at, 2, msg.to_string())];
+        steps(&mut h, 2);
+        assert!(shown(&h).iter().any(|p| p.0 == 8 && p.2 == msg), "{msg} on line 9: {:?}", shown(&h));
+    }
+    // a leading space of `val count` (line 7) becomes a line break: same length, same offsets
+    let t = h.state_mut().tabs.last_mut().unwrap();
+    t.diagnostics.clear();
+    let i = t.text.find("    val count").unwrap();
+    t.text.replace_range(i..i + 1, "\n");
+    t.mark_edited();
+    wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none() && a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let lines: Vec<usize> = shown(&h).iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![5, 7], "the remember lint moved down with its line");
+}
+
 /// UI-thread cost of the problems on a 5,000-line file with a problem on every other line: the
 /// editor part of a frame at rest and the slowest one while typing. Builds on master too, so the
 /// two can be compared: `cargo test --release e2e_problem_lines_frame_cost -- --nocapture`.
@@ -14585,4 +14613,6 @@ fn e2e_problem_lines_frame_cost_on_a_5000_line_file() {
     }
     eprintln!("problem lines frame cost, 5000 lines: editor part median {rest:.2} ms; slowest while typing {typing:.2} ms");
     assert!(tab(&h).text.contains("xyzxyzxyzx"), "typed into the editor");
+    assert!(rest > 0.0 && typing > 0.0, "the editor part was timed");
+    assert!(!tab(&h).line_problems.1.is_empty(), "the problems were listed for their lines");
 }

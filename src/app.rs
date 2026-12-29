@@ -4675,25 +4675,31 @@ impl App {
                 if *s == 1 { error() } else { warn() },
             )
         }));
-        // the same problems as the Problems list and the count, one message per line
-        let probs: Vec<(usize, u8, &str)> = tab
-            .lints
-            .iter()
-            .map(|l| (l.offset, if l.severity == Severity::Warning { 1 } else { 2 }, &*l.message))
-            .chain(
-                build
-                    .iter()
-                    .chain(&tab.diagnostics)
-                    .map(|(o, s, m)| (*o, if *s == 1 { 0 } else { 1 }, &**m)),
-            )
-            .collect();
-        // keyed on the problems only, not the text: typing does not list them again (their offsets
-        // wait for the next analysis anyway, as the underline does)
-        let pkey = probs.iter().fold(0x7f4a_7c15_u64, |h, (o, s, m)| {
-            h.rotate_left(9) ^ (*o as u64) ^ (u64::from(*s) << 40) ^ ((m.len() as u64) << 48)
-        });
+        // the same problems as the Problems list and the count, one message per line; LSP severity
+        // 1 error, 2 warning, 3 information, 4 hint
+        let probs = || {
+            tab.lints
+                .iter()
+                .map(|l| (l.offset, if l.severity == Severity::Warning { 1_u8 } else { 2 }, &*l.message))
+                .chain(build.iter().chain(&tab.diagnostics).map(|(o, s, m)| {
+                    (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
+                }))
+        };
+        // keyed on the problems, not on each keystroke: while typing their offsets wait for the next
+        // analysis (as the underline does); once the text is analysed its version joins the key, so
+        // a new line above a problem that kept its offset moves the message too
+        let pkey = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            probs().for_each(|p| p.hash(&mut h));
+            if tab.dirty_since.is_none() {
+                tab.rev.hash(&mut h);
+            }
+            h.finish()
+        };
         if tab.line_problems.0 != pkey {
-            tab.line_problems = (pkey, gutter::line_problems(&tab.text, &probs));
+            let list: Vec<(usize, u8, &str)> = probs().collect();
+            tab.line_problems = (pkey, gutter::line_problems(&tab.text, &list));
         }
         // background highlights: find matches and the bracket pair at the cursor
         let mut bg: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
@@ -5011,7 +5017,8 @@ impl App {
                         char_w,
                         font: &font,
                     };
-                    if let Some(o) = aids.paint(ui) {
+                    let (sticky, sticky_bottom) = aids.paint(ui);
+                    if let Some(o) = sticky {
                         *goto = Some(o);
                         user_moved = true; // a click on a sticky line
                     }
@@ -5066,6 +5073,7 @@ impl App {
                         &line_problems.1,
                         &out.galley,
                         out.galley_pos,
+                        sticky_bottom,
                         &mut rights,
                     );
                     let badge_right = rights.get(&cursor_line).copied();
@@ -6538,8 +6546,9 @@ struct ScopeView<'a> {
 }
 
 impl ScopeView<'_> {
-    /// Paints both; returns the offset of a sticky line that was clicked.
-    fn paint(&self, ui: &Ui) -> Option<usize> {
+    /// Paints both; returns the offset of a sticky line that was clicked, and the bottom of the
+    /// sticky header (the clip's top when there is none).
+    fn paint(&self, ui: &Ui) -> (Option<usize>, f32) {
         let clip = ui.clip_rect();
         let row_top = |i: usize| {
             self.galley_pos.y + self.galley.rows.get(i).map_or(f32::INFINITY, |r| r.pos.y)
@@ -6571,7 +6580,7 @@ impl ScopeView<'_> {
         heads.retain(|h| *h < top);
         let heads = &heads[heads.len().saturating_sub(3)..];
         if heads.is_empty() {
-            return None;
+            return (None, clip.top());
         }
         let area = egui::Rect::from_min_size(
             egui::pos2(self.gutter.left(), clip.top()),
@@ -6616,7 +6625,7 @@ impl ScopeView<'_> {
                 clicked = Some(lines[..h].iter().map(|l| l.len() + 1).sum::<usize>());
             }
         }
-        clicked
+        (clicked, area.bottom())
     }
 }
 

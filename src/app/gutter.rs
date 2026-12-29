@@ -923,21 +923,26 @@ pub(super) fn line_problems(text: &str, probs: &[(usize, u8, &str)]) -> Vec<(usi
 }
 
 /// Each problem line's message after its end (after a badge or swatch there), for the rows on
-/// screen only. A line with no room left gets it at the editor's right edge, over a strip of
-/// editor ground. Records each painted message's right edge in `rights`.
+/// screen below `top` (the sticky header covers the rows above it). A line with no room left gets it
+/// at the editor's right edge, over a strip of editor ground, never left of its badge or the text's
+/// start; a message still too wide is cut with "…" and keeps its "+n". Records each painted
+/// message's right edge in `rights`.
 pub(super) fn paint_line_problems(
     ui: &mut Ui,
     probs: &[(usize, u8, String)],
     galley: &Galley,
     galley_pos: Pos2,
+    top: f32,
     rights: &mut HashMap<usize, f32>,
 ) {
     let clip = ui.clip_rect();
+    let top = top.max(clip.top());
     let first = galley
         .rows
-        .partition_point(|r| galley_pos.y + r.rect().bottom() < clip.top());
+        .partition_point(|r| galley_pos.y + r.rect().bottom() < top);
     let font = FontId::proportional(crate::theme::font_size() - 1.0);
-    let right = clip.right() - 8.0;
+    // egui's floating scroll bar is 10 points wide while hovered
+    let right = clip.right() - 14.0;
     for (line, sev, text) in &probs[probs.partition_point(|p| p.0 < first)..] {
         let Some(row) = galley.rows.get(*line) else {
             break;
@@ -946,37 +951,105 @@ pub(super) fn paint_line_problems(
         if y > clip.bottom() {
             break;
         }
+        if y < top {
+            continue; // under the sticky header
+        }
         let color = match sev {
             0 => error(),
             1 => warn(),
             _ => crate::highlight::info(),
         };
-        let g = ui.painter().layout_no_wrap(text.clone(), font.clone(), color);
-        let after = rights
-            .get(line)
-            .copied()
-            .unwrap_or(galley_pos.x + row.rect().right())
-            + 24.0;
+        let badge = rights.get(line).copied();
+        let after = badge.unwrap_or(galley_pos.x + row.rect().right()) + 24.0;
+        let floor = badge.map_or(galley_pos.x, |b| b + 8.0);
         let h = row.rect().height();
-        let x = if after + g.size().x <= right {
+        let mut parts = vec![ui.painter().layout_no_wrap(text.clone(), font.clone(), color)];
+        let x = if after + parts[0].size().x <= right {
             after
         } else {
+            let room = (right - floor).max(0.0);
+            if parts[0].size().x > room {
+                parts = fit(ui, text, room, &font, color);
+            }
             // no room after the text: at the right edge, over the end of the line
-            let x = (right - g.size().x).max(clip.left());
-            let strip = Rect::from_min_max(Pos2::new(x - 12.0, y), Pos2::new(clip.right(), y + h));
+            let w: f32 = parts.iter().map(|g| g.size().x).sum();
+            let x = (right - w).max(floor);
+            let strip = Rect::from_min_max(Pos2::new((x - 12.0).max(floor), y), Pos2::new(clip.right(), y + h));
             ui.painter()
                 .rect_filled(strip, 0.0, crate::theme::t().editor_bg.gamma_multiply(0.94));
             x
         };
-        let pos = Pos2::new(x, y + (h - g.size().y) / 2.0);
-        rights.insert(*line, pos.x + g.size().x);
-        ui.painter().galley(pos, g, color);
+        let mut pos = Pos2::new(x, y + (h - parts[0].size().y) / 2.0);
+        for g in parts {
+            let w = g.size().x;
+            ui.painter().galley(pos, g, color);
+            pos.x += w;
+        }
+        rights.insert(*line, pos.x);
     }
+}
+
+/// A message cut to `room` points with "…", its "  +n" count kept whole after it.
+fn fit(ui: &Ui, text: &str, room: f32, font: &FontId, color: egui::Color32) -> Vec<std::sync::Arc<Galley>> {
+    let (msg, count) = match text.rfind("  +") {
+        Some(i) if text[i + 3..].chars().all(|c| c.is_ascii_digit()) => text.split_at(i),
+        _ => (text, ""),
+    };
+    let tail = ui.painter().layout_no_wrap(count.to_string(), font.clone(), color);
+    let mut job = egui::text::LayoutJob::single_section(msg.to_string(), egui::TextFormat::simple(font.clone(), color));
+    job.wrap = egui::text::TextWrapping {
+        max_width: (room - tail.size().x).max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    vec![ui.fonts_mut(|f| f.layout_job(job)), tail]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_with_no_room_stays_right_of_its_badge_keeps_its_count_and_hides_under_the_sticky_header() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let long = format!("{}  +2", "word ".repeat(300));
+        let (mut badge, mut right) = (0.0, 0.0);
+        let out = ctx.run_ui(input, |ui| {
+            let galley = ui.painter().layout_no_wrap(
+                "fun a() {}\nval b = 1\n".into(),
+                FontId::monospace(13.0),
+                Color32::WHITE,
+            );
+            let pos = ui.clip_rect().min + egui::vec2(60.0, 40.0);
+            badge = pos.x + 200.0;
+            right = ui.clip_rect().right() - 14.0;
+            let mut rights = HashMap::from([(1, badge)]);
+            // the sticky header ends where line 1 starts: line 0 is under it
+            let top = pos.y + galley.rows[1].pos.y;
+            let probs = [(0, 1, "hidden".to_string()), (1, 0, long.clone())];
+            paint_line_problems(ui, &probs, &galley, pos, top, &mut rights);
+            assert!(rights[&1] <= right + 0.5, "the message ends before the scroll bar");
+        });
+        let texts: Vec<(String, Rect, bool)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect(), t.galley.elided)),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t.0 == "hidden"), "a row under the sticky header shows no message");
+        let msg = texts.iter().find(|t| t.0.starts_with("word")).expect("the long message is painted");
+        assert!(msg.2, "the long message is cut with an ellipsis");
+        assert!(msg.1.left() >= badge + 7.5, "it starts right of the badge: {:?} vs {badge}", msg.1);
+        let count = texts.iter().find(|t| t.0 == "  +2").expect("the count is painted whole");
+        assert!(count.1.left() >= msg.1.right() - 0.5 && count.1.right() <= right + 0.5, "{:?} after {:?}", count.1, msg.1);
+    }
 
     #[test]
     fn line_problems_give_the_worst_first_and_count_the_rest() {
