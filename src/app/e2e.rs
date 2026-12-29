@@ -2187,11 +2187,20 @@ fn e2e_e_an_indexed_file_ranks_before_another_kind_on_an_equal_match() {
     std::fs::write(f.path("app/src/main/java/com/demo/deploy.xml"), "<a/>\n").unwrap();
     let mut h = f.harness();
     let xml = f.path("app/src/main/java/com/demo/deploy.xml");
-    // the letter filter of the other kinds drops no match: case, humps, pieces, a path, a star
-    for q in ["DEPLOY", "dpl", "loy dep", "demo/dpl", "de*oy", "deploy.yml"] {
-        assert!(e_goto_file(&mut h, q).contains(&f.path("demo/deploy.yml")), "{q}");
+    // the letter filter of the other kinds drops no match: case, humps, pieces, a path, `..`, a
+    // star, a negation
+    {
+        let a = h.state();
+        let p = a.project.as_ref().unwrap();
+        let near = a.near();
+        for q in ["DEPLOY", "dpl", "loy dep", "dep loy", "demo/dpl", "x/../demo/dpl", "de*oy", "deploy.yml", "!kt", "d"] {
+            let all = super::rank_files(q, &mut p.other.iter(), 60, false, &p.root, &near);
+            let kept = super::rank_files(q, &mut super::survivors(&p.other, &p.other_letters, q), 60, false, &p.root, &near);
+            let names = |v: Vec<crate::index::Hit>| v.into_iter().map(|x| (x.path, x.score)).collect::<Vec<_>>();
+            assert_eq!(names(kept), names(all), "{q}");
+        }
     }
-    assert!(e_goto_file(&mut h, "deployz").is_empty());
+    assert!(e_goto_file(&mut h, "deploy").contains(&f.path("demo/deploy.yml")));
     for q in ["deploy", "demo/deploy"] {
         let v = e_goto_file(&mut h, q);
         assert_eq!(v.iter().position(|p| *p == xml), Some(0), "{q}: {v:?}");
@@ -2369,6 +2378,7 @@ fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
     let sync = |h: &Harness<'static, App>, q: &str| -> Vec<PathBuf> {
         h.state().goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
     };
+    let st = |a: &App| format!("{} | tabs {} | search {:?}", a.status, a.tabs.len(), a.search.as_ref().map(|s| (s.query.clone(), s.selected, s.other_rx.is_some(), s.enter_wait, s.hits.len())));
     let gate = Gate::shut(&super::hold::OTHER);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
     type_text(&mut h, "u");
@@ -2379,10 +2389,11 @@ fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
     let picked = paths(&h)[1].clone();
     // Enter waits for the answer
     key(&mut h, Modifiers::NONE, Key::Enter);
-    assert!(h.state().search.is_some(), "Enter waits");
+    assert!(h.state().search.is_some(), "Enter waits: {}", st(h.state()));
     gate.open();
     wait(&mut h, "the chosen file opened", |a| a.search.is_none());
-    assert_eq!(tab(&h).path, picked, "the hit selected before the answer: {}", h.state().status);
+    assert!(!h.state().tabs.is_empty(), "{}", st(h.state()));
+    assert_eq!(tab(&h).path, picked, "the hit selected before the answer: {}", st(h.state()));
     // after the answer the list is the one ranked here; an older query's answer is dropped
     let gate = Gate::shut(&super::hold::OTHER);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);

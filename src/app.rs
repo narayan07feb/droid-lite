@@ -3614,6 +3614,8 @@ impl App {
     /// The hits of a Go to window with its "include non-project items" state, as Android Studio's
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
+    /// The tests' and the measures' Go to: the files of other kinds always ranked here.
+    #[cfg(test)]
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
         self.goto_hits_with(kind, q, wide, &OtherPart::Now)
     }
