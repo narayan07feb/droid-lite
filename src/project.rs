@@ -41,6 +41,9 @@ pub struct Project {
     /// parent: Go to File skips an entry that lacks a letter of the query. Kept by
     /// [`Project::other_changed`].
     pub other_letters: std::sync::Arc<Vec<(u64, u64)>>,
+    /// A number new at each [`Project::other_changed`], unique across projects: a ranking of
+    /// `other` made from an older list is stale.
+    pub other_gen: u64,
     /// Module directory → index in `modules`, so `module_of` walks up a path instead of
     /// testing every module (578 modules × 11 721 files took 651 ms; now ~10 ms).
     module_dirs: std::collections::HashMap<PathBuf, usize>,
@@ -255,6 +258,7 @@ impl Project {
             files,
             other: other.into(),
             other_letters: Default::default(),
+            other_gen: 0,
             module_dirs,
         };
         p.other_changed();
@@ -263,6 +267,8 @@ impl Project {
 
     /// Makes [`Project::other_letters`] again, after [`Project::other`] changed.
     pub fn other_changed(&mut self) {
+        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.other_gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base = self.root.parent().unwrap_or(&self.root);
         self.other_letters = self
             .other
@@ -284,6 +290,7 @@ impl Project {
             files: Vec::new(),
             other: Default::default(),
             other_letters: Default::default(),
+            other_gen: 0,
             module_dirs: self.module_dirs.clone(),
         }
     }

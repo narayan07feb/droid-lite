@@ -232,6 +232,8 @@ fn rank_files<'p>(
 /// cannot. No filter for a `!` (it asks for a letter missing) or a `..` (it drops the folder
 /// before it).
 fn survivors<'a>(other: &'a [PathBuf], letters: &'a [(u64, u64)], q: &str) -> impl Iterator<Item = &'a PathBuf> {
+    // the ranker reads only the first 1000 characters (`index::rank`)
+    let q = q.char_indices().nth(1000).map_or(q, |(i, _)| &q[..i]);
     let want = match q.contains('!') || q.contains("..") {
         true => 0,
         false => crate::project::letters(q),
@@ -246,12 +248,30 @@ fn survivors<'a>(other: &'a [PathBuf], letters: &'a [(u64, u64)], q: &str) -> im
 /// More files of other kinds than this that may match a query are ranked on a worker.
 const OTHER_SYNC: usize = 1000;
 
+/// The worker's count of ranked files of other kinds: Go to File's 60, and Search Everywhere's 15
+/// plus the recent files it may remove from them.
+const OTHER_LIMIT: usize = if 15 + MAX_RECENT > 60 { 15 + MAX_RECENT } else { 60 };
+
+/// What a ranking of Go to File's files of other kinds depends on: the name query, the list
+/// ([`Project::other_gen`]), the tabs (nearness) and `nav`. The worker's answer, its kept copy and
+/// a held Enter each belong to one key; another key makes them stale.
+#[derive(Clone, PartialEq, Debug)]
+struct OtherKey {
+    name: String,
+    gen: u64,
+    tabs: Vec<PathBuf>,
+    active: Option<PathBuf>,
+    nav: u64,
+}
+
 /// Go to File's files of other kinds: ranked here (`Now`), on a worker still (`Wait`: none yet),
 /// or the worker's ranking for this query.
 enum OtherPart<'a> {
     Now,
     Wait,
     Ready(&'a str, &'a [Hit]),
+    /// The files that passed the letter filter for this query, scanned once ([`App::refresh`]).
+    Rows(&'a str, Vec<&'a PathBuf>),
 }
 
 /// [`index::near`] with `here` as Android Studio's context (the file in the editor) and `open`
@@ -578,11 +598,12 @@ struct Search {
     title: Option<String>,
     wide: Wide,
     /// Go to File's files of other kinds, when more may match than [`OTHER_SYNC`]: the worker's
-    /// ranking and the name query it is for, and the query, `nav` and answer of the one running.
-    other: Option<(String, Vec<Hit>)>,
-    other_rx: Option<(String, u64, Receiver<Vec<Hit>>)>,
-    /// Enter pressed while that ranking ran: it acts when the answer is in.
-    enter_wait: bool,
+    /// ranking for a key, and the key and answer of the one running.
+    other: Option<(OtherKey, Vec<Hit>)>,
+    other_rx: Option<(OtherKey, Receiver<Vec<Hit>>)>,
+    /// Enter pressed on the first row while the ranking for this key ran: it acts when that answer
+    /// is in, and is dropped once the key changes or the user moves.
+    enter_wait: Option<OtherKey>,
 }
 
 impl Search {
@@ -598,7 +619,7 @@ impl Search {
             wide: Wide::default(),
             other: None,
             other_rx: None,
-            enter_wait: false,
+            enter_wait: None,
         }
     }
 }
@@ -3379,11 +3400,27 @@ impl App {
                 .collect()
         } else {
             let name = index::goto_name(&s.query, None);
-            let other = s.other.take();
-            let part = match other.as_ref().filter(|(q, _)| *q == name) {
-                Some((q, hits)) => OtherPart::Ready(q, hits),
-                None if self.other_on_worker(s, &name) => OtherPart::Wait,
-                None => OtherPart::Now,
+            let key = self.other_key(s.kind, &name);
+            // a kept ranking or a running one of another key is stale
+            let other = s.other.take().filter(|(k, _)| Some(k) == key.as_ref());
+            if s.other_rx.as_ref().is_some_and(|(k, _)| Some(k) != key.as_ref()) {
+                s.other_rx = None;
+            }
+            let part = match (&other, &key, self.project.as_ref()) {
+                (Some((k, hits)), ..) => OtherPart::Ready(&k.name, hits),
+                _ if s.other_rx.is_some() => OtherPart::Wait,
+                (None, Some(key), Some(p)) => {
+                    // one scan of the letter masks a keystroke: more than OTHER_SYNC go to a worker
+                    let rows: Vec<&PathBuf> = survivors(&p.other, &p.other_letters, &name).take(OTHER_SYNC + 1).collect();
+                    match rows.len() > OTHER_SYNC {
+                        true => {
+                            self.rank_other_on_worker(s, key.clone());
+                            OtherPart::Wait
+                        }
+                        false => OtherPart::Rows(&name, rows),
+                    }
+                }
+                _ => OtherPart::Now,
             };
             let hits = self.goto_hits_with(s.kind, &s.query, &mut s.wide, &part);
             s.other = other;
@@ -3393,57 +3430,71 @@ impl App {
         s.stale = false;
     }
 
-    /// Starts ranking Go to File's files of other kinds on a worker when more than
-    /// [`OTHER_SYNC`] may match `name` (100 000 assets took ~70 ms a keystroke here); false when
-    /// they are few, ranked here as before. A late answer is dropped ([`App::poll_other`]).
-    fn other_on_worker(&self, s: &mut Search, name: &str) -> bool {
-        s.other_rx = None;
-        let Some(p) = self.project.as_ref() else {
-            return false;
-        };
-        if !matches!(s.kind, SearchKind::File | SearchKind::Everywhere)
-            || survivors(&p.other, &p.other_letters, name).nth(OTHER_SYNC).is_none()
-        {
-            return false;
+    /// [`App::refresh`] that keeps a row the user moved to selected while it is still listed (the
+    /// first row is not kept: a held Enter opens the new first hit).
+    fn refresh_keep(&self, s: &mut Search) {
+        let picked = (s.selected != 0).then(|| s.hits.get(s.selected).map(|h| (h.path.clone(), h.offset))).flatten();
+        self.refresh(s);
+        if let Some(i) = picked.and_then(|p| s.hits.iter().position(|h| (&h.path, h.offset) == (&p.0, p.1))) {
+            s.selected = i;
         }
+    }
+
+    /// The key of a ranking of the files of other kinds for `name`; None when the window lists no
+    /// files or no project is open.
+    fn other_key(&self, kind: SearchKind, name: &str) -> Option<OtherKey> {
+        let p = self.project.as_ref()?;
+        matches!(kind, SearchKind::File | SearchKind::Everywhere).then(|| OtherKey {
+            name: name.to_string(),
+            gen: p.other_gen,
+            tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
+            active: self.tabs.get(self.active).map(|t| t.path.clone()),
+            nav: self.nav,
+        })
+    }
+
+    /// Ranks Go to File's files of other kinds for `key` on a worker (100 000 assets took ~70 ms
+    /// a keystroke here); [`App::poll_other`] takes the answer.
+    fn rank_other_on_worker(&self, s: &mut Search, key: OtherKey) {
+        let Some(p) = self.project.as_ref() else {
+            return;
+        };
         let (other, letters) = (p.other.clone(), p.other_letters.clone());
         let (project, root) = (p.without_files(), p.root.clone());
-        let here = self.tabs.get(self.active).map(|t| t.path.clone());
-        let open: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let (here, open) = (key.active.clone(), key.tabs.clone());
         let (tx, rx) = channel();
-        let (ctx, q) = (self.ctx.clone(), name.to_string());
+        let (ctx, q) = (self.ctx.clone(), key.name.clone());
         std::thread::spawn(move || {
             #[cfg(test)]
             hold::wait(&hold::OTHER);
             let near = near_from(here.as_deref(), open, Some(&project));
-            // 60: Search Everywhere's part (15 and the files on top) is a prefix of it
-            let _ = tx.send(rank_files(&q, &mut survivors(&other, &letters, &q), 60, false, &root, &near));
+            let _ = tx.send(rank_files(&q, &mut survivors(&other, &letters, &q), OTHER_LIMIT, false, &root, &near));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
-        s.other_rx = Some((name.to_string(), self.nav, rx));
-        true
+        s.other_rx = Some((key, rx));
     }
 
-    /// The worker's ranking of the files of other kinds: the list again with it, the same hit
-    /// selected. Dropped once the user moved on (`nav`) or the query changed.
+    /// Each frame: the worker's answer joins the list when its key is still the window's; a
+    /// stale answer, or a kept ranking whose list, tabs or `nav` changed, ranks again.
     fn poll_other(&self, s: &mut Search) {
-        let Some((q, nav, rx)) = &s.other_rx else {
+        if s.other_rx.is_none() && s.other.is_none() {
             return;
-        };
-        let Ok(hits) = rx.try_recv() else {
+        }
+        let key = self.other_key(s.kind, &index::goto_name(&s.query, None));
+        if let Some((k, rx)) = &s.other_rx
+            && let Ok(hits) = rx.try_recv()
+        {
+            let k = k.clone();
+            s.other_rx = None;
+            s.other = (Some(&k) == key.as_ref()).then_some((k, hits));
+            self.refresh_keep(s);
             return;
-        };
-        let fresh = *nav == self.nav && *q == index::goto_name(&s.query, None);
-        s.other = fresh.then(|| (q.clone(), hits));
-        s.other_rx = None;
-        if fresh {
-            let picked = s.hits.get(s.selected).map(|h| (h.path.clone(), h.offset));
-            self.refresh(s);
-            if let Some(i) = picked.and_then(|p| s.hits.iter().position(|h| (&h.path, h.offset) == (&p.0, p.1))) {
-                s.selected = i;
-            }
+        }
+        let stale = |k: &OtherKey| Some(k) != key.as_ref();
+        if s.other_rx.as_ref().is_some_and(|(k, _)| stale(k)) || s.other.as_ref().is_some_and(|(k, _)| stale(k)) {
+            self.refresh_keep(s);
         }
     }
 
@@ -3467,18 +3518,27 @@ impl App {
             self.refresh(&mut s);
         }
         self.poll_other(&mut s);
-        // Enter on the first row waits for the files of other kinds still ranked: the first hit may
-        // be one; a row the user moved to opens now (the answer may push it out of the list)
-        let enter = match (enter || s.enter_wait, s.other_rx.is_some() && s.selected == 0) {
-            (true, true) => {
-                s.enter_wait = true;
-                false
+        if up || down {
+            s.enter_wait = None;
+        }
+        // Enter on the first row waits for the files of other kinds still ranked (the first hit may
+        // be one) and acts on that answer only; a row the user moved to opens now (the answer may
+        // push it out of the list)
+        let running = s.other_rx.as_ref().map(|(k, _)| k.clone());
+        let enter = if enter && s.selected == 0 && running.is_some() {
+            s.enter_wait = running;
+            false
+        } else if enter {
+            s.enter_wait = None;
+            true
+        } else if let Some(k) = s.enter_wait.take() {
+            let answered = s.other.as_ref().is_some_and(|(o, _)| *o == k);
+            if !answered && running.as_ref() == Some(&k) {
+                s.enter_wait = Some(k);
             }
-            (e, false) => {
-                s.enter_wait = false;
-                e
-            }
-            (false, true) => false,
+            answered
+        } else {
+            false
         };
         if enter {
             if s.kind == SearchKind::GotoLine {
@@ -3735,6 +3795,7 @@ impl App {
             let mut a = files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), limit, false).into_iter().peekable();
             let b = match other {
                 OtherPart::Ready(for_q, hits) if *for_q == q => hits.to_vec(),
+                OtherPart::Rows(for_q, rows) if *for_q == q => files(q, &mut rows.iter().copied(), limit, false),
                 OtherPart::Wait => Vec::new(),
                 _ => files(q, &mut self.project.iter().flat_map(|p| survivors(&p.other, &p.other_letters, q)), limit, false),
             };
