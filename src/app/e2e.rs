@@ -223,6 +223,14 @@ fn key(h: &mut Harness<'static, App>, mods: Modifiers, k: Key) {
     steps(h, 3);
 }
 
+/// The start before the Code room (redesign PR 3a) had the tree, the right pane and the bottom
+/// panel open. Tests written against that start open them here: only an open step.
+fn open_panels(h: &mut Harness<'static, App>) {
+    let a = h.state_mut();
+    (a.show_project, a.show_right, a.show_bottom) = (true, true, true);
+    steps(h, 2);
+}
+
 fn type_text(h: &mut Harness<'static, App>, s: &str) {
     h.event(Event::Text(s.into()));
     steps(h, 3);
@@ -254,7 +262,8 @@ fn open(h: &mut Harness<'static, App>, path: &Path) {
 #[test]
 fn e2e_open_project_tree_and_index() {
     let f = Fixture::new("open");
-    let h = f.harness();
+    let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let app = h.state();
     assert_eq!(app.project.as_ref().unwrap().name, "Demo");
     assert!(app.tree.iter().any(|n| n.label == "app"));
@@ -850,6 +859,7 @@ fn measure_typing_keystroke_frames() {
 fn e2e_compose_panel_tree_stability_lints_preview_render() {
     let f = Fixture::new("compose");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
     place_cursor(&mut h, "Column(", 0);
     steps(&mut h, 3);
@@ -1146,6 +1156,7 @@ fn e2e_reload_when_file_changes_on_disk() {
 fn e2e_git_blame_history_and_commit_diff() {
     let f = Fixture::new("git");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
     wait(&mut h, "blame", |a| a.tabs[a.active].git.blame.is_some());
     let b = tab(&h).git.blame.clone().unwrap();
@@ -3193,6 +3204,7 @@ fn e2e_go_to_with_a_line_opens_the_hit_at_that_line() {
 fn e2e_build_shows_compile_errors_in_editor_and_problems() {
     let f = Fixture::new("build");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let user = f.path("app/src/main/java/com/demo/data/User.kt");
     open(&mut h, &user);
     key(&mut h, Modifiers::COMMAND, Key::B); // Eclipse: Build
@@ -3223,6 +3235,7 @@ fn e2e_build_shows_compile_errors_in_editor_and_problems() {
 fn e2e_git_tab_lists_changes_stage_commit_and_branch() {
     let f = Fixture::new("gitchanges");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -3351,6 +3364,7 @@ fn e2e_git_tab_lists_changes_stage_commit_and_branch() {
 fn e2e_pull_request_tab_compares_with_the_picked_base() {
     let f = Fixture::new("prbase");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -3494,6 +3508,7 @@ fn click_in_row(h: &mut Harness<'static, App>, row: &str, button: &str) {
 fn e2e_revert_each_file() {
     let f = Fixture::new("revert");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -4412,6 +4427,7 @@ fn e2e_library_classes_search_completion_and_sources() {
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     wait(&mut h, "libraries", |a| a.libs.artifacts == 2);
     // ⇧⌘T finds a library interface
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
@@ -4819,6 +4835,7 @@ fn e2e_logcat_streams_filters_opens_stack_frames_and_never_clears_the_phone() {
         std::env::set_var("FAKE_ADB_LOG", &calls);
     }
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     assert!(
         !calls.exists(),
         "no adb call before the Logcat tab is opened"
@@ -4979,6 +4996,7 @@ fn e2e_tree_android_and_project_views_nested_modules_and_filter() {
         "package com.demo.card.data\nclass CardRepoTest\n",
     );
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     // Android view: feature › card › data (a module), with kotlin and kotlin (test)
     {
         let tree = &h.state().tree;
@@ -5028,6 +5046,7 @@ fn e2e_tree_android_and_project_views_nested_modules_and_filter() {
     }
     drop(h);
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     steps(&mut h, 3);
     assert_eq!(
         h.state().tree_view,
@@ -5315,6 +5334,7 @@ fn drag(h: &mut Harness<'static, App>, from: egui::Pos2, to: egui::Pos2) {
 fn e2e_current_changes_panel_resizes_both_ways() {
     let f = Fixture::new("prwidth");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -5384,6 +5404,7 @@ fn e2e_current_changes_panel_resizes_both_ways() {
 fn e2e_performance_tab_shows_frames_memory_and_open_time() {
     let f = Fixture::new("perf");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Performance", ic::GAUGE))
         .click();
     steps(&mut h, 5);
@@ -5419,6 +5440,7 @@ fn e2e_a_project_plugin_runs_nothing_until_allowed_and_asks_again_after_a_change
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5489,6 +5511,7 @@ fn e2e_a_project_plugin_changed_after_the_ok_runs_nothing_and_asks_again() {
     .unwrap();
     std::fs::write(dir.join("run.sh"), "touch \"$DROID_LITE_PROJECT/ran\"\n").unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5555,6 +5578,7 @@ fn e2e_a_running_watch_stops_when_its_folder_changes_and_one_that_cannot_be_chec
         kill.is_ok_and(|s| s.success())
     };
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5614,6 +5638,7 @@ fn e2e_a_watch_that_ends_at_once_starts_again_after_a_growing_pause() {
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5642,6 +5667,7 @@ fn e2e_allow_waits_for_the_lock_off_the_ui_thread() {
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5684,6 +5710,7 @@ fn e2e_a_project_plugin_not_allowed_shows_no_links_and_only_web_links_ever_show(
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5720,6 +5747,7 @@ fn e2e_a_watch_that_cannot_start_waits_before_trying_again_and_says_why() {
     )
     .unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5752,6 +5780,7 @@ fn e2e_a_refused_plugin_stops_its_list_and_kills_a_watch_that_ignores_sigterm() 
     .unwrap();
     let alive = |pid: &str| unsafe { libc::kill(pid.trim().parse().unwrap(), 0) } == 0;
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
     wait(&mut h, "plugins found", |a| a.tests.found());
@@ -5828,6 +5857,7 @@ fn e2e_a_plugin_folder_is_read_in_full_only_off_the_ui_thread() {
     let reads = || crate::plugins::tests::READS.with(|r| r.get());
     let start = reads();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let ctx = h.ctx.clone();
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
@@ -5865,6 +5895,7 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
     std::fs::write(f.path("flows/login.yaml"), "appId: demo\n- tapOn: Login\n").unwrap();
     std::fs::write(f.path("flows/solo.yaml"), "appId: demo\n").unwrap();
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     // no plugin yet: the tab says how to add one
     h.get_by_label(&format!("{}  Tests", ic::CHECK_CIRCLE))
         .click();
@@ -5985,6 +6016,7 @@ fn e2e_plugin_tests_tab_runs_cases_from_list_gutter_views_and_actions() {
 fn e2e_action_palette_focus_mode_panel_toggles_and_build_toasts() {
     let f = Fixture::new("gradle");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let compose_tab = format!("{}  Compose", ic::CUBE);
     h.get_by_label(&compose_tab);
 
@@ -6091,6 +6123,7 @@ fn e2e_kotlin_android_helpers_fixes_templates_new_file_variants_tests_and_manife
         "package com.demo\n\nclass MathTest {\n    @Test\n    fun adds() {}\n}\n",
     );
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     wait(&mut h, "manifest scan", |a| {
         a.res.component("com.demo.MainActivity").is_some()
     });
@@ -6324,6 +6357,7 @@ fn e2e_hilt_links_lint_in_problems_translations_emulator_and_deep_links() {
         std::env::set_var("DROID_LITE_EMULATOR", f.path("fake-emulator"));
     }
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     wait(&mut h, "manifest scan", |a| !a.res.links.is_empty());
     assert_eq!(h.state().res.links, ["demo://home"]);
 
@@ -6684,6 +6718,13 @@ fn e2e_ux_audit() {
                 if root.is_none() {
                     continue;
                 }
+                // the Code room's panes on demand: Files, then Preview
+                h.state_mut().show_project = true;
+                shot(&mut h, "1b-files");
+                h.state_mut().show_project = false;
+                h.state_mut().right = Right::Compose;
+                h.state_mut().show_right = true;
+                shot(&mut h, "1c-preview");
                 h.state_mut().right = Right::Changes;
                 h.state_mut().show_right = true;
                 shot(&mut h, "2-current-changes");
@@ -6725,6 +6766,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     let f = Fixture::new("panelsize");
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     open(&mut h, &card);
     h.state_mut().show_bottom = true;
     h.state_mut().show_right = true;
@@ -6815,6 +6857,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     h.state().settings.save();
     drop(h);
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     open(&mut h, &card);
     h.state_mut().show_bottom = true;
     h.state_mut().show_right = true;
@@ -6832,6 +6875,7 @@ fn e2e_panel_sizes_stay_over_tabs_change_by_drag_and_survive_a_restart() {
     let mut h = Harness::builder()
         .with_size([700.0, 500.0])
         .build_eframe(move |cc| App::new(cc, Some(root)));
+    open_panels(&mut h); // the old start: all three panels open
     wait(&mut h, "index", |a| a.indexing.is_none() && a.index.read().symbol_count() > 0);
     open(&mut h, &card);
     h.state_mut().show_bottom = true;
@@ -7165,6 +7209,7 @@ fn e2e_tab_of_a_deleted_file_closes() {
 fn e2e_sidebar_pull_requests_open_a_file_diff_beside_the_editor() {
     let f = Fixture::new("prsidebar");
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     // gh needs GitHub: the lists and the PR's files come in as gh would send them
     let item = |n, t: &str| crate::git::PrItem {
         number: n,
@@ -7283,6 +7328,7 @@ fn e2e_check_out_a_pull_request_from_the_sidebar() {
     // SAFETY: the SERIAL lock (held by the fixture) keeps other tests out of the environment.
     unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     open(&mut h, &user);
     let checkout_done = |a: &App| {
         a.prs
@@ -7486,6 +7532,7 @@ fn e2e_pull_requests_of_one_project_never_show_in_another() {
     // SAFETY: the SERIAL lock (held by the fixture) keeps other tests out of the environment.
     unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST))
         .click();
     wait(&mut h, "A's list", |a| {
@@ -7902,6 +7949,7 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
     unsafe { std::env::set_var("DROID_LITE_GH", &gh) };
     let (pid_file, go) = (bin.join("gh.pid"), bin.join("gh.go"));
     let mut h = f.harness();
+    open_panels(&mut h); // the old start: all three panels open
     let user = f.path("app/src/main/java/com/demo/data/User.kt");
     let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
     open(&mut h, &user);
@@ -14169,7 +14217,7 @@ fn e2e_code_room_panels_open_on_demand() {
     h.get_by_label(&files).click();
     steps(&mut h, 2);
     assert!(h.state().show_project && !h.state().prs.shown);
-    h.get_by_label(&format!("{}  Project", ic::TREE_STRUCTURE));
+    assert!(h.query_all_by_label(&format!("{}  Project", ic::TREE_STRUCTURE)).next().is_some());
     h.get_by_label(&files).click();
     steps(&mut h, 2);
     assert!(!h.state().show_project);
