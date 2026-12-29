@@ -69,6 +69,9 @@ struct Tab {
     syms: Arc<FileSyms>,
     lints: Vec<Lint>,
     diagnostics: Vec<(usize, u8, String)>,
+    /// One message per problem line, painted at its end, and the key of the problems it was made
+    /// for: made again only when they change (an analysis), never per frame or per keystroke.
+    line_problems: (u64, Vec<(usize, u8, String)>),
     /// Laid-out text, reused until the text, the problem marks or the zoom change.
     cache: Option<EditorCache>,
     /// The next layout must re-colour the whole file (set when analysis settles).
@@ -99,6 +102,38 @@ struct Tab {
     bracket: (u64, usize, Option<(usize, usize)>),
     /// Bumped on every text change; caches key on it.
     rev: u64,
+    /// `rev` at the last analysis: the line-end problems key on it, so a keystroke lists none again.
+    analysed: u64,
+}
+
+/// Lists each line's problem message when the problems or the analysis change.
+// own fn, not inlined: inlined into `fn editor` it made the whole-file layout ~12 ms slower (s346)
+#[inline(never)]
+fn list_line_problems(tab: &mut Tab, build: &[(usize, u8, String)]) {
+    // the same problems as the Problems list and the count, one message per line; LSP severity
+    // 1 error, 2 warning, 3 information, 4 hint
+    let probs = || {
+        tab.lints
+            .iter()
+            .map(|l| (l.offset, if l.severity == Severity::Warning { 1_u8 } else { 2 }, &*l.message))
+            .chain(build.iter().chain(&tab.diagnostics).map(|(o, s, m)| {
+                (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
+            }))
+    };
+    // keyed on the problems and the last analysis, not on each keystroke: while typing their
+    // offsets wait for the next analysis (as the underline does); a new analysis lists them
+    // again, so a new line above a problem that kept its offset moves the message too
+    let pkey = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        probs().for_each(|p| p.hash(&mut h));
+        tab.analysed.hash(&mut h);
+        h.finish()
+    };
+    if tab.line_problems.0 != pkey {
+        let list: Vec<(usize, u8, &str)> = probs().collect();
+        tab.line_problems = (pkey, gutter::line_problems(&tab.text, &list));
+    }
 }
 
 /// A file's name for the status bar.
@@ -334,6 +369,7 @@ impl Tab {
             syms: Arc::default(),
             lints: Vec::new(),
             diagnostics: Vec::new(),
+            line_problems: (0, Vec::new()),
             cache: None,
             recolor: false,
             dirty_since: None,
@@ -347,6 +383,7 @@ impl Tab {
             git: Default::default(),
             diff: Default::default(),
             rev: new_rev(),
+            analysed: 0,
             annotations: None,
             select: None,
             caret: None,
@@ -365,6 +402,7 @@ impl Tab {
 
     fn reanalyse(&mut self) {
         self.rev = new_rev();
+        self.analysed = self.rev;
         self.syms = Arc::new(crate::kotlin::scan_file(&self.path, &self.text));
         self.lints = if is_code(&self.path) {
             compose::lint(&self.text, &self.syms)
@@ -4671,6 +4709,7 @@ impl App {
                 if *s == 1 { error() } else { warn() },
             )
         }));
+        list_line_problems(tab, &build);
         // background highlights: find matches and the bracket pair at the cursor
         let mut bg: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
         if let Some(bar) = &self.find {
@@ -4773,6 +4812,7 @@ impl App {
             selection,
             lints,
             diagnostics,
+            line_problems,
             annotations,
             readonly,
             ..
@@ -4986,7 +5026,8 @@ impl App {
                         char_w,
                         font: &font,
                     };
-                    if let Some(o) = aids.paint(ui) {
+                    let (sticky, sticky_bottom) = aids.paint(ui);
+                    if let Some(o) = sticky {
                         *goto = Some(o);
                         user_moved = true; // a click on a sticky line
                     }
@@ -5016,7 +5057,8 @@ impl App {
                     {
                         open_commit = Some(sha);
                     }
-                    let mut badge_right = None;
+                    // the right end of what is painted after each line, so the next thing goes after it
+                    let mut rights: HashMap<usize, f32> = HashMap::new();
                     let lenses = annotations
                         .iter()
                         .flat_map(|a| a.lenses.iter())
@@ -5032,12 +5074,18 @@ impl App {
                         request = Some(r);
                     }
                     if let Some(a) = annotations.as_ref() {
-                        let swatch =
-                            gutter::paint_swatches(ui, a, &out.galley, out.galley_pos, cursor_line);
-                        badge_right =
-                            gutter::paint_badges(ui, a, &out.galley, out.galley_pos, cursor_line)
-                                .or(swatch);
+                        gutter::paint_swatches(ui, a, &out.galley, out.galley_pos, &mut rights);
+                        gutter::paint_badges(ui, a, &out.galley, out.galley_pos, &mut rights);
                     }
+                    gutter::paint_line_problems(
+                        ui,
+                        &line_problems.1,
+                        &out.galley,
+                        out.galley_pos,
+                        sticky_bottom,
+                        &mut rights,
+                    );
+                    let badge_right = rights.get(&cursor_line).copied();
                     if let Some(b) = &blame
                         && let Some(sha) = git_ui::paint_inline_blame(
                             ui,
@@ -6507,8 +6555,9 @@ struct ScopeView<'a> {
 }
 
 impl ScopeView<'_> {
-    /// Paints both; returns the offset of a sticky line that was clicked.
-    fn paint(&self, ui: &Ui) -> Option<usize> {
+    /// Paints both; returns the offset of a sticky line that was clicked, and the bottom of the
+    /// sticky header (the clip's top when there is none).
+    fn paint(&self, ui: &Ui) -> (Option<usize>, f32) {
         let clip = ui.clip_rect();
         let row_top = |i: usize| {
             self.galley_pos.y + self.galley.rows.get(i).map_or(f32::INFINITY, |r| r.pos.y)
@@ -6540,7 +6589,7 @@ impl ScopeView<'_> {
         heads.retain(|h| *h < top);
         let heads = &heads[heads.len().saturating_sub(3)..];
         if heads.is_empty() {
-            return None;
+            return (None, clip.top());
         }
         let area = egui::Rect::from_min_size(
             egui::pos2(self.gutter.left(), clip.top()),
@@ -6585,7 +6634,7 @@ impl ScopeView<'_> {
                 clicked = Some(lines[..h].iter().map(|l| l.len() + 1).sum::<usize>());
             }
         }
-        clicked
+        (clicked, area.bottom())
     }
 }
 

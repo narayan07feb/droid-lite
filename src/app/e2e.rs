@@ -14519,3 +14519,114 @@ fn e2e_code_room_bottom_panel_back_by_mouse_with_no_problems() {
     steps(&mut h, 2);
     assert!(h.state().show_bottom && h.state().bottom == Bottom::Performance, "back by mouse after Code");
 }
+
+/// Each problem line shows its message after its end: one per line, made from the same problems
+/// as the count, and made again when the text changes.
+#[test]
+fn e2e_problems_show_at_the_end_of_their_line() {
+    let f = Fixture::new("line-end-problems");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let lines: Vec<usize> = tab(&h).line_problems.1.iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![5, 6], "the modifier lint on `fun UserCard`, remember on `val count`");
+    assert_eq!(h.state().problem_count(), tab(&h).line_problems.1.len());
+    // a new line above moves both messages down once the text is analysed again
+    place_cursor(&mut h, "@Composable\nfun UserCard", 0);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(tab(&h).text.contains("\n\n\n@Composable\nfun UserCard"), "Enter made a line");
+    wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none());
+    steps(&mut h, 2);
+    let lints: Vec<usize> = tab(&h).lints.iter().map(|l| l.offset).collect();
+    let lines: Vec<usize> = tab(&h).line_problems.1.iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![6, 7], "lint offsets {lints:?}");
+}
+
+/// A new message of the same length at the same place replaces the old one.
+#[test]
+fn e2e_line_problem_messages_follow_a_new_message_of_the_same_length() {
+    let f = Fixture::new("line-end-follow");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    let at = tab(&h).text.find("Text(user.name)").unwrap();
+    let shown = |h: &Harness<'static, App>| tab(h).line_problems.1.clone();
+    for msg in ["Unknown foo", "Unknown bar"] {
+        let t = h.state_mut().tabs.last_mut().unwrap();
+        t.diagnostics = vec![(at, 2, msg.to_string())];
+        steps(&mut h, 2);
+        assert!(shown(&h).iter().any(|p| p.0 == 8 && p.2 == msg), "{msg} on line 9: {:?}", shown(&h));
+    }
+}
+
+/// A new line above a problem that keeps its offset (a space became a line break) moves its
+/// message once the text is analysed.
+#[test]
+fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
+    let f = Fixture::new("line-end-newline");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let shown = |h: &Harness<'static, App>| tab(h).line_problems.1.clone();
+    // a leading space of `val count` (line 7) becomes a line break: same length, same offsets
+    let key = tab(&h).line_problems.0;
+    let t = h.state_mut().tabs.last_mut().unwrap();
+    let i = t.text.find("    val count").unwrap();
+    t.text.replace_range(i..i + 1, "\n");
+    t.mark_edited();
+    h.step();
+    assert!(tab(&h).dirty_since.is_some(), "not analysed yet");
+    assert_eq!(tab(&h).line_problems.0, key, "a keystroke that changes no problem lists none again");
+    wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none() && a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let lines: Vec<usize> = shown(&h).iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![5, 7], "the remember lint moved down with its line");
+}
+
+/// UI-thread cost of the problems on a 5,000-line file with a problem on every other line: the
+/// editor part of a frame at rest and the slowest one while typing. Builds on master too, so the
+/// two can be compared: `cargo test --release e2e_problem_lines_frame_cost -- --nocapture`.
+#[test]
+fn e2e_problem_lines_frame_cost_on_a_5000_line_file() {
+    let f = Fixture::new("problemperf");
+    let big = f.path("app/src/main/java/com/demo/Big.kt");
+    let text: String = (0..5000)
+        .map(|i| format!("    val value{i} = compute({i}, \"label {i}\") // line {i}\n"))
+        .collect();
+    std::fs::write(&big, &text).unwrap();
+    let mut h = f.harness();
+    open(&mut h, &big);
+    let diags: Vec<(usize, u8, String)> = text
+        .match_indices("    val value")
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(i, (o, _))| (o + 8, if i % 6 == 0 { 1 } else { 2 }, format!("problem number {i} on this line")))
+        .collect();
+    h.state_mut().tabs.last_mut().unwrap().diagnostics = diags;
+    let mid = text.find("value2502 ").unwrap();
+    h.state_mut().tabs.last_mut().unwrap().goto = Some(mid);
+    steps(&mut h, 5);
+    let editor = |h: &Harness<'static, App>| {
+        h.state().perf.last.iter().find(|(s, _)| *s == "editor").map_or(0.0, |s| s.1)
+    };
+    let mut rest: Vec<f32> = (0..40).map(|_| {
+        h.step();
+        editor(&h)
+    }).collect();
+    rest.sort_by(f32::total_cmp);
+    let rest = rest[rest.len() / 2];
+    let mut typing = 0.0f32;
+    for c in "xyzxyzxyzx".chars() {
+        h.event(Event::Text(c.to_string()));
+        for _ in 0..3 {
+            h.step();
+            typing = typing.max(editor(&h));
+        }
+    }
+    eprintln!("problem lines frame cost, 5000 lines: editor part median {rest:.2} ms; slowest while typing {typing:.2} ms");
+    assert!(tab(&h).text.contains("xyzxyzxyzx"), "typed into the editor");
+    assert!(rest > 0.0 && typing > 0.0, "the editor part was timed");
+    assert!(!tab(&h).line_problems.1.is_empty(), "the problems were listed for their lines");
+}
