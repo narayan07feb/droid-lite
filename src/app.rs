@@ -1104,6 +1104,8 @@ pub struct App {
     right_newest: bool,
     /// The drawer as it was before the Review room opened it; Code puts it back.
     drawer_before_review: Option<bool>,
+    /// A widget other than the editor had the keyboard focus when the last frame ended.
+    field_focus: bool,
     focus: bool,
     toasts: Vec<toasts::Toast>,
     toast_seq: u64,
@@ -1260,6 +1262,7 @@ impl App {
             panes_seen: (false, false),
             right_newest: false,
             drawer_before_review: None,
+            field_focus: false,
             focus: false,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -3261,12 +3264,16 @@ impl App {
 
     /// Files (⌘1): the drawer with the tree. On the pull request list it shows the tree instead.
     fn toggle_files(&mut self) {
-        if self.show_project && !self.focus && self.prs.shown {
-            self.prs.shown = false;
-            self.drawer_before_review = None;
-        } else {
-            self.toggle_panel(|a| &mut a.show_project);
+        if self.show_project && !self.focus && !self.prs.shown {
+            self.show_project = false;
+            return;
         }
+        if self.focus {
+            self.toggle_panel(|a| &mut a.show_project); // leaves focus mode with only the drawer
+        }
+        self.show_project = true;
+        self.prs.shown = false;
+        self.drawer_before_review = None;
     }
 
     /// Preview (⌘9): the right pane on its Compose tab. On Current changes it switches the tab.
@@ -3306,12 +3313,21 @@ impl App {
             }
         }
         self.panes_seen = (self.show_project, self.show_right);
+        let editor = self.tabs.get(self.active).map(|t| egui::Id::unique(("editor", &t.path)));
+        self.field_focus = ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != editor);
     }
 
     /// Something on screen that answers Esc itself (or must keep it): then Esc closes no pane.
     fn esc_busy(&self, ctx: &egui::Context) -> bool {
         let (search, open) = self.dialogs();
-        search.is_some()
+        // a text field other than the editor (the Files filter, a commit message) leaves its
+        // focus on Esc without taking the key; egui drops the focus before this frame runs, so
+        // the last frame's end tells
+        self.field_focus
+            || self.close_asked
+            || self.switch_to.is_some()
+            || self.capture.last.is_some()
+            || search.is_some()
             || open.contains(&true)
             || self.goto_pending.is_some()
             || self.fix_popup.is_some()
@@ -4023,8 +4039,7 @@ impl App {
             let n = self.problem_count();
             if n > 0 && self.project.is_some() {
                 let text = format!("{}  {n} problem{}", ic::WARNING, if n == 1 { "" } else { "s" });
-                let tip = format!("Problems list  {}", keymap::text(self.keymap, Action::ToggleBottom));
-                if theme::button(ui, true, RichText::new(text).color(weak)).on_hover_text(tip).clicked() {
+                if theme::button(ui, true, RichText::new(text).color(weak)).on_hover_text("Open the Problems list").clicked() {
                     self.open_bottom(Bottom::Problems);
                 }
             }
@@ -4147,9 +4162,9 @@ impl App {
                 (false, format!("{}  Project", ic::TREE_STRUCTURE)),
                 (true, format!("{}  Pull requests", ic::GIT_PULL_REQUEST)),
             ] {
-                if tabs.tab(ui, self.prs.shown == prs, label).clicked() {
+                if tabs.tab(ui, self.prs.shown == prs, label).clicked() && self.prs.shown != prs {
                     self.prs.shown = prs;
-                    self.drawer_before_review = None; // the user picked the drawer's tab
+                    self.drawer_before_review = None; // the user picked the other tab
                 }
             }
             tabs.finish(ui);
@@ -4507,6 +4522,7 @@ impl App {
             });
         });
         if self.tabs.is_empty() {
+            self.completion = None; // its tab is gone (closed while the list was open)
             ui.centered_and_justified(|ui| {
                 let km = self.keymap;
                 let line = [
