@@ -278,7 +278,7 @@ mod mark_tests {
                 let c = Color32::from_rgb(i as u8 * 20, 7, 9);
                 let r = match (next(5), marks.last()) {
                     (0, Some((p, _))) => p.clone(), // the same place as the one before
-                    (1, Some((p, _))) => {
+                    (1, Some((p, _))) if p.start <= p.end => {
                         let a = p.start + next(p.len() + 1);
                         a..a + next(p.end - a + 1) // inside the one before
                     }
