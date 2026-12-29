@@ -630,10 +630,9 @@ pub(super) fn paint_badges(
     a: &Annotations,
     galley: &Galley,
     galley_pos: Pos2,
-    line: usize,
-) -> Option<f32> {
+    rights: &mut HashMap<usize, f32>,
+) {
     let clip = ui.clip_rect();
-    let mut right_on_line = None;
     // the row of `line` when it is on screen
     let visible = |line: usize| {
         galley.rows.get(line).filter(|row| {
@@ -651,9 +650,8 @@ pub(super) fn paint_badges(
             ui.painter()
                 .rect_filled(rect, 6.0, color.gamma_multiply(0.14));
             ui.painter().galley(pos, galley_b, color);
-            if b.line == line {
-                right_on_line = Some(rect.right());
-            }
+            let r = rights.entry(b.line).or_insert(0.0);
+            *r = r.max(rect.right());
             let r = ui.interact(rect, ui.scope_id().with(("badge", b.line)), Sense::hover());
             r.on_hover_ui(|ui| stability_tooltip(ui, &b.stability, b.guessed));
         }
@@ -673,9 +671,8 @@ pub(super) fn paint_badges(
                 ui.painter()
                     .rect_filled(rect, 5.0, color.gamma_multiply(0.14));
                 ui.painter().galley(pos, g, color);
-                if h.line == line {
-                    right_on_line = Some(rect.right().max(right_on_line.unwrap_or(0.0)));
-                }
+                let r = rights.entry(h.line).or_insert(0.0);
+                *r = r.max(rect.right());
                 rect
             } else {
                 let at = |c: usize| {
@@ -711,7 +708,6 @@ pub(super) fn paint_badges(
             });
         }
     }
-    right_on_line
 }
 
 fn verdict_look(v: Verdict) -> (&'static str, Color32) {
@@ -866,10 +862,9 @@ pub(super) fn paint_swatches(
     a: &Annotations,
     galley: &Galley,
     galley_pos: Pos2,
-    line_at: usize,
-) -> Option<f32> {
+    rights: &mut HashMap<usize, f32>,
+) {
     let clip = ui.clip_rect();
-    let mut right = None;
     for (line, color) in &a.swatches {
         let Some(row) = galley.rows.get(*line) else {
             continue;
@@ -889,16 +884,113 @@ pub(super) fn paint_swatches(
             egui::Stroke::new(1.0, crate::theme::t().border),
             egui::StrokeKind::Outside,
         );
-        if *line == line_at {
-            right = Some(r.right());
+        let at = rights.entry(*line).or_insert(0.0);
+        *at = at.max(r.right());
+    }
+}
+
+/// One message per line that has problems, `(line, severity, text)` by line: the most severe
+/// first (0 error, 1 warning, 2 info; the first by offset among equals), "+n" when the line has
+/// more. `probs` is `(byte offset, severity, message)`.
+pub(super) fn line_problems(text: &str, probs: &[(usize, u8, &str)]) -> Vec<(usize, u8, String)> {
+    let mut probs: Vec<&(usize, u8, &str)> = probs.iter().collect();
+    probs.sort_by_key(|p| p.0);
+    // (line, best, count): one walk over the text for all offsets
+    let mut out: Vec<(usize, &(usize, u8, &str), usize)> = Vec::new();
+    let (mut line, mut at) = (0, 0);
+    for p in probs {
+        let to = p.0.min(text.len());
+        if to > at {
+            line += memchr::memchr_iter(b'\n', &text.as_bytes()[at..to]).count();
+            at = to;
+        }
+        match out.last_mut() {
+            Some((l, best, n)) if *l == line => {
+                *n += 1;
+                if p.1 < best.1 {
+                    *best = p;
+                }
+            }
+            _ => out.push((line, p, 1)),
         }
     }
-    right
+    out.into_iter()
+        .map(|(l, p, n)| {
+            let msg = p.2.lines().next().unwrap_or_default();
+            (l, p.1, if n > 1 { format!("{msg}  +{}", n - 1) } else { msg.to_string() })
+        })
+        .collect()
+}
+
+/// Each problem line's message after its end (after a badge or swatch there), for the rows on
+/// screen only. A line with no room left gets it at the editor's right edge, over a strip of
+/// editor ground. Records each painted message's right edge in `rights`.
+pub(super) fn paint_line_problems(
+    ui: &mut Ui,
+    probs: &[(usize, u8, String)],
+    galley: &Galley,
+    galley_pos: Pos2,
+    rights: &mut HashMap<usize, f32>,
+) {
+    let clip = ui.clip_rect();
+    let first = galley
+        .rows
+        .partition_point(|r| galley_pos.y + r.rect().bottom() < clip.top());
+    let font = FontId::proportional(crate::theme::font_size() - 1.0);
+    let right = clip.right() - 8.0;
+    for (line, sev, text) in &probs[probs.partition_point(|p| p.0 < first)..] {
+        let Some(row) = galley.rows.get(*line) else {
+            break;
+        };
+        let y = galley_pos.y + row.pos.y;
+        if y > clip.bottom() {
+            break;
+        }
+        let color = match sev {
+            0 => error(),
+            1 => warn(),
+            _ => crate::highlight::info(),
+        };
+        let g = ui.painter().layout_no_wrap(text.clone(), font.clone(), color);
+        let after = rights
+            .get(line)
+            .copied()
+            .unwrap_or(galley_pos.x + row.rect().right())
+            + 24.0;
+        let h = row.rect().height();
+        let x = if after + g.size().x <= right {
+            after
+        } else {
+            // no room after the text: at the right edge, over the end of the line
+            let x = (right - g.size().x).max(clip.left());
+            let strip = Rect::from_min_max(Pos2::new(x - 12.0, y), Pos2::new(clip.right(), y + h));
+            ui.painter()
+                .rect_filled(strip, 0.0, crate::theme::t().editor_bg.gamma_multiply(0.94));
+            x
+        };
+        let pos = Pos2::new(x, y + (h - g.size().y) / 2.0);
+        rights.insert(*line, pos.x + g.size().x);
+        ui.painter().galley(pos, g, color);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_problems_give_the_worst_first_and_count_the_rest() {
+        let text = "a\nbb\nccc\n";
+        // line 1 has a warning and an error (the error wins), line 0 an info, line 2 nothing
+        let got = line_problems(text, &[(3, 1, "warn here"), (0, 2, "info"), (4, 0, "err\nmore")]);
+        assert_eq!(
+            got,
+            vec![(0, 2, "info".to_string()), (1, 0, "err  +1".to_string())]
+        );
+        assert!(line_problems(text, &[]).is_empty());
+        // an offset past the end (stale after an edit) lands on the last line, no panic
+        assert_eq!(line_problems(text, &[(99, 1, "x")])[0].0, 3);
+    }
 
     #[test]
     fn link_rows_make_room_above_their_lines() {

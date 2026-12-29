@@ -69,6 +69,9 @@ struct Tab {
     syms: Arc<FileSyms>,
     lints: Vec<Lint>,
     diagnostics: Vec<(usize, u8, String)>,
+    /// One message per problem line, painted at its end, and the key of the text and problems
+    /// it was made for: made again only when they change, never per frame.
+    line_problems: (u64, Vec<(usize, u8, String)>),
     /// Laid-out text, reused until the text, the problem marks or the zoom change.
     cache: Option<EditorCache>,
     /// The next layout must re-colour the whole file (set when analysis settles).
@@ -334,6 +337,7 @@ impl Tab {
             syms: Arc::default(),
             lints: Vec::new(),
             diagnostics: Vec::new(),
+            line_problems: (0, Vec::new()),
             cache: None,
             recolor: false,
             dirty_since: None,
@@ -4671,6 +4675,24 @@ impl App {
                 if *s == 1 { error() } else { warn() },
             )
         }));
+        // the same problems as the Problems list and the count, one message per line
+        let probs: Vec<(usize, u8, &str)> = tab
+            .lints
+            .iter()
+            .map(|l| (l.offset, if l.severity == Severity::Warning { 1 } else { 2 }, &*l.message))
+            .chain(
+                build
+                    .iter()
+                    .chain(&tab.diagnostics)
+                    .map(|(o, s, m)| (*o, if *s == 1 { 0 } else { 1 }, &**m)),
+            )
+            .collect();
+        let pkey = probs.iter().fold(tab.rev ^ 0x7f4a_7c15, |h, (o, s, m)| {
+            h.rotate_left(9) ^ (*o as u64) ^ (u64::from(*s) << 40) ^ ((m.len() as u64) << 48)
+        });
+        if tab.line_problems.0 != pkey {
+            tab.line_problems = (pkey, gutter::line_problems(&tab.text, &probs));
+        }
         // background highlights: find matches and the bracket pair at the cursor
         let mut bg: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
         if let Some(bar) = &self.find {
@@ -4773,6 +4795,7 @@ impl App {
             selection,
             lints,
             diagnostics,
+            line_problems,
             annotations,
             readonly,
             ..
@@ -5016,7 +5039,8 @@ impl App {
                     {
                         open_commit = Some(sha);
                     }
-                    let mut badge_right = None;
+                    // the right end of what is painted after each line, so the next thing goes after it
+                    let mut rights: HashMap<usize, f32> = HashMap::new();
                     let lenses = annotations
                         .iter()
                         .flat_map(|a| a.lenses.iter())
@@ -5032,12 +5056,17 @@ impl App {
                         request = Some(r);
                     }
                     if let Some(a) = annotations.as_ref() {
-                        let swatch =
-                            gutter::paint_swatches(ui, a, &out.galley, out.galley_pos, cursor_line);
-                        badge_right =
-                            gutter::paint_badges(ui, a, &out.galley, out.galley_pos, cursor_line)
-                                .or(swatch);
+                        gutter::paint_swatches(ui, a, &out.galley, out.galley_pos, &mut rights);
+                        gutter::paint_badges(ui, a, &out.galley, out.galley_pos, &mut rights);
                     }
+                    gutter::paint_line_problems(
+                        ui,
+                        &line_problems.1,
+                        &out.galley,
+                        out.galley_pos,
+                        &mut rights,
+                    );
+                    let badge_right = rights.get(&cursor_line).copied();
                     if let Some(b) = &blame
                         && let Some(sha) = git_ui::paint_inline_blame(
                             ui,

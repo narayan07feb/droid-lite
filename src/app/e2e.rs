@@ -14519,3 +14519,24 @@ fn e2e_code_room_bottom_panel_back_by_mouse_with_no_problems() {
     steps(&mut h, 2);
     assert!(h.state().show_bottom && h.state().bottom == Bottom::Performance, "back by mouse after Code");
 }
+
+/// Each problem line shows its message after its end: one per line, made from the same problems
+/// as the count, and made again when the text changes.
+#[test]
+fn e2e_problems_show_at_the_end_of_their_line() {
+    let f = Fixture::new("line-end-problems");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let lines: Vec<usize> = tab(&h).line_problems.1.iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![5, 6], "the modifier lint on `fun UserCard`, remember on `val count`");
+    assert_eq!(h.state().problem_count(), tab(&h).line_problems.1.len());
+    // a new line above moves both messages down once the text is analysed again
+    place_cursor(&mut h, "@Composable\nfun UserCard", 0);
+    type_text(&mut h, "\n");
+    wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none());
+    steps(&mut h, 2);
+    let lines: Vec<usize> = tab(&h).line_problems.1.iter().map(|p| p.0).collect();
+    assert_eq!(lines, vec![6, 7]);
+}
