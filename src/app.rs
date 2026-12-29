@@ -6921,14 +6921,14 @@ fn file_icon(path: &Path) -> (&'static str, Color32) {
     }
 }
 
-/// One editor tab: file icon, name (● when unsaved), close button, accent line when active.
-/// Returns (clicked, close clicked). Middle-click closes too.
 /// A word in the editor's head that opens a pane: underlined in the text colour while open (B2-3).
 fn header_toggle(ui: &mut Ui, on: bool, text: RichText) -> egui::Response {
     let text = if on { text.color(theme::t().text).underline() } else { text.color(theme::t().weak) };
     ui.add(egui::Button::new(text).frame(false))
 }
 
+/// One editor tab: file icon, name (● when unsaved), close button, accent line when active.
+/// Returns (clicked, close clicked). Middle-click closes too.
 fn tab_widget(ui: &mut Ui, t: &Tab, active: bool) -> (bool, bool) {
     let (icon, tint) = assist::kind_icon(&t.path, is_code(&t.path).then_some(&t.syms));
     let name = t
