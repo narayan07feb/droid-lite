@@ -509,14 +509,15 @@ impl App {
         }
         if let Some(p) = self.project.as_mut() {
             p.files.retain(|f| f != from);
-            p.other.retain(|f| f != from);
+            let other = std::sync::Arc::make_mut(&mut p.other);
+            other.retain(|f| f != from);
             // a rename can change the kind
             match crate::project::indexed_kind(to) {
                 true => p.files.push(to.to_path_buf()),
-                false => p.other.push(to.to_path_buf()),
+                false => other.push(to.to_path_buf()),
             }
             p.files.sort();
-            p.other.sort();
+            other.sort();
             p.other_changed();
             self.tree = tree::build(p, self.tree_view);
         }

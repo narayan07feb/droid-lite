@@ -2336,18 +2336,63 @@ fn e2e_e_one_batch_changes_the_other_list_in_order_and_at_once() {
     let (x, y) = (f.path("x"), f.path("y"));
     let many: Vec<PathBuf> = (0..20_000).map(|i| f.path(&format!("art/p{i:05}.png"))).collect();
     // the fixture's own files of other kinds stay
-    let mut want = h.state().project.as_ref().unwrap().other.clone();
+    let mut want = h.state().project.as_ref().unwrap().other.to_vec();
     want.push(y.join("b.png"));
     want.sort();
-    h.state_mut().project.as_mut().unwrap().other.extend(many.iter().cloned());
-    h.state_mut().project.as_mut().unwrap().other.sort();
+    {
+        let p = h.state_mut().project.as_mut().unwrap();
+        let other = std::sync::Arc::make_mut(&mut p.other);
+        other.extend(many.iter().cloned());
+        other.sort();
+        p.other_changed();
+    }
     // an add then a delete of its folder, a delete then an add, each asset deleted by itself
     let mut batch = vec![Other(x.clone(), vec![x.join("a.png")]), Gone(x.clone()), Gone(y.clone()), Other(y.clone(), vec![y.join("b.png")])];
     batch.extend(many.iter().cloned().map(Gone));
     let t = std::time::Instant::now();
     h.state_mut().apply_disk_changes(batch, &ctx);
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-    assert_eq!(h.state().project.as_ref().unwrap().other, want);
+    assert_eq!(*h.state().project.as_ref().unwrap().other, want);
+}
+
+#[test]
+fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
+    let f = Fixture::new("eworker");
+    std::fs::create_dir_all(f.path("art")).unwrap();
+    for i in 0..5000 {
+        std::fs::write(f.path(&format!("art/u{i:04}.png")), "").unwrap();
+    }
+    let mut h = f.harness();
+    let paths = |h: &Harness<'static, App>| -> Vec<PathBuf> {
+        h.state().search.as_ref().unwrap().hits.iter().map(|x| x.path.clone()).collect()
+    };
+    let sync = |h: &Harness<'static, App>, q: &str| -> Vec<PathBuf> {
+        h.state().goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "u");
+    // the frame ran: the indexed files now, the ranking still held
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert!(paths(&h).iter().all(|p| crate::project::indexed_kind(p)) && !paths(&h).is_empty(), "{:?}", paths(&h));
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    let picked = paths(&h)[1].clone();
+    // Enter waits for the answer
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_some(), "Enter waits");
+    gate.open();
+    wait(&mut h, "the chosen file opened", |a| a.search.is_none());
+    assert_eq!(tab(&h).path, picked, "the hit selected before the answer: {}", h.state().status);
+    // after the answer the list is the one ranked here; an older query's answer is dropped
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "u");
+    type_text(&mut h, "0");
+    gate.open();
+    wait(&mut h, "the answer", |a| a.search.as_ref().is_some_and(|s| s.other_rx.is_none()));
+    settle(&mut h, 100);
+    assert_eq!(paths(&h), sync(&h, "u0"));
+    assert!(paths(&h).iter().any(|p| !crate::project::indexed_kind(p)));
 }
 
 #[test]

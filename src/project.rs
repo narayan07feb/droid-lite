@@ -36,11 +36,11 @@ pub struct Project {
     pub files: Vec<PathBuf>,
     /// The open walk's files of every other kind (scripts, configs, assets), sorted: names only,
     /// for Go to File; never read or indexed.
-    pub other: Vec<PathBuf>,
+    pub other: std::sync::Arc<Vec<PathBuf>>,
     /// [`letters`] of each [`Project::other`] entry's name and of its path from the root's
     /// parent: Go to File skips an entry that lacks a letter of the query. Kept by
     /// [`Project::other_changed`].
-    pub other_letters: Vec<(u64, u64)>,
+    pub other_letters: std::sync::Arc<Vec<(u64, u64)>>,
     /// Module directory → index in `modules`, so `module_of` walks up a path instead of
     /// testing every module (578 modules × 11 721 files took 651 ms; now ~10 ms).
     module_dirs: std::collections::HashMap<PathBuf, usize>,
@@ -253,8 +253,8 @@ impl Project {
             name,
             modules,
             files,
-            other,
-            other_letters: Vec::new(),
+            other: other.into(),
+            other_letters: Default::default(),
             module_dirs,
         };
         p.other_changed();
@@ -271,7 +271,8 @@ impl Project {
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
                 (letters(&name), letters(&p.strip_prefix(base).unwrap_or(p).to_string_lossy()))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
     }
 
     /// A copy that keeps the root and modules but not the file list, cheap to move to a worker.
@@ -281,8 +282,8 @@ impl Project {
             name: self.name.clone(),
             modules: self.modules.clone(),
             files: Vec::new(),
-            other: Vec::new(),
-            other_letters: Vec::new(),
+            other: Default::default(),
+            other_letters: Default::default(),
             module_dirs: self.module_dirs.clone(),
         }
     }

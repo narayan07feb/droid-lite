@@ -120,12 +120,181 @@ pub(crate) mod hold {
     pub static RESOLVE: AtomicBool = AtomicBool::new(false);
     pub static LOOKUP: AtomicBool = AtomicBool::new(false);
     pub static FETCH: AtomicBool = AtomicBool::new(false);
+    pub static OTHER: AtomicBool = AtomicBool::new(false);
     /// Blocks while `gate` is set (30 s at most, so a failed test cannot hang the next one).
     pub fn wait(gate: &AtomicBool) {
         let start = std::time::Instant::now();
         while gate.load(Ordering::SeqCst) && start.elapsed().as_secs() < 30 {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+}
+
+/// A Go to File hit for `p` (no score).
+fn file_hit(root: &Path, p: &Path) -> Hit {
+    Hit {
+        name: p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        detail: p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default(),
+        path: p.to_path_buf(),
+        offset: 0,
+        score: 0,
+    }
+}
+
+fn file_name<'x>(p: &'x &PathBuf) -> &'x str {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+/// Go to File's ranking of `paths` under `root` (`recent`: Recent files' order of equal names),
+/// on the window thread or on a worker.
+fn rank_files<'p>(
+    q: &str,
+    paths: &mut dyn Iterator<Item = &'p PathBuf>,
+    limit: usize,
+    recent: bool,
+    root: &Path,
+    near: &dyn Fn(&Path) -> index::Near,
+) -> Vec<Hit> {
+    let ranked = match q.contains('/') {
+        // a folder in the query: matched on the path from the project root
+        true => {
+            // from the root folder's name: `proj/app/x` and `app/x` both match
+            let base = root.parent().unwrap_or(root);
+            let rel: Vec<_> = paths
+                .map(|p| {
+                    let s = p.strip_prefix(base).unwrap_or(p).to_string_lossy();
+                    (s.replace(std::path::MAIN_SEPARATOR, "/"), p)
+                })
+                .collect();
+            index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_str(), *p)), limit)
+                .unwrap_or_else(|| {
+                    index::rank_by(q, rel.iter().map(|x| x.1), file_name, limit)
+                })
+        }
+        // Android Studio's order of equal names: by name without the extension, nearer,
+        // fewer folders, the path from the root (`GotoFileItemProvider`; its root is the
+        // outermost content root, `GotoFileModel.getTopLevelRoot`: the root module's)
+        false => {
+            // Java's string order: by UTF-16 units (in ASCII the bytes' order)
+            let utf16 = |a: &str, b: &str| match a.is_ascii() && b.is_ascii() {
+                true => a.cmp(b),
+                false => a.encode_utf16().cmp(b.encode_utf16()),
+            };
+            let stem = |a: &Path, b: &Path| {
+                let a = a.file_stem().unwrap_or_default().to_string_lossy();
+                let b = b.file_stem().unwrap_or_default().to_string_lossy();
+                match a.is_ascii() && b.is_ascii() {
+                    true => index::ascii_lower(&a).cmp(index::ascii_lower(&b)),
+                    false => utf16(&a.to_lowercase(), &b.to_lowercase()),
+                }
+            };
+            let depth = |p: &Path| p.components().count().max(2);
+            let tie = |a: &&PathBuf, b: &&PathBuf| {
+                stem(a, b)
+                    .then_with(|| near(b).cmp(&near(a)))
+                    .then_with(|| {
+                        let ra = a.strip_prefix(root).unwrap_or(a);
+                        let rb = b.strip_prefix(root).unwrap_or(b);
+                        // the slashes of the parent with a `/` after it: a file at the
+                        // root has one, as one a folder down
+                        (depth(ra).cmp(&depth(rb)))
+                            // the full name as a string (`a-b/x` before `a/x`)
+                            .then_with(|| {
+                                let (a, b) = (ra.to_string_lossy(), rb.to_string_lossy());
+                                utf16(&a, &b)
+                            })
+                    })
+            };
+            match recent {
+                true => index::rank_by(q, paths, file_name, limit),
+                false => index::rank_by_tie(q, paths, file_name, limit, tie),
+            }
+        }
+    };
+    ranked
+        .into_iter()
+        .map(|(score, p)| Hit {
+            score,
+            ..file_hit(root, p)
+        })
+        .collect()
+}
+
+/// Files of other kinds ([`Project::other`]) that may match `q`: one without a letter of the query
+/// cannot. No filter for a `!` (it asks for a letter missing) or a `..` (it drops the folder
+/// before it).
+fn survivors<'a>(other: &'a [PathBuf], letters: &'a [(u64, u64)], q: &str) -> impl Iterator<Item = &'a PathBuf> {
+    let want = match q.contains('!') || q.contains("..") {
+        true => 0,
+        false => crate::project::letters(q),
+    };
+    let want = if want == u64::MAX { 0 } else { want };
+    let path = q.contains('/');
+    other.iter().zip(letters).filter_map(move |(f, &(name, full))| {
+        ((if path { full } else { name }) & want == want).then_some(f)
+    })
+}
+
+/// More files of other kinds than this that may match a query are ranked on a worker.
+const OTHER_SYNC: usize = 1000;
+
+/// Go to File's files of other kinds: ranked here (`Now`), on a worker still (`Wait`: none yet),
+/// or the worker's ranking for this query.
+enum OtherPart<'a> {
+    Now,
+    Wait,
+    Ready(&'a str, &'a [Hit]),
+}
+
+/// [`index::near`] with `here` as Android Studio's context (the file in the editor) and `open`
+/// the tabs' files.
+fn near_from<'a>(here: Option<&'a Path>, open: Vec<PathBuf>, project: Option<&'a Project>) -> impl Fn(&Path) -> index::Near + 'a {
+    // a project file outside the included modules is the root module's, as in Android Studio
+    let module = move |p: &Path| {
+        // a file in a library archive is no module's, even in the project
+        if libs_ui::is_lib_path(p) {
+            return None;
+        }
+        let x = project?;
+        let root = p.starts_with(&x.root).then_some(&*x.root);
+        x.module_of(p).map(|m| &*m.dir).or(root)
+    };
+    let open = move |p: &Path| open.iter().any(|t| t == p);
+    // each module's build file, read once for this search, in lower case
+    let builds = std::cell::RefCell::new(HashMap::<PathBuf, String>::new());
+    let known = move |m: &Path, set: &str| {
+        if index::known_set(set, "") {
+            return true;
+        }
+        let mut b = builds.borrow_mut();
+        if !b.contains_key(m) {
+            // a regular file only: a pipe or a device could block the search
+            let file = |f| {
+                let p = m.join(f);
+                p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
+            };
+            let text = file("build.gradle.kts").or_else(|| file("build.gradle"));
+            b.insert(m.to_path_buf(), index::lower(&text.unwrap_or_default()));
+        }
+        index::known_set(set, &b[m])
+    };
+    // each path once a search: the sorts ask again for each compare
+    let seen = std::cell::RefCell::new(HashMap::<PathBuf, index::Near>::new());
+    move |p: &Path| {
+        if let Some(n) = seen.borrow().get(p) {
+            return *n;
+        }
+        let n = index::near(p, here, &open, module, &known);
+        seen.borrow_mut().insert(p.to_path_buf(), n);
+        n
     }
 }
 
@@ -408,6 +577,12 @@ struct Search {
     pinned: Vec<Hit>,
     title: Option<String>,
     wide: Wide,
+    /// Go to File's files of other kinds, when more may match than [`OTHER_SYNC`]: the worker's
+    /// ranking and the name query it is for, and the query, `nav` and answer of the one running.
+    other: Option<(String, Vec<Hit>)>,
+    other_rx: Option<(String, u64, Receiver<Vec<Hit>>)>,
+    /// Enter pressed while that ranking ran: it acts when the answer is in.
+    enter_wait: bool,
 }
 
 impl Search {
@@ -421,6 +596,9 @@ impl Search {
             pinned: Vec::new(),
             title: None,
             wide: Wide::default(),
+            other: None,
+            other_rx: None,
+            enter_wait: false,
         }
     }
 }
@@ -3200,10 +3378,73 @@ impl App {
                 .map(|(score, h)| Hit { score, ..h.clone() })
                 .collect()
         } else {
-            self.goto_hits(s.kind, &s.query, &mut s.wide)
+            let name = index::goto_name(&s.query, None);
+            let other = s.other.take();
+            let part = match other.as_ref().filter(|(q, _)| *q == name) {
+                Some((q, hits)) => OtherPart::Ready(q, hits),
+                None if self.other_on_worker(s, &name) => OtherPart::Wait,
+                None => OtherPart::Now,
+            };
+            let hits = self.goto_hits_with(s.kind, &s.query, &mut s.wide, &part);
+            s.other = other;
+            hits
         };
         s.selected = 0;
         s.stale = false;
+    }
+
+    /// Starts ranking Go to File's files of other kinds on a worker when more than
+    /// [`OTHER_SYNC`] may match `name` (100 000 assets took ~70 ms a keystroke here); false when
+    /// they are few, ranked here as before. A late answer is dropped ([`App::poll_other`]).
+    fn other_on_worker(&self, s: &mut Search, name: &str) -> bool {
+        s.other_rx = None;
+        let Some(p) = self.project.as_ref() else {
+            return false;
+        };
+        if !matches!(s.kind, SearchKind::File | SearchKind::Everywhere)
+            || survivors(&p.other, &p.other_letters, name).nth(OTHER_SYNC).is_none()
+        {
+            return false;
+        }
+        let (other, letters) = (p.other.clone(), p.other_letters.clone());
+        let (project, root) = (p.without_files(), p.root.clone());
+        let here = self.tabs.get(self.active).map(|t| t.path.clone());
+        let open: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let (tx, rx) = channel();
+        let (ctx, q) = (self.ctx.clone(), name.to_string());
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            hold::wait(&hold::OTHER);
+            let near = near_from(here.as_deref(), open, Some(&project));
+            // 60: Search Everywhere's part (15 and the files on top) is a prefix of it
+            let _ = tx.send(rank_files(&q, &mut survivors(&other, &letters, &q), 60, false, &root, &near));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        s.other_rx = Some((name.to_string(), self.nav, rx));
+        true
+    }
+
+    /// The worker's ranking of the files of other kinds: the list again with it, the same hit
+    /// selected. Dropped once the user moved on (`nav`) or the query changed.
+    fn poll_other(&self, s: &mut Search) {
+        let Some((q, nav, rx)) = &s.other_rx else {
+            return;
+        };
+        let Ok(hits) = rx.try_recv() else {
+            return;
+        };
+        let fresh = *nav == self.nav && *q == index::goto_name(&s.query, None);
+        s.other = fresh.then(|| (q.clone(), hits));
+        s.other_rx = None;
+        if fresh {
+            let picked = s.hits.get(s.selected).map(|h| (h.path.clone(), h.offset));
+            self.refresh(s);
+            if let Some(i) = picked.and_then(|p| s.hits.iter().position(|h| (&h.path, h.offset) == (&p.0, p.1))) {
+                s.selected = i;
+            }
+        }
     }
 
     fn search_window(&mut self, ctx: &egui::Context) {
@@ -3225,6 +3466,19 @@ impl App {
         if s.stale && !s.wide.toggle {
             self.refresh(&mut s);
         }
+        self.poll_other(&mut s);
+        // Enter waits for the files of other kinds still ranked: the first hit may be one
+        let enter = match (enter || s.enter_wait, s.other_rx.is_some()) {
+            (true, true) => {
+                s.enter_wait = true;
+                false
+            }
+            (e, false) => {
+                s.enter_wait = false;
+                e
+            }
+            (false, true) => false,
+        };
         if enter {
             if s.kind == SearchKind::GotoLine {
                 if let Some(t) = self.tabs.get(self.active)
@@ -3361,6 +3615,11 @@ impl App {
     /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
     /// the query no longer holds the text that found nothing.
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
+        self.goto_hits_with(kind, q, wide, &OtherPart::Now)
+    }
+
+    /// [`App::goto_hits`] with the files of other kinds as `other` says.
+    fn goto_hits_with(&self, kind: SearchKind, q: &str, wide: &mut Wide, other: &OtherPart) -> Vec<Hit> {
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
         if libs {
             wide.text(kind, q);
@@ -3376,7 +3635,7 @@ impl App {
         };
         // Recent files stay above the results and do not prevent an automatic library search.
         let mut top = Vec::new();
-        let mut hits = self.search_hits(kind, q, lib, &mut top);
+        let mut hits = self.search_hits(kind, q, lib, &mut top, other);
         if !libs {
             return hits;
         }
@@ -3388,7 +3647,9 @@ impl App {
             }
             _ => q,
         };
-        if hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() {
+        // (not while the files of other kinds are still ranked: they may be the hits)
+        let waiting = matches!(other, OtherPart::Wait);
+        if hits.is_empty() && !wide.on && !wide.by_hand && !pattern.is_empty() && !waiting {
             wide.set(kind, true);
             wide.not_found = Some(pattern.to_string());
             // the project part is empty: the wide list is the library part alone
@@ -3405,45 +3666,7 @@ impl App {
     /// [`index::near`] with the active tab as Android Studio's context (the file in the editor).
     fn near(&self) -> impl Fn(&Path) -> index::Near + '_ {
         let here = self.tabs.get(self.active).map(|t| t.path.as_path());
-        // a project file outside the included modules is the root module's, as in Android Studio
-        let module = |p: &Path| {
-            // a file in a library archive is no module's, even in the project
-            if libs_ui::is_lib_path(p) {
-                return None;
-            }
-            let x = self.project.as_ref()?;
-            let root = p.starts_with(&x.root).then_some(&*x.root);
-            x.module_of(p).map(|m| &*m.dir).or(root)
-        };
-        let open = |p: &Path| self.tabs.iter().any(|t| t.path == p);
-        // each module's build file, read once for this search, in lower case
-        let builds = std::cell::RefCell::new(HashMap::<PathBuf, String>::new());
-        let known = move |m: &Path, set: &str| {
-            if index::known_set(set, "") {
-                return true;
-            }
-            let mut b = builds.borrow_mut();
-            if !b.contains_key(m) {
-                // a regular file only: a pipe or a device could block the search
-                let file = |f| {
-                    let p = m.join(f);
-                    p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
-                };
-                let text = file("build.gradle.kts").or_else(|| file("build.gradle"));
-                b.insert(m.to_path_buf(), index::lower(&text.unwrap_or_default()));
-            }
-            index::known_set(set, &b[m])
-        };
-        // each path once a search: the sorts ask again for each compare
-        let seen = std::cell::RefCell::new(HashMap::<PathBuf, index::Near>::new());
-        move |p: &Path| {
-            if let Some(n) = seen.borrow().get(p) {
-                return *n;
-            }
-            let n = index::near(p, here, open, module, &known);
-            seen.borrow_mut().insert(p.to_path_buf(), n);
-            n
-        }
+        near_from(here, self.tabs.iter().map(|t| t.path.clone()).collect(), self.project.as_ref())
     }
 
     /// The library items of a Go to window, for its "include non-project items"; `types`: in
@@ -3461,30 +3684,12 @@ impl App {
 
     /// `lib`: with the library items (Android Studio's "include non-project items"), in Search
     /// Everywhere only the classes when `Some(true)`.
-    fn search_hits(&self, kind: SearchKind, q: &str, lib: Option<bool>, top: &mut Vec<Hit>) -> Vec<Hit> {
+    fn search_hits(&self, kind: SearchKind, q: &str, lib: Option<bool>, top: &mut Vec<Hit>, other: &OtherPart) -> Vec<Hit> {
         let root = self
             .project
             .as_ref()
             .map(|p| p.root.clone())
             .unwrap_or_default();
-        let file_hit = |p: &PathBuf| Hit {
-            name: p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            detail: p
-                .strip_prefix(&root)
-                .unwrap_or(p)
-                .parent()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default(),
-            path: p.clone(),
-            offset: 0,
-            score: 0,
-        };
-        fn file_name<'x>(p: &'x &PathBuf) -> &'x str {
-            p.file_name().and_then(|n| n.to_str()).unwrap_or("")
-        }
         let near = self.near();
         // the project part and the library part in one list, each in its own order (`rank`'s): of
         // an equal score by name, the nearer first (a project item and a library one by their
@@ -3518,89 +3723,19 @@ impl App {
             v.extend(project[i..].iter().chain(&lib[j..]).cloned());
             v
         };
-        let files = |q: &str,
-                     paths: &mut dyn Iterator<Item = &PathBuf>,
-                     limit,
-                     recent|
-         -> Vec<Hit> {
-            let ranked = match q.contains('/') {
-                // a folder in the query: matched on the path from the project root
-                true => {
-                    // from the root folder's name: `proj/app/x` and `app/x` both match
-                    let base = root.parent().unwrap_or(&root);
-                    let rel: Vec<_> = paths
-                        .map(|p| {
-                            let s = p.strip_prefix(base).unwrap_or(p).to_string_lossy();
-                            (s.replace(std::path::MAIN_SEPARATOR, "/"), p)
-                        })
-                        .collect();
-                    index::rank_paths(q, rel.iter().map(|(s, p)| (s.as_str(), *p)), limit)
-                        .unwrap_or_else(|| {
-                            index::rank_by(q, rel.iter().map(|x| x.1), file_name, limit)
-                        })
-                }
-                // Android Studio's order of equal names: by name without the extension, nearer,
-                // fewer folders, the path from the root (`GotoFileItemProvider`; its root is the
-                // outermost content root, `GotoFileModel.getTopLevelRoot`: the root module's)
-                false => {
-                    // Java's string order: by UTF-16 units (in ASCII the bytes' order)
-                    let utf16 = |a: &str, b: &str| match a.is_ascii() && b.is_ascii() {
-                        true => a.cmp(b),
-                        false => a.encode_utf16().cmp(b.encode_utf16()),
-                    };
-                    let stem = |a: &Path, b: &Path| {
-                        let a = a.file_stem().unwrap_or_default().to_string_lossy();
-                        let b = b.file_stem().unwrap_or_default().to_string_lossy();
-                        match a.is_ascii() && b.is_ascii() {
-                            true => index::ascii_lower(&a).cmp(index::ascii_lower(&b)),
-                            false => utf16(&a.to_lowercase(), &b.to_lowercase()),
-                        }
-                    };
-                    let depth = |p: &Path| p.components().count().max(2);
-                    let tie = |a: &&PathBuf, b: &&PathBuf| {
-                        stem(a, b)
-                            .then_with(|| near(b).cmp(&near(a)))
-                            .then_with(|| {
-                                let ra = a.strip_prefix(&root).unwrap_or(a);
-                                let rb = b.strip_prefix(&root).unwrap_or(b);
-                                // the slashes of the parent with a `/` after it: a file at the
-                                // root has one, as one a folder down
-                                (depth(ra).cmp(&depth(rb)))
-                                    // the full name as a string (`a-b/x` before `a/x`)
-                                    .then_with(|| {
-                                        let (a, b) = (ra.to_string_lossy(), rb.to_string_lossy());
-                                        utf16(&a, &b)
-                                    })
-                            })
-                    };
-                    match recent {
-                        true => index::rank_by(q, paths, file_name, limit),
-                        false => index::rank_by_tie(q, paths, file_name, limit, tie),
-                    }
-                }
-            };
-            ranked
-                .into_iter()
-                .map(|(score, p)| Hit {
-                    score,
-                    ..file_hit(p)
-                })
-                .collect()
+        let files = |q: &str, paths: &mut dyn Iterator<Item = &PathBuf>, limit, recent| {
+            rank_files(q, paths, limit, recent, &root, &near)
         };
         // the project's files: the indexed ones first of an equal score, then the other kinds
         // (names only), so a code query's first items are as they were
         let listed = |q: &str, limit| -> Vec<Hit> {
             let mut a = files(q, &mut self.project.iter().flat_map(|p| p.files.iter()), limit, false).into_iter().peekable();
-            // an entry without a letter of the query cannot match it (a `!` asks for one missing)
-            let want = if q.contains('!') { 0 } else { crate::project::letters(q) };
-            let want = if want == u64::MAX { 0 } else { want };
-            let path = q.contains('/');
-            let other = &mut self.project.iter().flat_map(|p| {
-                p.other.iter().zip(&p.other_letters).filter_map(move |(f, &(name, full))| {
-                    ((if path { full } else { name }) & want == want).then_some(f)
-                })
-            });
-            let mut b = files(q, other, limit, false).into_iter().peekable();
+            let b = match other {
+                OtherPart::Ready(for_q, hits) if *for_q == q => hits.to_vec(),
+                OtherPart::Wait => Vec::new(),
+                _ => files(q, &mut self.project.iter().flat_map(|p| survivors(&p.other, &p.other_letters, q)), limit, false),
+            };
+            let mut b = b.into_iter().peekable();
             let mut v = Vec::new();
             while v.len() < limit {
                 let next = match (a.peek(), b.peek()) {

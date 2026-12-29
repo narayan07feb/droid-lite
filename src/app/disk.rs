@@ -328,12 +328,13 @@ impl App {
         if let Some(project) = self.project.as_mut()
             && !(other_adds.is_empty() && other_dels.is_empty())
         {
+            let other = std::sync::Arc::make_mut(&mut project.other);
             if !other_dels.is_empty() {
-                project.other.retain(|f| !f.ancestors().any(|a| other_dels.contains(a)));
+                other.retain(|f| !f.ancestors().any(|a| other_dels.contains(a)));
             }
-            project.other.extend(other_adds);
-            project.other.sort(); // two sorted runs: a merge
-            project.other.dedup();
+            other.extend(other_adds);
+            other.sort(); // two sorted runs: a merge
+            other.dedup();
             project.other_changed();
         }
         // the word index reads changed files again on its own thread; what is gone leaves it,
