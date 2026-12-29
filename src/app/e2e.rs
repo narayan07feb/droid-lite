@@ -7912,7 +7912,8 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
         a.prs.lists.contains_key(&crate::git::PrFilter::Mine)
     });
     click_check_out(&mut h, "#7 Fix login");
-    wait(&mut h, "gh runs", |_| pid_file.exists());
+    // the shell makes the file before `echo` writes the pid: wait for the number
+    wait(&mut h, "gh runs", |_| std::fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<i32>().is_ok()));
     assert!(h.state().checkout_busy());
     let wait_note = super::prs_ui::WAIT_CHECKOUT;
     // typing changes nothing: plain text, nor a bracket pair
@@ -8047,7 +8048,8 @@ fn e2e_a_running_check_out_locks_edits_and_commands_and_quit_stops_it() {
     });
     h.state_mut().prs.note = None;
     click_check_out(&mut h, "#7 Fix login");
-    wait(&mut h, "gh runs", |_| pid_file.exists());
+    // the shell makes the file before `echo` writes the pid: wait for the number
+    wait(&mut h, "gh runs", |_| std::fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<i32>().is_ok()));
     let pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
