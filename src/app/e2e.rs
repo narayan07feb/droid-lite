@@ -2394,15 +2394,6 @@ fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
     assert!(h.state().search.is_none(), "Enter on a row moved to: {}", st(h.state()));
     assert_eq!(tab(&h).path, picked, "the row moved to: {}", st(h.state()));
     gate.open();
-    // Enter on the first row waits for the answer, then opens the merged list's first hit
-    let gate = Gate::shut(&super::hold::OTHER);
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
-    type_text(&mut h, "u");
-    let first = sync(&h, "u")[0].clone();
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    assert!(h.state().search.is_some(), "Enter waits: {}", st(h.state()));
-    gate.open();
-    wait(&mut h, "the merged first hit opened", |a| a.search.is_none() && a.tabs.get(a.active).is_some_and(|t| t.path == first));
     // after the answer the list is the one ranked here; an older query's answer is dropped
     let gate = Gate::shut(&super::hold::OTHER);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
@@ -2444,57 +2435,6 @@ fn e_answer(h: &mut Harness<'static, App>) {
 }
 
 #[test]
-fn e2e_e_a_held_enter_opens_the_merged_first_hit() {
-    let f = e_cards("eheld");
-    let mut h = f.harness();
-    let (card, kt) = (f.path("card.png"), f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
-    let merged = e_sync(&h, "card");
-    assert_eq!(merged.first(), Some(&card), "{merged:?}");
-    assert!(merged.contains(&kt), "{merged:?}");
-    let gate = Gate::shut(&super::hold::OTHER);
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
-    type_text(&mut h, "card");
-    // the first row before the answer is the indexed file; after it, the file below the winner
-    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
-    assert_eq!(e_hits(&h).first(), Some(&kt), "{:?}", e_hits(&h));
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    assert!(h.state().search.is_some(), "Enter waits");
-    gate.open();
-    wait(&mut h, "the merged first hit opened", |a| {
-        a.search.is_none() && a.tabs.get(a.active).is_some_and(|t| t.path == card)
-    });
-}
-
-#[test]
-fn e2e_e_a_held_enter_is_dropped_when_the_query_or_the_row_changes() {
-    let f = e_cards("eheld2");
-    let mut h = f.harness();
-    let tabs = h.state().tabs.len();
-    let gate = Gate::shut(&super::hold::OTHER);
-    // typed on after a held Enter: the new list (also ranked on the worker) opens nothing by itself
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
-    type_text(&mut h, "card");
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    type_text(&mut h, ".png");
-    gate.open();
-    e_answer(&mut h);
-    assert!(h.state().search.is_some(), "typed on after a held Enter");
-    assert_eq!(h.state().tabs.len(), tabs);
-    key(&mut h, Modifiers::NONE, Key::Escape);
-    // a row moved to after a held Enter: nothing opens by itself
-    let gate = Gate::shut(&super::hold::OTHER);
-    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
-    type_text(&mut h, "card");
-    key(&mut h, Modifiers::NONE, Key::Enter);
-    key(&mut h, Modifiers::NONE, Key::ArrowDown);
-    assert!(h.state().search.is_some(), "moved after a held Enter");
-    gate.open();
-    e_answer(&mut h);
-    assert!(h.state().search.is_some(), "moved after a held Enter");
-    assert_eq!(h.state().tabs.len(), tabs);
-}
-
-#[test]
 fn e2e_e_a_ranking_of_an_older_list_is_not_shown() {
     let f = e_cards("estale");
     let mut h = f.harness();
@@ -2521,6 +2461,75 @@ fn e2e_e_a_ranking_of_an_older_list_is_not_shown() {
     key(&mut h, Modifiers::NONE, Key::Backspace);
     e_answer(&mut h);
     assert_eq!(e_hits(&h), e_sync(&h, "card"));
+}
+
+#[test]
+fn e2e_e_enter_while_the_ranking_runs_opens_the_highlighted_row() {
+    let f = e_cards("eenter");
+    let mut h = f.harness();
+    let kt = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert_eq!(e_hits(&h).first(), Some(&kt), "{:?}", e_hits(&h));
+    // the highlighted row opens at once, though `card.png` would rank first
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_none(), "Enter opens now");
+    assert_eq!(tab(&h).path, kt);
+    let tabs = h.state().tabs.len();
+    // the late answer changes nothing
+    gate.open();
+    settle(&mut h, 300);
+    assert!(h.state().search.is_none());
+    assert_eq!((h.state().tabs.len(), tab(&h).path.clone()), (tabs, kt));
+}
+
+#[test]
+fn e2e_e_enter_on_an_empty_list_while_the_ranking_runs_does_nothing() {
+    let f = e_cards("eempty");
+    let mut h = f.harness();
+    let tabs = h.state().tabs.len();
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    // only files of other kinds match: no row until the answer
+    type_text(&mut h, "zc_za");
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert!(e_hits(&h).is_empty(), "{:?}", e_hits(&h));
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_some(), "no row: nothing happens");
+    // the answer fills the list and opens nothing by itself
+    gate.open();
+    e_answer(&mut h);
+    assert!(!e_hits(&h).is_empty());
+    assert!(h.state().search.is_some());
+    assert_eq!(h.state().tabs.len(), tabs);
+}
+
+#[test]
+fn e2e_e_a_moved_to_row_comes_back_when_a_new_ranking_has_it() {
+    let f = e_cards("ekeep");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    e_answer(&mut h);
+    // a file of another kind below the indexed files
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    let picked = e_hits(&h)[2].clone();
+    assert!(!crate::project::indexed_kind(&picked), "{picked:?}");
+    // another file renamed while the new ranking is held: the interim list lacks the row
+    let gate = Gate::shut(&super::hold::OTHER);
+    let (old, new) = (f.path("art/zc_za_zr_zd_1199.png"), f.path("art/zc_za_zr_zd_1199b.png"));
+    std::fs::rename(&old, &new).unwrap();
+    wait(&mut h, "the rename listed", |a| listed_in(a, &new));
+    steps(&mut h, 3);
+    assert!(!e_hits(&h).contains(&picked), "interim list: {:?}", e_hits(&h));
+    gate.open();
+    e_answer(&mut h);
+    let s = h.state().search.as_ref().unwrap();
+    assert_eq!(s.hits[s.selected].path, picked);
 }
 
 /// Whether the open project lists `p` among its files of other kinds.
