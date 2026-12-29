@@ -14343,7 +14343,8 @@ fn e2e_code_room_esc_after_the_last_tab_closed_with_completion_open() {
     let f = Fixture::new("code-esc-empty");
     let mut h = f.harness();
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
-    place_cursor(&mut h, "Column(modifier", 9);
+    place_cursor(&mut h, "user: User", "user: Use".len());
+    // `Use` has an index entry (User); `mo` in `Column(mo` had none in this fixture: no list
     key(&mut h, Modifiers::CTRL, Key::Space);
     wait(&mut h, "completion", |a| a.completion.is_some());
     key(&mut h, Modifiers::COMMAND, Key::W);
