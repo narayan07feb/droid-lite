@@ -6035,8 +6035,8 @@ fn e2e_action_palette_focus_mode_panel_toggles_and_build_toasts() {
     });
     assert!(h.state().toasts.is_empty());
 
-    // the status bar's panel buttons toggle too
-    h.get_by_label(ic::CUBE).click();
+    // the editor head's pane buttons toggle too (they left the status bar)
+    h.get_by_label("Preview").click();
     steps(&mut h, 2);
     assert!(h.state().show_right);
 }
