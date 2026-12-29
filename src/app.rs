@@ -1106,6 +1106,8 @@ pub struct App {
     drawer_before_review: Option<bool>,
     /// A widget other than the editor had the keyboard focus when the last frame ended.
     field_focus: bool,
+    /// The editor's focus id at the end of the last frame: a tab closed since still counts as the editor.
+    editor_seen: Option<egui::Id>,
     focus: bool,
     toasts: Vec<toasts::Toast>,
     toast_seq: u64,
@@ -1263,6 +1265,7 @@ impl App {
             right_newest: false,
             drawer_before_review: None,
             field_focus: false,
+            editor_seen: None,
             focus: false,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -3313,8 +3316,16 @@ impl App {
             }
         }
         self.panes_seen = (self.show_project, self.show_right);
+        // Review's saved drawer is only good while the drawer shows the pull requests: closed by
+        // a drag, focus mode or another panel's key, Code must not open it again
+        if !(self.show_project && self.prs.shown) {
+            self.drawer_before_review = None;
+        }
         let editor = self.tabs.get(self.active).map(|t| egui::Id::unique(("editor", &t.path)));
-        self.field_focus = ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != editor);
+        self.field_focus = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|f| Some(f) != editor && Some(f) != self.editor_seen);
+        self.editor_seen = editor;
     }
 
     /// Something on screen that answers Esc itself (or must keep it): then Esc closes no pane.
