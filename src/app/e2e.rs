@@ -14154,3 +14154,172 @@ fn e2e_c2_kotlin_lsp_answers_beside_a_library_read() {
     gate.open();
     wait(&mut h, "Card.kt", |a| a.tabs[a.active].path.to_string_lossy().ends_with("!/demo/zed/Card.kt"));
 }
+
+/// Code room (redesign PR 3a): only the editor at start; Files, Preview and Structure in its head.
+#[test]
+fn e2e_code_room_panels_open_on_demand() {
+    let f = Fixture::new("code-room");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    steps(&mut h, 2);
+    let a = h.state();
+    assert!(!a.show_project && !a.show_right && !a.show_bottom, "only the editor at start");
+    // Files opens the tree beside the editor, a second click closes it
+    let files = format!("{}  Files", ic::FOLDER_SIMPLE);
+    h.get_by_label(&files).click();
+    steps(&mut h, 2);
+    assert!(h.state().show_project && !h.state().prs.shown);
+    h.get_by_label(&format!("{}  Project", ic::TREE_STRUCTURE));
+    h.get_by_label(&files).click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project);
+    // Files on the pull request list shows the tree, it does not close the drawer
+    h.state_mut().show_project = true;
+    h.state_mut().prs.shown = true;
+    steps(&mut h, 2);
+    h.get_by_label(&files).click();
+    steps(&mut h, 2);
+    assert!(h.state().show_project && !h.state().prs.shown);
+    h.get_by_label(&files).click();
+    steps(&mut h, 2);
+    // Preview opens the right pane on its Compose tab, a second click closes it
+    h.get_by_label("Preview").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_right && h.state().right == Right::Compose);
+    // on Current changes, Preview switches the tab and keeps the pane
+    h.state_mut().right = Right::Changes;
+    steps(&mut h, 2);
+    h.get_by_label("Preview").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_right && h.state().right == Right::Compose);
+    h.get_by_label("Preview").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_right);
+    // Structure opens the same file outline as the Structure shortcut
+    h.get_by_label("Structure").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().search.as_ref().map(|s| s.kind), Some(SearchKind::Structure));
+}
+
+/// Esc closes the newest pane, only when nothing else takes it; the edit, caret and undo stay and
+/// typing goes on in the editor.
+#[test]
+fn e2e_code_room_esc_closes_newest_pane_and_keeps_the_edit() {
+    let f = Fixture::new("code-esc");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    place_cursor(&mut h, "fun UserCard", 0);
+    let before = tab(&h).text.clone();
+    type_text(&mut h, "x");
+    assert!(tab(&h).dirty());
+    let edited = tab(&h).text.clone();
+    let caret = tab(&h).cursor;
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    h.state_mut().run(Action::ToggleRight, &ctx);
+    steps(&mut h, 2);
+    assert!(h.state().show_project && h.state().show_right);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().show_project && !h.state().show_right, "the newest pane first");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().show_project);
+    assert_eq!(tab(&h).text, edited);
+    assert_eq!(tab(&h).cursor, caret);
+    assert!(tab(&h).dirty());
+    // the editor has the focus again: typing goes on at the caret, and undo still has the edit
+    type_text(&mut h, "y");
+    assert!(tab(&h).text.contains("xyfun UserCard"), "typing after Esc goes to the editor");
+    let with_y = tab(&h).text.clone();
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_ne!(tab(&h).text, with_y, "undo works after Esc");
+    assert!(tab(&h).text == edited || tab(&h).text == before);
+
+    // an open search window takes Esc: the drawer stays
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    h.state_mut().search = Some(Search::new(SearchKind::Class));
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().search.is_none() && h.state().show_project);
+    // a waiting Go to declaration takes Esc too (it drops the late answer): the drawer stays
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let path = tab(&h).path.clone();
+    let nav = h.state().nav;
+    h.state_mut().goto_pending = Some((nav, path, 0, 0, false, rx));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().show_project, "Esc dropped the waiting jump only");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().show_project);
+    // the Review room's pull request list is a room, not a drawer: Esc keeps it
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().show_project && h.state().prs.shown);
+}
+
+/// Review opens the drawer with the pull requests; back in Code the drawer is as the user had it.
+#[test]
+fn e2e_code_room_review_gives_the_drawer_back() {
+    let f = Fixture::new("code-review");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    steps(&mut h, 2);
+    assert!(!h.state().show_project);
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_project && h.state().prs.shown);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project && !h.state().prs.shown, "closed before Review, closed after");
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_project && !h.state().prs.shown, "open before Review, open after");
+}
+
+/// The status line lost its three panel buttons; each of their jobs has a mouse and a key way.
+#[test]
+fn e2e_code_room_status_bar_jobs_by_mouse_and_key() {
+    let f = Fixture::new("code-status");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    steps(&mut h, 2);
+    for gone in [ic::TREE_STRUCTURE, ic::TERMINAL, ic::CUBE] {
+        assert!(h.query_by_label(gone).is_none(), "status bar button {gone} is still there");
+    }
+    assert!(Action::ToggleProject.label().contains("Files"));
+    assert!(Action::ToggleRight.label().contains("Preview"));
+    // the problem count opens the Problems list
+    wait(&mut h, "a problem", |a| a.problem_count() > 0);
+    steps(&mut h, 2);
+    let n = h.state().problem_count();
+    let label = format!("{}  {n} problem{}", ic::WARNING, if n == 1 { "" } else { "s" });
+    h.get_by_label(&label).click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Problems);
+    // the bottom panel by key, and closed by mouse with the Code room
+    key(&mut h, Modifiers::COMMAND, Key::Num4);
+    assert!(!h.state().show_bottom);
+    key(&mut h, Modifiers::COMMAND, Key::Num4);
+    assert!(h.state().show_bottom);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_bottom);
+    // Files and Preview by key
+    key(&mut h, Modifiers::COMMAND, Key::Num1);
+    assert!(h.state().show_project);
+    key(&mut h, Modifiers::COMMAND, Key::Num9);
+    assert!(h.state().show_right && h.state().right == Right::Compose);
+    // Locate file opens the drawer on the tree
+    key(&mut h, Modifiers::COMMAND, Key::Num1);
+    assert!(!h.state().show_project);
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::LocateFile, &ctx);
+    steps(&mut h, 2);
+    assert!(h.state().show_project && !h.state().prs.shown);
+}
