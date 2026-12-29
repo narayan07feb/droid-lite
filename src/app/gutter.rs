@@ -927,6 +927,8 @@ pub(super) fn line_problems(text: &str, probs: &[(usize, u8, &str)]) -> Vec<(usi
 /// at the editor's right edge, over a strip of editor ground, never left of its badge or the text's
 /// start; a message still too wide is cut with "…" and keeps its "+n". Records each painted
 /// message's right edge in `rights`.
+// not inlined into `fn editor`: that made the whole-file layout ~12 ms slower (s346)
+#[inline(never)]
 pub(super) fn paint_line_problems(
     ui: &mut Ui,
     probs: &[(usize, u8, String)],

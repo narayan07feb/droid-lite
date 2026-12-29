@@ -106,6 +106,36 @@ struct Tab {
     analysed: u64,
 }
 
+/// Lists each line's problem message when the problems or the analysis change.
+// own fn, not inlined: inlined into `fn editor` it made the whole-file layout ~12 ms slower (s346)
+#[inline(never)]
+fn list_line_problems(tab: &mut Tab, build: &[(usize, u8, String)]) {
+    // the same problems as the Problems list and the count, one message per line; LSP severity
+    // 1 error, 2 warning, 3 information, 4 hint
+    let probs = || {
+        tab.lints
+            .iter()
+            .map(|l| (l.offset, if l.severity == Severity::Warning { 1_u8 } else { 2 }, &*l.message))
+            .chain(build.iter().chain(&tab.diagnostics).map(|(o, s, m)| {
+                (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
+            }))
+    };
+    // keyed on the problems and the last analysis, not on each keystroke: while typing their
+    // offsets wait for the next analysis (as the underline does); a new analysis lists them
+    // again, so a new line above a problem that kept its offset moves the message too
+    let pkey = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        probs().for_each(|p| p.hash(&mut h));
+        tab.analysed.hash(&mut h);
+        h.finish()
+    };
+    if tab.line_problems.0 != pkey {
+        let list: Vec<(usize, u8, &str)> = probs().collect();
+        tab.line_problems = (pkey, gutter::line_problems(&tab.text, &list));
+    }
+}
+
 /// A file's name for the status bar.
 fn short_name(p: &Path) -> String {
     p.file_name()
@@ -4679,30 +4709,7 @@ impl App {
                 if *s == 1 { error() } else { warn() },
             )
         }));
-        // the same problems as the Problems list and the count, one message per line; LSP severity
-        // 1 error, 2 warning, 3 information, 4 hint
-        let probs = || {
-            tab.lints
-                .iter()
-                .map(|l| (l.offset, if l.severity == Severity::Warning { 1_u8 } else { 2 }, &*l.message))
-                .chain(build.iter().chain(&tab.diagnostics).map(|(o, s, m)| {
-                    (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
-                }))
-        };
-        // keyed on the problems and the last analysis, not on each keystroke: while typing their
-        // offsets wait for the next analysis (as the underline does); a new analysis lists them
-        // again, so a new line above a problem that kept its offset moves the message too
-        let pkey = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            probs().for_each(|p| p.hash(&mut h));
-            tab.analysed.hash(&mut h);
-            h.finish()
-        };
-        if tab.line_problems.0 != pkey {
-            let list: Vec<(usize, u8, &str)> = probs().collect();
-            tab.line_problems = (pkey, gutter::line_problems(&tab.text, &list));
-        }
+        list_line_problems(tab, &build);
         // background highlights: find matches and the bracket pair at the cursor
         let mut bg: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
         if let Some(bar) = &self.find {
