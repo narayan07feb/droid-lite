@@ -2385,15 +2385,22 @@ fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
     // the frame ran: the indexed files now, the ranking still held
     assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
     assert!(paths(&h).iter().all(|p| crate::project::indexed_kind(p)) && !paths(&h).is_empty(), "{:?}", paths(&h));
+    // a row the user moved to opens now, without the answer (it may push that row out)
     key(&mut h, Modifiers::NONE, Key::ArrowDown);
     let picked = paths(&h)[1].clone();
-    // Enter waits for the answer
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_none(), "Enter on a row moved to: {}", st(h.state()));
+    assert_eq!(tab(&h).path, picked, "the row moved to: {}", st(h.state()));
+    gate.open();
+    // Enter on the first row waits for the answer, then opens the merged list's first hit
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "u");
+    let first = sync(&h, "u")[0].clone();
     key(&mut h, Modifiers::NONE, Key::Enter);
     assert!(h.state().search.is_some(), "Enter waits: {}", st(h.state()));
     gate.open();
-    wait(&mut h, "the chosen file opened", |a| a.search.is_none());
-    assert!(!h.state().tabs.is_empty(), "{}", st(h.state()));
-    assert_eq!(tab(&h).path, picked, "the hit selected before the answer: {}", st(h.state()));
+    wait(&mut h, "the merged first hit opened", |a| a.search.is_none() && a.tabs.get(a.active).is_some_and(|t| t.path == first));
     // after the answer the list is the one ranked here; an older query's answer is dropped
     let gate = Gate::shut(&super::hold::OTHER);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);

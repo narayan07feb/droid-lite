@@ -3467,8 +3467,9 @@ impl App {
             self.refresh(&mut s);
         }
         self.poll_other(&mut s);
-        // Enter waits for the files of other kinds still ranked: the first hit may be one
-        let enter = match (enter || s.enter_wait, s.other_rx.is_some()) {
+        // Enter on the first row waits for the files of other kinds still ranked: the first hit may
+        // be one; a row the user moved to opens now (the answer may push it out of the list)
+        let enter = match (enter || s.enter_wait, s.other_rx.is_some() && s.selected == 0) {
             (true, true) => {
                 s.enter_wait = true;
                 false
