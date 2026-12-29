@@ -14281,7 +14281,13 @@ fn e2e_code_room_esc_closes_newest_pane_and_keeps_the_edit() {
     let with_y = tab(&h).text.clone();
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_ne!(tab(&h).text, with_y, "undo works after Esc");
-    assert!(tab(&h).text == edited || tab(&h).text == before);
+    // the edit made before Esc is still in the undo history: undo reaches the text before it
+    for _ in 0..3 {
+        if tab(&h).text != before {
+            key(&mut h, Modifiers::COMMAND, Key::Z);
+        }
+    }
+    assert_eq!(tab(&h).text, before, "undo history from before Esc is kept");
 
     // an open search window takes Esc: the drawer stays
     h.state_mut().run(Action::ToggleProject, &ctx);
@@ -14304,6 +14310,50 @@ fn e2e_code_room_esc_closes_newest_pane_and_keeps_the_edit() {
     steps(&mut h, 2);
     key(&mut h, Modifiers::NONE, Key::Escape);
     assert!(h.state().show_project && h.state().prs.shown);
+
+    // the other order: Preview first, then Files: Esc closes Files first
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project && !h.state().show_right);
+    h.state_mut().run(Action::ToggleRight, &ctx);
+    steps(&mut h, 2);
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().show_project && h.state().show_right, "Files was opened last");
+    // Esc in the Files filter only leaves the filter: both panes stay
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    let input = h
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .map(|n| n.rect())
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("filter field");
+    click_at(&mut h, input.center(), egui::PointerButton::Primary);
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().show_project && h.state().show_right, "Esc left the filter only");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().show_project && h.state().show_right);
+}
+
+/// Completion open in the last tab, then the tab closes: Esc still closes a pane afterwards.
+#[test]
+fn e2e_code_room_esc_after_the_last_tab_closed_with_completion_open() {
+    let f = Fixture::new("code-esc-empty");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    place_cursor(&mut h, "Column(modifier", 9);
+    key(&mut h, Modifiers::CTRL, Key::Space);
+    wait(&mut h, "completion", |a| a.completion.is_some());
+    key(&mut h, Modifiers::COMMAND, Key::W);
+    assert!(h.state().tabs.is_empty());
+    let ctx = h.ctx.clone();
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    assert!(h.state().show_project);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().show_project, "a closed tab's completion does not keep Esc");
 }
 
 /// Review opens the drawer with the pull requests; back in Code the drawer is as the user had it.
@@ -14328,6 +14378,39 @@ fn e2e_code_room_review_gives_the_drawer_back() {
     h.get_by_label("Code").click();
     steps(&mut h, 2);
     assert!(h.state().show_project && !h.state().prs.shown, "open before Review, open after");
+    h.state_mut().run(Action::ToggleProject, &ctx);
+    steps(&mut h, 2);
+    assert!(!h.state().show_project);
+    // a click on the pull request tab that is already picked is no choice: Code gives it back
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.get_by_label(&format!("{}  Pull requests", ic::GIT_PULL_REQUEST)).click();
+    steps(&mut h, 2);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project, "a click on the picked tab changed nothing");
+    // Review, another room, then Code: still the drawer from before Review
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.get_by_label("Build").click();
+    steps(&mut h, 2);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_project);
+    // Files (⌘1) after focus mode from Review shows the tree, not the pull requests
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.state_mut().focus = true;
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::COMMAND, Key::Num1);
+    assert!(!h.state().focus && h.state().show_project && !h.state().prs.shown);
+    // Review dragged closed, then ⌘1: the tree too
+    h.get_by_label("Review").click();
+    steps(&mut h, 2);
+    h.state_mut().show_project = false;
+    steps(&mut h, 2);
+    key(&mut h, Modifiers::COMMAND, Key::Num1);
+    assert!(h.state().show_project && !h.state().prs.shown);
 }
 
 /// The status line lost its three panel buttons; each of their jobs has a mouse and a key way.
