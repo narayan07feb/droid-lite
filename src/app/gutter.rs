@@ -1019,7 +1019,7 @@ mod tests {
         };
         let long = format!("{}  +2", "word ".repeat(300));
         let (mut badge, mut right) = (0.0, 0.0);
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             let galley = ui.painter().layout_no_wrap(
                 "fun a() {}\nval b = 1\n".into(),
                 FontId::monospace(13.0),
@@ -1035,6 +1035,7 @@ mod tests {
             paint_line_problems(ui, &probs, &galley, pos, top, &mut rights);
             assert!(rights[&1] <= right + 0.5, "the message ends before the scroll bar");
         });
+        out.textures_delta.clear(); // no renderer here to take the font texture
         let texts: Vec<(String, Rect, bool)> = out
             .shapes
             .iter()
