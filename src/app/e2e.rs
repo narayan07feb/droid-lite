@@ -2532,6 +2532,83 @@ fn e2e_e_a_moved_to_row_comes_back_when_a_new_ranking_has_it() {
     assert_eq!(s.hits[s.selected].path, picked);
 }
 
+#[test]
+fn e2e_e_enter_with_an_answer_already_queued_opens_the_highlighted_row() {
+    let f = e_cards("equeued");
+    let mut h = f.harness();
+    let kt = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    assert_eq!(e_hits(&h).first(), Some(&kt), "{:?}", e_hits(&h));
+    assert_eq!(e_sync(&h, "card").first(), Some(&f.path("card.png")), "the answer puts card.png first");
+    // the answer waits in the channel, no frame has taken it
+    let (k, rx) = h.state_mut().search.as_mut().unwrap().other_rx.take().unwrap();
+    gate.open();
+    let hits = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(hits).unwrap();
+    h.state_mut().search.as_mut().unwrap().other_rx = Some((k, rx));
+    // Enter and the queued answer in one frame: the row highlighted before the answer opens
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_none(), "Enter opens");
+    assert_eq!(tab(&h).path, kt);
+}
+
+/// Go to File on `card` with its answer, a file of another kind moved to, then a rename whose
+/// new ranking is held: the interim list lacks the row and remembers it. The row and the gate.
+fn e_kept(h: &mut Harness<'static, App>, f: &Fixture) -> (PathBuf, Gate) {
+    watcher_live(h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(h, "card");
+    e_answer(h);
+    key(h, Modifiers::NONE, Key::ArrowDown);
+    key(h, Modifiers::NONE, Key::ArrowDown);
+    let picked = e_hits(h)[2].clone();
+    assert!(!crate::project::indexed_kind(&picked), "{picked:?}");
+    let gate = Gate::shut(&super::hold::OTHER);
+    let (old, new) = (f.path("art/zc_za_zr_zd_1199.png"), f.path("art/zc_za_zr_zd_1199b.png"));
+    std::fs::rename(&old, &new).unwrap();
+    wait(h, "the rename listed", |a| listed_in(a, &new));
+    steps(h, 3);
+    let s = h.state().search.as_ref().unwrap();
+    assert!(!e_hits(h).contains(&picked), "interim list: {:?}", e_hits(h));
+    assert_eq!((s.keep.as_ref().map(|k| &k.0), s.selected), (Some(&picked), 0));
+    (picked, gate)
+}
+
+/// After the answer: `picked` is listed below the top, and the top row is highlighted.
+fn e_let_go(h: &mut Harness<'static, App>, picked: &Path) {
+    e_answer(h);
+    let s = h.state().search.as_ref().unwrap();
+    assert!(e_hits(h).iter().position(|p| p == picked).is_some_and(|i| i > 0), "{:?}", e_hits(h));
+    assert_eq!((s.selected, s.keep.is_none()), (0, true), "the moved-to row is let go");
+}
+
+#[test]
+fn e2e_e_up_or_down_lets_go_of_the_moved_to_row() {
+    let f = e_cards("eletgo1");
+    let mut h = f.harness();
+    let (picked, gate) = e_kept(&mut h, &f);
+    // the user moves on (and back to the top row): the answer does not take them to the old row
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    key(&mut h, Modifiers::NONE, Key::ArrowUp);
+    gate.open();
+    e_let_go(&mut h, &picked);
+}
+
+#[test]
+fn e2e_e_typing_lets_go_of_the_moved_to_row() {
+    let f = e_cards("eletgo2");
+    let mut h = f.harness();
+    let (picked, gate) = e_kept(&mut h, &f);
+    // a key and its undo: the same query, a new list, no old row
+    type_text(&mut h, "x");
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    gate.open();
+    e_let_go(&mut h, &picked);
+}
+
 /// Whether the open project lists `p` among its files of other kinds.
 fn listed_in(a: &App, p: &Path) -> bool {
     a.project.as_ref().is_some_and(|x| x.other.binary_search(&p.to_path_buf()).is_ok())

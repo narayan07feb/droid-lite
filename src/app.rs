@@ -253,8 +253,8 @@ const OTHER_SYNC: usize = 1000;
 const OTHER_LIMIT: usize = if 15 + MAX_RECENT > 60 { 15 + MAX_RECENT } else { 60 };
 
 /// What a ranking of Go to File's files of other kinds depends on: the name query, the list
-/// ([`Project::other_gen`]), the tabs (nearness) and `nav`. The worker's answer, its kept copy and
-/// a held Enter each belong to one key; another key makes them stale.
+/// ([`Project::other_gen`]), the tabs (nearness) and `nav`. The worker's answer and its kept copy
+/// each belong to one key; another key makes them stale.
 #[derive(Clone, PartialEq, Debug)]
 struct OtherKey {
     name: String,
@@ -3660,16 +3660,16 @@ impl App {
         });
     }
 
-    /// The hits of a Go to window with its "include non-project items" state, as Android Studio's
-    /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
-    /// the query no longer holds the text that found nothing.
     /// The tests' and the measures' Go to: the files of other kinds always ranked here.
     #[cfg(test)]
     fn goto_hits(&self, kind: SearchKind, q: &str, wide: &mut Wide) -> Vec<Hit> {
         self.goto_hits_with(kind, q, wide, &OtherPart::Now)
     }
 
-    /// [`App::goto_hits`] with the files of other kinds as `other` says.
+    /// The hits of a Go to window with its "include non-project items" state, as Android Studio's
+    /// `SearchEverywhereUI`: on by itself when the project has no hit for the query, off again once
+    /// the query no longer holds the text that found nothing. The files of other kinds come as
+    /// `other` says.
     fn goto_hits_with(&self, kind: SearchKind, q: &str, wide: &mut Wide, other: &OtherPart) -> Vec<Hit> {
         let libs = matches!(kind, SearchKind::Class | SearchKind::Symbol | SearchKind::Everywhere);
         if libs {
