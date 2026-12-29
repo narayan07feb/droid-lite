@@ -69,8 +69,8 @@ struct Tab {
     syms: Arc<FileSyms>,
     lints: Vec<Lint>,
     diagnostics: Vec<(usize, u8, String)>,
-    /// One message per problem line, painted at its end, and the key of the text and problems
-    /// it was made for: made again only when they change, never per frame.
+    /// One message per problem line, painted at its end, and the key of the problems it was made
+    /// for: made again only when they change (an analysis), never per frame or per keystroke.
     line_problems: (u64, Vec<(usize, u8, String)>),
     /// Laid-out text, reused until the text, the problem marks or the zoom change.
     cache: Option<EditorCache>,
@@ -4687,7 +4687,9 @@ impl App {
                     .map(|(o, s, m)| (*o, if *s == 1 { 0 } else { 1 }, &**m)),
             )
             .collect();
-        let pkey = probs.iter().fold(tab.rev ^ 0x7f4a_7c15, |h, (o, s, m)| {
+        // keyed on the problems only, not the text: typing does not list them again (their offsets
+        // wait for the next analysis anyway, as the underline does)
+        let pkey = probs.iter().fold(0x7f4a_7c15_u64, |h, (o, s, m)| {
             h.rotate_left(9) ^ (*o as u64) ^ (u64::from(*s) << 40) ^ ((m.len() as u64) << 48)
         });
         if tab.line_problems.0 != pkey {
