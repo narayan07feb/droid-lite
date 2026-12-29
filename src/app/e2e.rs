@@ -14455,3 +14455,32 @@ fn e2e_code_room_status_bar_jobs_by_mouse_and_key() {
     steps(&mut h, 2);
     assert!(h.state().show_project && !h.state().prs.shown);
 }
+
+/// With no problems there is no count button: the bottom panel comes back by mouse from a room,
+/// on that room's tab, after ⌘4 or the Code room closed it.
+#[test]
+fn e2e_code_room_bottom_panel_back_by_mouse_with_no_problems() {
+    let f = Fixture::new("code-no-problems");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    steps(&mut h, 10);
+    assert_eq!(h.state().problem_count(), 0);
+    assert!(h.query_by_label(&format!("{}  0 problems", ic::WARNING)).is_none());
+    h.get_by_label("Build").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Build);
+    key(&mut h, Modifiers::COMMAND, Key::Num4);
+    assert!(!h.state().show_bottom);
+    h.get_by_label("Build").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Build, "back by mouse after ⌘4");
+    h.get_by_label("Speed").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Performance);
+    h.get_by_label("Code").click();
+    steps(&mut h, 2);
+    assert!(!h.state().show_bottom);
+    h.get_by_label("Speed").click();
+    steps(&mut h, 2);
+    assert!(h.state().show_bottom && h.state().bottom == Bottom::Performance, "back by mouse after Code");
+}
