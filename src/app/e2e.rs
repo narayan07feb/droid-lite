@@ -14571,10 +14571,14 @@ fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
     steps(&mut h, 2);
     let shown = |h: &Harness<'static, App>| tab(h).line_problems.1.clone();
     // a leading space of `val count` (line 7) becomes a line break: same length, same offsets
+    let key = tab(&h).line_problems.0;
     let t = h.state_mut().tabs.last_mut().unwrap();
     let i = t.text.find("    val count").unwrap();
     t.text.replace_range(i..i + 1, "\n");
     t.mark_edited();
+    h.step();
+    assert!(tab(&h).dirty_since.is_some(), "not analysed yet");
+    assert_eq!(tab(&h).line_problems.0, key, "a keystroke that changes no problem lists none again");
     wait(&mut h, "analysed", |a| a.tabs[a.active].dirty_since.is_none() && a.tabs[a.active].lints.len() == 2);
     steps(&mut h, 2);
     let lines: Vec<usize> = shown(&h).iter().map(|p| p.0).collect();

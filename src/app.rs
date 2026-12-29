@@ -102,6 +102,8 @@ struct Tab {
     bracket: (u64, usize, Option<(usize, usize)>),
     /// Bumped on every text change; caches key on it.
     rev: u64,
+    /// `rev` at the last analysis: the line-end problems key on it, so a keystroke lists none again.
+    analysed: u64,
 }
 
 /// A file's name for the status bar.
@@ -351,6 +353,7 @@ impl Tab {
             git: Default::default(),
             diff: Default::default(),
             rev: new_rev(),
+            analysed: 0,
             annotations: None,
             select: None,
             caret: None,
@@ -369,6 +372,7 @@ impl Tab {
 
     fn reanalyse(&mut self) {
         self.rev = new_rev();
+        self.analysed = self.rev;
         self.syms = Arc::new(crate::kotlin::scan_file(&self.path, &self.text));
         self.lints = if is_code(&self.path) {
             compose::lint(&self.text, &self.syms)
@@ -4685,16 +4689,14 @@ impl App {
                     (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
                 }))
         };
-        // keyed on the problems, not on each keystroke: while typing their offsets wait for the next
-        // analysis (as the underline does); once the text is analysed its version joins the key, so
-        // a new line above a problem that kept its offset moves the message too
+        // keyed on the problems and the last analysis, not on each keystroke: while typing their
+        // offsets wait for the next analysis (as the underline does); a new analysis lists them
+        // again, so a new line above a problem that kept its offset moves the message too
         let pkey = {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
             probs().for_each(|p| p.hash(&mut h));
-            if tab.dirty_since.is_none() {
-                tab.rev.hash(&mut h);
-            }
+            tab.analysed.hash(&mut h);
             h.finish()
         };
         if tab.line_problems.0 != pkey {
