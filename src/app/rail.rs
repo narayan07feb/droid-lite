@@ -90,8 +90,15 @@ impl App {
                 self.show_bottom = false;
                 self.bottom = Bottom::Problems;
                 self.prs.shown = false;
+                // the drawer as it was before Review opened it
+                if let Some(was) = self.drawer_before_review.take() {
+                    self.show_project = was;
+                }
             }
             Room::Review => {
+                if self.drawer_before_review.is_none() && !(self.show_project && self.prs.shown) {
+                    self.drawer_before_review = Some(self.show_project);
+                }
                 self.show_bottom = false;
                 self.bottom = Bottom::Problems;
                 self.prs.shown = true;

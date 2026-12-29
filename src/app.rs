@@ -1098,6 +1098,16 @@ pub struct App {
     show_project: bool,
     show_right: bool,
     show_bottom: bool,
+    /// The drawer and the right pane as last frame: which one opened last, for Esc.
+    panes_seen: (bool, bool),
+    /// The right pane opened after the drawer: Esc closes it first.
+    right_newest: bool,
+    /// The drawer as it was before the Review room opened it; Code puts it back.
+    drawer_before_review: Option<bool>,
+    /// A widget other than the editor had the keyboard focus when the last frame ended.
+    field_focus: bool,
+    /// The editor's focus id at the end of the last frame: a tab closed since still counts as the editor.
+    editor_seen: Option<egui::Id>,
     focus: bool,
     toasts: Vec<toasts::Toast>,
     toast_seq: u64,
@@ -1247,9 +1257,15 @@ impl App {
             slow: None,
             perf: Default::default(),
             tests: Default::default(),
-            show_project: true,
-            show_right: true,
-            show_bottom: true,
+            // the Code room starts with only the editor (B2-1); nothing of this is saved between starts
+            show_project: false,
+            show_right: false,
+            show_bottom: false,
+            panes_seen: (false, false),
+            right_newest: false,
+            drawer_before_review: None,
+            field_focus: false,
+            editor_seen: None,
             focus: false,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -1274,6 +1290,7 @@ impl App {
         if std::env::var_os("DROID_LITE_BLAME").is_some() {
             app.git.show_column = true;
             app.right = Right::Changes;
+            app.show_right = true;
         }
         if let Ok(q) = std::env::var("DROID_LITE_SEARCH") {
             app.search = Some(Search {
@@ -3209,8 +3226,8 @@ impl App {
             Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
             Action::NewWindow => self.new_window(),
             Action::Palette => self.search = open(SearchKind::Actions),
-            Action::ToggleProject => self.toggle_panel(|a| &mut a.show_project),
-            Action::ToggleRight => self.toggle_panel(|a| &mut a.show_right),
+            Action::ToggleProject => self.toggle_files(),
+            Action::ToggleRight => self.toggle_preview(),
             Action::ToggleBottom => self.toggle_panel(|a| &mut a.show_bottom),
             Action::FocusMode => self.focus = !self.focus,
             Action::RunApp => {
@@ -3246,6 +3263,90 @@ impl App {
             let open = panel(self);
             *open = !*open;
         }
+    }
+
+    /// Files (⌘1): the drawer with the tree. On the pull request list it shows the tree instead.
+    fn toggle_files(&mut self) {
+        if self.show_project && !self.focus && !self.prs.shown {
+            self.show_project = false;
+            return;
+        }
+        if self.focus {
+            self.toggle_panel(|a| &mut a.show_project); // leaves focus mode with only the drawer
+        }
+        self.show_project = true;
+        self.prs.shown = false;
+        self.drawer_before_review = None;
+    }
+
+    /// Preview (⌘9): the right pane on its Compose tab. On Current changes it switches the tab.
+    fn toggle_preview(&mut self) {
+        if self.show_right && !self.focus && self.right != Right::Compose {
+            self.right = Right::Compose;
+        } else {
+            self.toggle_panel(|a| &mut a.show_right);
+            self.right = Right::Compose;
+        }
+    }
+
+    /// Esc nothing else used this frame closes the newest pane (the drawer only on the tree: the
+    /// pull request list is the Review room); the editor gets the focus back, its text stays.
+    /// `busy`: a window, popup or waiting jump that takes Esc was there when the frame began.
+    fn esc_closes_pane(&mut self, ctx: &egui::Context, busy: bool) {
+        let seen = (self.show_project, self.show_right);
+        if seen.1 && !self.panes_seen.1 {
+            self.right_newest = true;
+        } else if seen.0 && !self.panes_seen.0 {
+            self.right_newest = false;
+        }
+        let drawer = self.show_project && !self.prs.shown;
+        if !busy
+            && !self.panels_hidden()
+            && (drawer || self.show_right)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if self.show_right && (self.right_newest || !drawer) {
+                self.show_right = false;
+            } else {
+                self.show_project = false;
+            }
+            if let Some(t) = self.tabs.get(self.active) {
+                let id = egui::Id::unique(("editor", &t.path));
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        self.panes_seen = (self.show_project, self.show_right);
+        // Review's saved drawer is only good while the drawer shows the pull requests: closed by
+        // a drag, focus mode or another panel's key, Code must not open it again
+        if !(self.show_project && self.prs.shown) {
+            self.drawer_before_review = None;
+        }
+        let editor = self.tabs.get(self.active).map(|t| egui::Id::unique(("editor", &t.path)));
+        self.field_focus = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|f| Some(f) != editor && Some(f) != self.editor_seen);
+        self.editor_seen = editor;
+    }
+
+    /// Something on screen that answers Esc itself (or must keep it): then Esc closes no pane.
+    fn esc_busy(&self, ctx: &egui::Context) -> bool {
+        let (search, open) = self.dialogs();
+        // a text field other than the editor (the Files filter, a commit message) leaves its
+        // focus on Esc without taking the key; egui drops the focus before this frame runs, so
+        // the last frame's end tells
+        self.field_focus
+            || self.close_asked
+            || self.switch_to.is_some()
+            || self.capture.last.is_some()
+            || search.is_some()
+            || open.contains(&true)
+            || self.goto_pending.is_some()
+            || self.fix_popup.is_some()
+            || self.completion.is_some()
+            || self.translations.open
+            || self.deep_link.is_some()
+            || self.new_file_window.is_some()
+            || egui::Popup::is_any_open(ctx)
     }
 
     fn active_editor_readonly(&self) -> bool {
@@ -3943,22 +4044,16 @@ impl App {
     fn status_bar(&mut self, ui: &mut Ui) {
         let weak = theme::t().weak;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (action, icon, open) in [
-                (Action::ToggleProject, ic::TREE_STRUCTURE, self.show_project),
-                (Action::ToggleBottom, ic::TERMINAL, self.show_bottom),
-                (Action::ToggleRight, ic::CUBE, self.show_right),
-            ] {
-                let open = open && !self.focus && self.project.is_some();
-                // grey: an open panel only reads brighter (green is for Run, App and signals)
-                let text = RichText::new(icon).color(if open { theme::t().text } else { weak });
-                let tip = format!("{}  {}", action.label(), keymap::text(self.keymap, action));
-                if theme::button(ui, true, text).on_hover_text(tip).clicked() {
-                    self.run(action, &ui.ctx().clone());
+            // the panel buttons moved to the editor's head (Files, Preview); the bottom panel opens
+            // from the rooms, the problem count and ⌘4
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let n = self.problem_count();
+            if n > 0 && self.project.is_some() {
+                let text = format!("{}  {n} problem{}", ic::WARNING, if n == 1 { "" } else { "s" });
+                if theme::button(ui, true, RichText::new(text).color(weak)).on_hover_text("Open the Problems list").clicked() {
+                    self.open_bottom(Bottom::Problems);
                 }
             }
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
             if self.indexing.is_some() {
                 let p = self.open_progress.lock().unwrap_or_else(|e| e.into_inner());
                 let step = OPEN_STEPS.get(p.step).copied().unwrap_or("Done");
@@ -4059,6 +4154,11 @@ impl App {
             return;
         };
         if self.tree.iter().any(|n| n.contains(&f)) {
+            if !self.show_project || self.focus {
+                self.toggle_panel(|a| &mut a.show_project);
+            }
+            self.prs.shown = false;
+            self.drawer_before_review = None;
             self.locate = Some((f, 20));
         } else {
             self.status = format!("{} is not in this project's tree", f.display());
@@ -4073,8 +4173,9 @@ impl App {
                 (false, format!("{}  Project", ic::TREE_STRUCTURE)),
                 (true, format!("{}  Pull requests", ic::GIT_PULL_REQUEST)),
             ] {
-                if tabs.tab(ui, self.prs.shown == prs, label).clicked() {
+                if tabs.tab(ui, self.prs.shown == prs, label).clicked() && self.prs.shown != prs {
                     self.prs.shown = prs;
+                    self.drawer_before_review = None; // the user picked the other tab
                 }
             }
             tabs.finish(ui);
@@ -4359,6 +4460,11 @@ impl App {
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
             // in a short row the tabs keep the room; ⌘[ and ⌘] still go back and forward
             let nav = ui.available_width() >= 320.0;
+            let files = RichText::new(format!("{}  Files", ic::FOLDER_SIMPLE));
+            let files_tip = format!("Project files  {}", keymap::text(km, Action::ToggleProject));
+            if header_toggle(ui, self.show_project && !self.prs.shown, files).on_hover_text(files_tip).clicked() {
+                self.toggle_files();
+            }
             if nav && theme::button(ui, !self.history.is_empty(), ic::ARROW_LEFT)
                 .on_hover_text("Back  ⌘[")
                 .clicked()
@@ -4372,7 +4478,17 @@ impl App {
                 self.fwd();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tip = format!("File outline  {}", keymap::text(km, Action::Structure));
+                if header_toggle(ui, false, RichText::new("Structure")).on_hover_text(tip).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.run(Action::Structure, &ctx);
+                }
                 self.refactor_menu(ui);
+                let on = self.show_right && self.right == Right::Compose;
+                let tip = format!("Compose preview  {}", keymap::text(km, Action::ToggleRight));
+                if header_toggle(ui, on, RichText::new("Preview")).on_hover_text(tip).clicked() {
+                    self.toggle_preview();
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     egui::ScrollArea::horizontal()
                         .id_salt("tabs")
@@ -4417,6 +4533,7 @@ impl App {
             });
         });
         if self.tabs.is_empty() {
+            self.completion = None; // its tab is gone (closed while the list was open)
             ui.centered_and_justified(|ui| {
                 let km = self.keymap;
                 let line = [
@@ -6120,6 +6237,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let esc_busy = self.esc_busy(&ctx);
         let mut watch = Watchdog::start();
         watch.stage("background results", || self.poll(&ctx));
         self.poll_saves();
@@ -6334,6 +6452,7 @@ impl eframe::App for App {
             self.history_window(&ctx);
             self.toasts_ui(&ctx);
         });
+        self.esc_closes_pane(&ctx, esc_busy);
         self.frames += 1;
         let (total, stages, report) = watch.finish(self.frames);
         if self.frames > 3 {
@@ -6811,6 +6930,12 @@ fn file_icon(path: &Path) -> (&'static str, Color32) {
         Some("kts" | "gradle") => (ic::WRENCH, Color32::from_rgb(0x58, 0x9D, 0xF6)),
         _ => (ic::FILE, crate::theme::t().weak),
     }
+}
+
+/// A word in the editor's head that opens a pane: underlined in the text colour while open (B2-3).
+fn header_toggle(ui: &mut Ui, on: bool, text: RichText) -> egui::Response {
+    let text = if on { text.color(theme::t().text).underline() } else { text.color(theme::t().weak) };
+    ui.add(egui::Button::new(text).frame(false))
 }
 
 /// One editor tab: file icon, name (● when unsaved), close button, accent line when active.
