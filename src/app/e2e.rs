@@ -2117,6 +2117,587 @@ fn e2e_d_a_listed_file_replaced_by_a_folder_has_the_folder_indexed() {
     });
 }
 
+/// Go to File's hits for `q` (the dialog is closed again): their paths.
+fn e_goto_file(h: &mut Harness<'static, App>, q: &str) -> Vec<PathBuf> {
+    key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R); // Eclipse: Open Resource
+    type_text(h, q);
+    let v = h.state().search.as_ref().unwrap().hits.iter().map(|x| x.path.clone()).collect();
+    key(h, Modifiers::NONE, Key::Escape);
+    v
+}
+
+/// A fixture with files of kinds the project does not index, written before it opens.
+fn e_fixture(name: &str) -> Fixture {
+    let f = Fixture::new(name);
+    std::fs::write(f.root.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(f.path("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+    std::fs::create_dir_all(f.path("db")).unwrap();
+    std::fs::write(f.path("db/schema.sql"), "create table t (a int);\n").unwrap();
+    std::fs::write(f.path("trace.log"), "ignored\n").unwrap();
+    f
+}
+
+#[test]
+fn e2e_e_go_to_file_lists_every_kind_the_open_walk_finds() {
+    let f = e_fixture("eopen");
+    let mut h = f.harness();
+    assert_eq!(e_goto_file(&mut h, "run.sh"), [f.path("run.sh")]);
+    assert_eq!(e_goto_file(&mut h, "schema"), [f.path("db/schema.sql")]);
+    // `.gitignore` and hidden names count as at open
+    assert!(e_goto_file(&mut h, "trace.log").is_empty());
+    assert!(e_goto_file(&mut h, "gitignore").is_empty());
+}
+
+#[test]
+fn e2e_e_a_file_of_another_kind_made_later_is_listed_as_the_open_walk_lists_it() {
+    let f = e_fixture("elater");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    std::fs::write(f.path("deploy.yml"), "on: push\n").unwrap();
+    std::fs::write(f.path("later.log"), "ignored\n").unwrap();
+    // a folder of assets only, moved in
+    let out = f.root.with_file_name(format!("droid-lite-e2e-elater-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("pic.png"), [0x89u8, b'P', b'N', b'G', 0]).unwrap();
+    std::fs::rename(&out, f.path("art")).unwrap();
+    std::fs::remove_file(f.path("run.sh")).unwrap();
+    let listed = |a: &App, q: &str| -> Vec<PathBuf> {
+        a.goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    wait(&mut h, "the new names listed and the deleted one gone", |a| {
+        listed(a, "deploy.yml") == [f.path("deploy.yml")]
+            && listed(a, "pic") == [f.path("art/pic.png")]
+            && listed(a, "run.sh").is_empty()
+    });
+    settle(&mut h, 300);
+    assert_eq!(e_goto_file(&mut h, "deploy.yml"), [f.path("deploy.yml")]);
+    assert_eq!(e_goto_file(&mut h, "pic"), [f.path("art/pic.png")]);
+    assert!(e_goto_file(&mut h, "later.log").is_empty(), "`.gitignore` leaves it out, as at open");
+    assert!(e_goto_file(&mut h, "run.sh").is_empty());
+}
+
+#[test]
+fn e2e_e_an_indexed_file_ranks_before_another_kind_on_an_equal_match() {
+    let f = Fixture::new("erank");
+    // the same score for `deploy`; by Android Studio's order alone `demo/deploy.yml` (fewer
+    // folders, a shorter folder for `demo/`) would come first
+    std::fs::create_dir_all(f.path("demo")).unwrap();
+    std::fs::write(f.path("demo/deploy.yml"), "on: push\n").unwrap();
+    std::fs::write(f.path("app/src/main/java/com/demo/deploy.xml"), "<a/>\n").unwrap();
+    let mut h = f.harness();
+    let xml = f.path("app/src/main/java/com/demo/deploy.xml");
+    // the letter filter of the other kinds drops no match: case, humps, pieces, a path, `..`, a
+    // star, a negation
+    {
+        let a = h.state();
+        let p = a.project.as_ref().unwrap();
+        let near = a.near();
+        // past the ranker's 1000-character cut the filter reads no more than the ranker does
+        let long = format!("{}z", "*".repeat(1000));
+        for q in ["DEPLOY", "dpl", "loy dep", "dep loy", "demo/dpl", "x/../demo/dpl", "de*oy", "deploy.yml", "!kt", "d", &long] {
+            let all = super::rank_files(q, &mut p.other.iter(), 60, false, &p.root, &near);
+            let kept = super::rank_files(q, &mut super::survivors(&p.other, &p.other_letters, q), 60, false, &p.root, &near);
+            let names = |v: Vec<crate::index::Hit>| v.into_iter().map(|x| (x.path, x.score)).collect::<Vec<_>>();
+            assert_eq!(names(kept), names(all), "{q}");
+        }
+    }
+    assert!(e_goto_file(&mut h, "deploy").contains(&f.path("demo/deploy.yml")));
+    for q in ["deploy", "demo/deploy"] {
+        let v = e_goto_file(&mut h, q);
+        assert_eq!(v.iter().position(|p| *p == xml), Some(0), "{q}: {v:?}");
+        assert!(v.contains(&f.path("demo/deploy.yml")), "{q}: {v:?}");
+    }
+    // Search Everywhere's files part too
+    let v: Vec<PathBuf> = h.state().goto_hits(SearchKind::Everywhere, "deploy", &mut super::Wide::default())
+        .into_iter().map(|x| x.path).filter(|p| p.file_stem().is_some_and(|s| s == "deploy")).collect();
+    assert_eq!(v, [xml, f.path("demo/deploy.yml")]);
+}
+
+#[test]
+fn e2e_e_choosing_a_text_file_of_another_kind_opens_it() {
+    let f = e_fixture("etext");
+    let mut h = f.harness();
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "run.sh");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "run.sh opened", |a| a.tabs.get(a.active).is_some_and(|t| t.path == f.path("run.sh")));
+    assert_eq!(tab(&h).text, "#!/bin/sh\necho run\n");
+    assert!(!tab(&h).readonly, "a project file is not read-only");
+}
+
+#[test]
+fn e2e_e_choosing_a_binary_file_shows_one_line_and_opens_nothing() {
+    let f = e_fixture("ebin");
+    std::fs::write(f.path("blob.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+    std::fs::write(f.path("zeros.dat"), [0u8; 64]).unwrap();
+    let mut h = f.harness();
+    for (q, name) in [("blob.bin", "blob.bin"), ("zeros.dat", "zeros.dat")] {
+        let tabs = h.state().tabs.len();
+        key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+        type_text(&mut h, q);
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        wait(&mut h, "the line", |a| a.status.contains("is not text"));
+        assert!(h.state().status.contains(name), "{}", h.state().status);
+        assert_eq!(h.state().tabs.len(), tabs);
+        h.state_mut().status.clear();
+    }
+}
+
+#[test]
+fn e2e_e_choosing_a_very_large_file_reads_off_the_frame_and_opens_nothing() {
+    let f = e_fixture("ebig");
+    let big = f.path("dump.hprof");
+    std::fs::File::create(&big).unwrap().set_len(9 << 20).unwrap();
+    let mut h = f.harness();
+    let tabs = h.state().tabs.len();
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "dump.hprof");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    // the frame ran with the read held on its worker
+    assert!(h.state().lib_reading(), "read on a worker");
+    settle(&mut h, 100);
+    assert_eq!(h.state().tabs.len(), tabs);
+    gate.open();
+    wait(&mut h, "the line", |a| a.status.contains("too large"));
+    assert!(h.state().status.contains("dump.hprof"), "{}", h.state().status);
+    assert_eq!(h.state().tabs.len(), tabs);
+    // the same file from the window thread (Back, a tab reopened): the size is checked first
+    h.state_mut().open_file(&big, None);
+    assert!(h.state().status.contains("too large"));
+    assert_eq!(h.state().tabs.len(), tabs);
+}
+
+#[test]
+fn e2e_e_an_ignore_rule_or_a_folder_in_a_files_place_counts_later_as_at_open() {
+    let f = e_fixture("eignore");
+    std::fs::write(f.path("keep.cfg"), "a=1\n").unwrap();
+    std::fs::write(f.path("touched.cfg"), "a=1\n").unwrap();
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let listed = |a: &App, q: &str| -> Vec<PathBuf> {
+        a.goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    assert_eq!(listed(h.state(), "keep.cfg"), [f.path("keep.cfg")]);
+    // a rule added: the files it names leave, a touched one and one not touched; a rule taken
+    // away: `trace.log`, not touched, comes in
+    std::fs::write(f.root.join(".gitignore"), "*.cfg\n").unwrap();
+    std::fs::write(f.path("touched.cfg"), "a=2\n").unwrap();
+    // a listed file replaced by a folder of the same name
+    std::fs::remove_file(f.path("run.sh")).unwrap();
+    std::fs::create_dir_all(f.path("run.sh")).unwrap();
+    std::fs::write(f.path("run.sh/child.sql"), "select 1;\n").unwrap();
+    wait(&mut h, "the lists as a new open would make them", |a| {
+        listed(a, "keep.cfg").is_empty()
+            && listed(a, "touched.cfg").is_empty()
+            && listed(a, "trace.log") == [f.path("trace.log")]
+            && listed(a, "child.sql") == [f.path("run.sh/child.sql")]
+            && listed(a, "run.sh").iter().all(|p| *p != f.path("run.sh"))
+    });
+}
+
+#[test]
+fn e2e_e_a_tab_of_another_kind_follows_the_disk() {
+    let f = e_fixture("etabdisk");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "run.sh");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "run.sh opened", |a| a.tabs.get(a.active).is_some_and(|t| t.path == f.path("run.sh")));
+    // a clean tab reloads
+    std::fs::write(f.path("run.sh"), "echo two\n").unwrap();
+    wait(&mut h, "reloaded", |a| a.tabs.iter().any(|t| t.path == f.path("run.sh") && t.text == "echo two\n"));
+    // a tab with edits gets the changed-on-disk bar
+    type_text(&mut h, "x");
+    assert!(tab(&h).dirty());
+    std::fs::write(f.path("run.sh"), "echo three\n").unwrap();
+    wait(&mut h, "the bar", |a| a.tabs.iter().any(|t| t.path == f.path("run.sh") && t.disk_changed));
+}
+
+#[test]
+fn e2e_e_a_later_choice_wins_over_a_held_read_of_another_kind() {
+    let f = e_fixture("elater2");
+    let big = f.path("dump.hprof");
+    std::fs::File::create(&big).unwrap().set_len(9 << 20).unwrap();
+    let mut h = f.harness();
+    let gate = Gate::shut(&super::hold::LOOKUP);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "dump.hprof");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().lib_reading());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "UserCard.kt");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let card = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    assert_eq!(tab(&h).path, card);
+    gate.open();
+    settle(&mut h, 1000);
+    assert_eq!(tab(&h).path, card);
+    assert!(!h.state().status.contains("too large"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_e_one_batch_changes_the_other_list_in_order_and_at_once() {
+    use super::disk::DiskChange::{Gone, Other};
+    let f = Fixture::new("ebatch");
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    let (x, y) = (f.path("x"), f.path("y"));
+    let many: Vec<PathBuf> = (0..20_000).map(|i| f.path(&format!("art/p{i:05}.png"))).collect();
+    // the fixture's own files of other kinds stay
+    let mut want = h.state().project.as_ref().unwrap().other.to_vec();
+    want.push(y.join("b.png"));
+    want.sort();
+    {
+        let p = h.state_mut().project.as_mut().unwrap();
+        let other = std::sync::Arc::make_mut(&mut p.other);
+        other.extend(many.iter().cloned());
+        other.sort();
+        p.other_changed();
+    }
+    // an add then a delete of its folder, a delete then an add, each asset deleted by itself
+    let mut batch = vec![Other(x.clone(), vec![x.join("a.png")]), Gone(x.clone()), Gone(y.clone()), Other(y.clone(), vec![y.join("b.png")])];
+    batch.extend(many.iter().cloned().map(Gone));
+    let t = std::time::Instant::now();
+    h.state_mut().apply_disk_changes(batch, &ctx);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(*h.state().project.as_ref().unwrap().other, want);
+}
+
+#[test]
+fn e2e_e_many_files_of_another_kind_rank_on_a_worker() {
+    let f = Fixture::new("eworker");
+    std::fs::create_dir_all(f.path("art")).unwrap();
+    for i in 0..5000 {
+        std::fs::write(f.path(&format!("art/u{i:04}.png")), "").unwrap();
+    }
+    let mut h = f.harness();
+    let paths = |h: &Harness<'static, App>| -> Vec<PathBuf> {
+        h.state().search.as_ref().unwrap().hits.iter().map(|x| x.path.clone()).collect()
+    };
+    let sync = |h: &Harness<'static, App>, q: &str| -> Vec<PathBuf> {
+        h.state().goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+    };
+    let st = |a: &App| format!("{} | tabs {} | search {:?}", a.status, a.tabs.len(), a.search.as_ref().map(|s| (s.query.clone(), s.selected, s.other_rx.is_some(), s.keep.clone(), s.hits.len())));
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "u");
+    // the frame ran: the indexed files now, the ranking still held
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert!(paths(&h).iter().all(|p| crate::project::indexed_kind(p)) && !paths(&h).is_empty(), "{:?}", paths(&h));
+    // a row the user moved to opens now, without the answer (it may push that row out)
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    let picked = paths(&h)[1].clone();
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_none(), "Enter on a row moved to: {}", st(h.state()));
+    assert_eq!(tab(&h).path, picked, "the row moved to: {}", st(h.state()));
+    gate.open();
+    // after the answer the list is the one ranked here; an older query's answer is dropped
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "u");
+    type_text(&mut h, "0");
+    gate.open();
+    wait(&mut h, "the answer", |a| a.search.as_ref().is_some_and(|s| s.other_rx.is_none()));
+    settle(&mut h, 100);
+    assert_eq!(paths(&h), sync(&h, "u0"));
+    assert!(paths(&h).iter().any(|p| !crate::project::indexed_kind(p)));
+}
+
+/// A fixture with 1 200 assets that match `card` loosely (ranked on the worker), `card.png` that
+/// matches it best, and the indexed `UserCard.kt` between them.
+fn e_cards(name: &str) -> Fixture {
+    let f = Fixture::new(name);
+    std::fs::create_dir_all(f.path("art")).unwrap();
+    for i in 0..1200 {
+        std::fs::write(f.path(&format!("art/zc_za_zr_zd_{i:04}.png")), "").unwrap();
+    }
+    std::fs::write(f.path("card.png"), "").unwrap();
+    f
+}
+
+/// The open Go to window's hits: their paths.
+fn e_hits(h: &Harness<'static, App>) -> Vec<PathBuf> {
+    h.state().search.as_ref().unwrap().hits.iter().map(|x| x.path.clone()).collect()
+}
+
+/// Go to File's hits for `q` ranked here, with the window's present tabs.
+fn e_sync(h: &Harness<'static, App>, q: &str) -> Vec<PathBuf> {
+    h.state().goto_hits(SearchKind::File, q, &mut super::Wide::default()).into_iter().map(|x| x.path).collect()
+}
+
+/// Waits for the worker's answer of the open Go to window, then a little more.
+fn e_answer(h: &mut Harness<'static, App>) {
+    wait(h, "the answer", |a| a.search.as_ref().is_some_and(|s| s.other_rx.is_none()));
+    settle(h, 200);
+}
+
+#[test]
+fn e2e_e_a_ranking_of_an_older_list_is_not_shown() {
+    let f = e_cards("estale");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    let (card, b, c) = (f.path("card.png"), f.path("cardb.png"), f.path("cardc.png"));
+    // renamed while the ranking is held: the answer of the older list is not shown
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    std::fs::rename(&card, &b).unwrap();
+    wait(&mut h, "cardb.png listed", |a| listed_in(a, &b));
+    gate.open();
+    e_answer(&mut h);
+    assert!(e_hits(&h).contains(&b) && !e_hits(&h).contains(&card), "{:?}", e_hits(&h));
+    // renamed again with the answer kept: the list follows
+    std::fs::rename(&b, &c).unwrap();
+    wait(&mut h, "cardc.png listed", |a| listed_in(a, &c));
+    e_answer(&mut h);
+    assert!(e_hits(&h).contains(&c) && !e_hits(&h).contains(&b), "{:?}", e_hits(&h));
+    // a key and its undo do not bring back a kept answer of an older list
+    std::fs::rename(&c, &card).unwrap();
+    wait(&mut h, "card.png listed", |a| listed_in(a, &card));
+    type_text(&mut h, "x");
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    e_answer(&mut h);
+    assert_eq!(e_hits(&h), e_sync(&h, "card"));
+}
+
+#[test]
+fn e2e_e_enter_while_the_ranking_runs_opens_the_highlighted_row() {
+    let f = e_cards("eenter");
+    let mut h = f.harness();
+    let kt = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert_eq!(e_hits(&h).first(), Some(&kt), "{:?}", e_hits(&h));
+    // the highlighted row opens at once, though `card.png` would rank first
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_none(), "Enter opens now");
+    assert_eq!(tab(&h).path, kt);
+    let tabs = h.state().tabs.len();
+    // the late answer changes nothing
+    gate.open();
+    settle(&mut h, 300);
+    assert!(h.state().search.is_none());
+    assert_eq!((h.state().tabs.len(), tab(&h).path.clone()), (tabs, kt));
+}
+
+#[test]
+fn e2e_e_enter_on_an_empty_list_while_the_ranking_runs_does_nothing() {
+    let f = e_cards("eempty");
+    let mut h = f.harness();
+    let tabs = h.state().tabs.len();
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    // only files of other kinds match: no row until the answer
+    type_text(&mut h, "zc_za");
+    assert!(h.state().search.as_ref().unwrap().other_rx.is_some());
+    assert!(e_hits(&h).is_empty(), "{:?}", e_hits(&h));
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().search.is_some(), "no row: nothing happens");
+    // the answer fills the list and opens nothing by itself
+    gate.open();
+    e_answer(&mut h);
+    assert!(!e_hits(&h).is_empty());
+    assert!(h.state().search.is_some());
+    assert_eq!(h.state().tabs.len(), tabs);
+}
+
+#[test]
+fn e2e_e_a_moved_to_row_comes_back_when_a_new_ranking_has_it() {
+    let f = e_cards("ekeep");
+    let mut h = f.harness();
+    watcher_live(&mut h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    e_answer(&mut h);
+    // a file of another kind below the indexed files
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    let picked = e_hits(&h)[2].clone();
+    assert!(!crate::project::indexed_kind(&picked), "{picked:?}");
+    // another file renamed while the new ranking is held: the interim list lacks the row
+    let gate = Gate::shut(&super::hold::OTHER);
+    let (old, new) = (f.path("art/zc_za_zr_zd_1199.png"), f.path("art/zc_za_zr_zd_1199b.png"));
+    std::fs::rename(&old, &new).unwrap();
+    wait(&mut h, "the rename listed", |a| listed_in(a, &new));
+    steps(&mut h, 3);
+    assert!(!e_hits(&h).contains(&picked), "interim list: {:?}", e_hits(&h));
+    gate.open();
+    e_answer(&mut h);
+    let s = h.state().search.as_ref().unwrap();
+    assert_eq!(s.hits[s.selected].path, picked);
+}
+
+#[test]
+fn e2e_e_enter_with_an_answer_already_queued_opens_the_highlighted_row() {
+    let f = e_cards("equeued");
+    let mut h = f.harness();
+    let kt = f.path("app/src/main/java/com/demo/ui/UserCard.kt");
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    assert_eq!(e_hits(&h).first(), Some(&kt), "{:?}", e_hits(&h));
+    assert_eq!(e_sync(&h, "card").first(), Some(&f.path("card.png")), "the answer puts card.png first");
+    // the answer waits in the channel, no frame has taken it
+    let (k, rx) = h.state_mut().search.as_mut().unwrap().other_rx.take().unwrap();
+    gate.open();
+    let hits = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(hits).unwrap();
+    h.state_mut().search.as_mut().unwrap().other_rx = Some((k, rx));
+    // Enter and the queued answer in one frame: the row highlighted before the answer opens
+    // (`key` would first spend a frame on its modifiers, and that frame takes the answer)
+    h.event(Event::Key { key: Key::Enter, pressed: true, modifiers: Modifiers::NONE, repeat: false, physical_key: None });
+    steps(&mut h, 3);
+    assert!(h.state().search.is_none(), "Enter opens");
+    assert_eq!(tab(&h).path, kt);
+}
+
+/// Go to File on `card` with its answer, a file of another kind moved to, then a rename whose
+/// new ranking is held: the interim list lacks the row and remembers it. The row and the gate.
+fn e_kept(h: &mut Harness<'static, App>, f: &Fixture) -> (PathBuf, Gate) {
+    watcher_live(h, &f.path("app/src/main/java/com/demo/data/User.kt"));
+    key(h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(h, "card");
+    e_answer(h);
+    key(h, Modifiers::NONE, Key::ArrowDown);
+    key(h, Modifiers::NONE, Key::ArrowDown);
+    let picked = e_hits(h)[2].clone();
+    assert!(!crate::project::indexed_kind(&picked), "{picked:?}");
+    let gate = Gate::shut(&super::hold::OTHER);
+    let (old, new) = (f.path("art/zc_za_zr_zd_1199.png"), f.path("art/zc_za_zr_zd_1199b.png"));
+    std::fs::rename(&old, &new).unwrap();
+    wait(h, "the rename listed", |a| listed_in(a, &new));
+    steps(h, 3);
+    let s = h.state().search.as_ref().unwrap();
+    assert!(!e_hits(h).contains(&picked), "interim list: {:?}", e_hits(h));
+    assert_eq!((s.keep.as_ref().map(|k| &k.0), s.selected), (Some(&picked), 0));
+    (picked, gate)
+}
+
+/// After the answer: `picked` is listed below the top, and the top row is highlighted.
+fn e_let_go(h: &mut Harness<'static, App>, picked: &Path) {
+    e_answer(h);
+    let s = h.state().search.as_ref().unwrap();
+    assert!(e_hits(h).iter().position(|p| p == picked).is_some_and(|i| i > 0), "{:?}", e_hits(h));
+    assert_eq!((s.selected, s.keep.is_none()), (0, true), "the moved-to row is let go");
+}
+
+#[test]
+fn e2e_e_up_or_down_lets_go_of_the_moved_to_row() {
+    let f = e_cards("eletgo1");
+    let mut h = f.harness();
+    let (picked, gate) = e_kept(&mut h, &f);
+    // the user moves on (and back to the top row): the answer does not take them to the old row
+    key(&mut h, Modifiers::NONE, Key::ArrowDown);
+    key(&mut h, Modifiers::NONE, Key::ArrowUp);
+    gate.open();
+    e_let_go(&mut h, &picked);
+}
+
+#[test]
+fn e2e_e_typing_lets_go_of_the_moved_to_row() {
+    let f = e_cards("eletgo2");
+    let mut h = f.harness();
+    let (picked, gate) = e_kept(&mut h, &f);
+    // a key and its undo: the same query, a new list, no old row
+    type_text(&mut h, "x");
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    gate.open();
+    e_let_go(&mut h, &picked);
+}
+
+/// Whether the open project lists `p` among its files of other kinds.
+fn listed_in(a: &App, p: &Path) -> bool {
+    a.project.as_ref().is_some_and(|x| x.other.binary_search(&p.to_path_buf()).is_ok())
+}
+
+#[test]
+fn e2e_e_a_tab_click_or_close_ranks_the_open_list_again() {
+    let f = e_cards("etabs");
+    // two equal names: the one in the editor comes first, else the one with fewer folders
+    std::fs::create_dir_all(f.path("deep/er")).unwrap();
+    let deep = f.path("deep/er/card.png");
+    std::fs::write(&deep, "").unwrap();
+    let card = f.path("card.png");
+    let mut h = f.harness();
+    h.state_mut().open_file(&f.path("app/src/main/java/com/demo/data/User.kt"), None);
+    h.state_mut().open_file(&f.path("app/src/main/java/com/demo/ui/UserCard.kt"), None);
+    steps(&mut h, 3);
+    // a tab clicked while the ranking is held: the list is ranked again for the new tab
+    let gate = Gate::shut(&super::hold::OTHER);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    {
+        // as a click on a tab does (`tab_bar`'s select)
+        let a = h.state_mut();
+        a.active = 0;
+        a.nav += 1;
+    }
+    steps(&mut h, 3);
+    gate.open();
+    e_answer(&mut h);
+    assert!(e_hits(&h).contains(&card), "{:?}", e_hits(&h));
+    assert_eq!(e_hits(&h), e_sync(&h, "card"));
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // a tab closed with the answer kept: the order follows the tabs left
+    h.state_mut().open_file(&deep, None);
+    steps(&mut h, 3);
+    assert_eq!(tab(&h).path, deep);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    type_text(&mut h, "card");
+    e_answer(&mut h);
+    let pos = |h: &Harness<'static, App>, p: &PathBuf| e_hits(h).iter().position(|x| x == p);
+    assert!(pos(&h, &deep) < pos(&h, &card), "the one in the editor first: {:?}", e_hits(&h));
+    let i = h.state().active;
+    h.state_mut().close_tab(i);
+    steps(&mut h, 3);
+    e_answer(&mut h);
+    assert!(pos(&h, &card) < pos(&h, &deep), "fewer folders first: {:?}", e_hits(&h));
+    assert_eq!(e_hits(&h), e_sync(&h, "card"));
+}
+
+#[test]
+fn e2e_e_search_everywhere_lists_15_files_past_46_stale_recent_files() {
+    let f = Fixture::new("erecent");
+    std::fs::create_dir_all(f.path("art")).unwrap();
+    for i in 0..1200 {
+        std::fs::write(f.path(&format!("art/u{i:04}.png")), "").unwrap();
+    }
+    let mut h = f.harness();
+    // 50 recent files still listed but gone from the disk, first by name (`-` before digits)
+    let ghosts: Vec<PathBuf> = (0..50).map(|i| f.path(&format!("art/u-{i:03}.png"))).collect();
+    {
+        let a = h.state_mut();
+        let p = a.project.as_mut().unwrap();
+        let other = std::sync::Arc::make_mut(&mut p.other);
+        other.extend(ghosts.iter().cloned());
+        other.sort();
+        p.other_changed();
+        a.recent = ghosts.clone();
+    }
+    let want: Vec<PathBuf> = h.state().goto_hits(SearchKind::Everywhere, "u", &mut super::Wide::default())
+        .into_iter().map(|x| x.path).collect();
+    let art = want.iter().filter(|p| p.starts_with(f.path("art")) && !ghosts.contains(p)).count();
+    assert_eq!(art, 15, "{want:?}");
+    let mut s = super::Search::new(SearchKind::Everywhere);
+    s.query = "u".into();
+    h.state().refresh(&mut s);
+    assert!(s.other_rx.is_some(), "ranked on the worker");
+    for _ in 0..1500 {
+        if s.other_rx.is_none() {
+            break;
+        }
+        h.state().poll_other(&mut s);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.hits.iter().map(|x| x.path.clone()).collect::<Vec<_>>(), want);
+}
+
 #[test]
 fn e2e_a_project_opens_and_frames_run_while_the_word_index_is_held() {
     // r13 #9: the worker (here a thread) holds the words' lock until the window has opened a
