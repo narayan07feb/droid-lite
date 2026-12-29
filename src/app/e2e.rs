@@ -14543,10 +14543,9 @@ fn e2e_problems_show_at_the_end_of_their_line() {
     assert_eq!(lines, vec![6, 7], "lint offsets {lints:?}");
 }
 
-/// A new message of the same length at the same place replaces the old one, and a new line above
-/// a problem that keeps its offset (a space became a line break) moves its message once analysed.
+/// A new message of the same length at the same place replaces the old one.
 #[test]
-fn e2e_line_problem_messages_follow_new_text_and_new_lines() {
+fn e2e_line_problem_messages_follow_a_new_message_of_the_same_length() {
     let f = Fixture::new("line-end-follow");
     let mut h = f.harness();
     open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
@@ -14559,9 +14558,20 @@ fn e2e_line_problem_messages_follow_new_text_and_new_lines() {
         steps(&mut h, 2);
         assert!(shown(&h).iter().any(|p| p.0 == 8 && p.2 == msg), "{msg} on line 9: {:?}", shown(&h));
     }
+}
+
+/// A new line above a problem that keeps its offset (a space became a line break) moves its
+/// message once the text is analysed.
+#[test]
+fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
+    let f = Fixture::new("line-end-newline");
+    let mut h = f.harness();
+    open(&mut h, &f.path("app/src/main/java/com/demo/ui/UserCard.kt"));
+    wait(&mut h, "two lints", |a| a.tabs[a.active].lints.len() == 2);
+    steps(&mut h, 2);
+    let shown = |h: &Harness<'static, App>| tab(h).line_problems.1.clone();
     // a leading space of `val count` (line 7) becomes a line break: same length, same offsets
     let t = h.state_mut().tabs.last_mut().unwrap();
-    t.diagnostics.clear();
     let i = t.text.find("    val count").unwrap();
     t.text.replace_range(i..i + 1, "\n");
     t.mark_edited();
