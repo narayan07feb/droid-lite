@@ -400,6 +400,11 @@ impl Tab {
         self.dirty_since = Some(Instant::now());
     }
 
+    /// New diagnostics (start offsets in the current text) replace the old ones.
+    fn set_diagnostics(&mut self, diags: Vec<(usize, u8, String)>) {
+        self.diagnostics = diags;
+    }
+
     fn reanalyse(&mut self) {
         self.rev = new_rev();
         self.analysed = self.rev;
@@ -1517,7 +1522,7 @@ impl App {
             self.lsp_tried = false;
             self.lsp_every_variant = false;
             self.lsp_found = None;
-            self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
+            self.tabs.iter_mut().for_each(|t| t.set_diagnostics(Vec::new()));
         } else if self.tabs.iter().any(|t| is_code(&t.path)) {
             self.start_lsp();
         }
@@ -2919,7 +2924,7 @@ impl App {
                     self.notice(lsp_exit_line(&name, code, &reason));
                     self.lsp = None; // not started again: it would end the same way
                     // its errors would stay for ever: nothing is left to take them back
-                    self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
+                    self.tabs.iter_mut().for_each(|t| t.set_diagnostics(Vec::new()));
                     break;
                 }
                 lsp::Event::References(locs) => {
@@ -2945,10 +2950,11 @@ impl App {
                 }
                 lsp::Event::Diagnostics(path, diags) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
-                        t.diagnostics = diags
+                        let diags = diags
                             .into_iter()
                             .map(|(l, c, s, m)| (lsp::offset(&t.text, l, c), s, m))
                             .collect();
+                        t.set_diagnostics(diags);
                         t.recolor = true;
                     }
                 }
