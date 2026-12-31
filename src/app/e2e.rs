@@ -14591,6 +14591,9 @@ fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
     let f = Fixture::new("find-case");
     let kt = f.path("app/src/main/java/com/demo/Case.kt");
     let xml = f.path("app/src/main/res/values/case.xml");
+    for p in [&kt, &xml] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
     std::fs::write(&kt, "val toMutableList = 1\nval b = TOMUTABLELIST\nval c = tomutablelist\n").unwrap();
     std::fs::write(&xml, "<r><a n=\"toMutableList\"/><b n=\"TOMUTABLELIST\"/></r>\n").unwrap();
     let mut h = f.harness();
