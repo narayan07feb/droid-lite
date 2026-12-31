@@ -14668,7 +14668,9 @@ fn e2e_underline_keeps_its_end_when_a_key_is_typed_after_it() {
     let (_f, mut h, text) = diag_file("diag-end", &[("value7 ", 0)]);
     type_at(&mut h, text.find("value7 ").unwrap() + 6, "x");
     assert_eq!(underlined(&h), ["value7"]);
-    assert_eq!(after_recolor(&mut h), ["value7"]);
+    assert_eq!(tab(&h).diagnostics[0].0, text.find("value7 ").unwrap()..text.find("value7 ").unwrap() + 6);
+    // a full re-colour underlines each token a mark touches: the word is `value7x` now
+    assert_eq!(after_recolor(&mut h), ["value7x"]);
 }
 
 #[test]
