@@ -14586,6 +14586,44 @@ fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
 }
 
 /// A file of 20 lines with diagnostics at `marks` (a word to find, then a byte offset into it).
+#[test]
+fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
+    let f = Fixture::new("find-case");
+    let kt = f.path("app/src/main/java/com/demo/Case.kt");
+    let xml = f.path("app/src/main/res/values/case.xml");
+    std::fs::write(&kt, "val toMutableList = 1\nval b = TOMUTABLELIST\nval c = tomutablelist\n").unwrap();
+    std::fs::write(&xml, "<r><a n=\"toMutableList\"/><b n=\"TOMUTABLELIST\"/></r>\n").unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    let lines = |h: &mut Harness<'static, App>, word: &str, code_refs: bool| {
+        h.state_mut().search_project(word.into(), code_refs, None, &ctx);
+        wait(h, "search", |a| a.find_rx.is_none());
+        let mut v: Vec<(&str, usize)> = h
+            .state()
+            .found
+            .iter()
+            .filter(|l| l.path == kt || l.path == xml)
+            .map(|l| (if l.path == kt { "kt" } else { "xml" }, l.line))
+            .collect();
+        v.sort();
+        v
+    };
+    let all = [("kt", 1), ("kt", 2), ("kt", 3), ("xml", 1), ("xml", 1)];
+    assert!(!h.state().settings.find_case, "off by default");
+    assert_eq!(lines(&mut h, "tomutablelist", false), all);
+    // the switch is in the Find in Files window and is saved
+    h.state_mut().run(Action::FindInFiles, &ctx);
+    steps(&mut h, 2);
+    h.get_by_label("Match case").click();
+    steps(&mut h, 2);
+    assert!(h.state().settings.find_case);
+    assert!(comfort::Settings::load().find_case, "kept for the next start");
+    assert_eq!(lines(&mut h, "tomutablelist", false), [("kt", 3)]);
+    // usages always match the letter case, in code and in XML
+    h.state_mut().settings.find_case = false;
+    assert_eq!(lines(&mut h, "toMutableList", true), [("kt", 1), ("xml", 1)]);
+}
+
 fn diag_file(name: &str, marks: &[(&str, usize)]) -> (Fixture, Harness<'static, App>, String) {
     let f = Fixture::new(name);
     let p = f.path("app/src/main/java/com/demo/Marks.kt");

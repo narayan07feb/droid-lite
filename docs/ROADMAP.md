@@ -27,9 +27,8 @@ Target: 99 % the same answers for each feature, and the perf check does not get 
 
 ## Open small items
 
-- Editor at rest: each frame compares the whole text of a tab with problem underlines to the text they are for, to
-  see if they must move: once for each tab, and up to four times for the open tab (frame start, editor, Problems,
-  hover). Small: keep a text version number and compare that instead.
+None. (The whole-text compare of a tab with problem underlines at rest was measured on 31 Dec 2026: no gain in the
+frame time, so it stays as it is.)
 
 ## Parked until the owner asks
 

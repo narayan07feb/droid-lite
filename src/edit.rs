@@ -146,6 +146,43 @@ pub fn line_offset(text: &str, spec: &str) -> Option<usize> {
     Some(start.min(text.len()) + at.map_or(row.len(), |(i, _)| i))
 }
 
+/// Start of each match of `word` in `text` that ignores letter case, left to right and not
+/// overlapping, as `match_indices` gives exact ones. Compares letter by letter, so a letter whose
+/// lower case has another byte length does not move later offsets.
+pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if word.is_empty() {
+        return out;
+    }
+    if word.is_ascii() {
+        // an ASCII byte never occurs inside a longer UTF-8 letter, so each match starts on a char
+        let (t, w) = (text.as_bytes(), word.as_bytes());
+        let mut i = 0;
+        while i + w.len() <= t.len() {
+            if t[i..i + w.len()].eq_ignore_ascii_case(w) {
+                out.push(i);
+                i += w.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let mut next = 0;
+    for (o, _) in text.char_indices() {
+        if o < next {
+            continue;
+        }
+        let mut rest = text[o..].chars();
+        if word.chars().all(|c| rest.next().is_some_and(|t| same(t, c))) {
+            out.push(o);
+            next = text.len() - rest.as_str().len();
+        }
+    }
+    out
+}
+
 /// Every match of `query`, optionally case-sensitive and whole-word only.
 pub fn find_all(text: &str, query: &str, case: bool, whole: bool) -> Vec<Range<usize>> {
     if query.is_empty() {
@@ -301,6 +338,18 @@ pub fn matching_bracket(text: &str, cursor: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_ignoring_case_gives_the_offsets_in_the_text() {
+        assert_eq!(find_ignoring_case("a toMutableList b TOMUTABLELIST", "tomutablelist"), [2, 18]);
+        // `İ` is 2 bytes and its lower case 3: later offsets stay those of the text
+        let t = "İ x TODO todo";
+        assert_eq!(find_ignoring_case(t, "todo"), [t.find("TODO").unwrap(), t.rfind("todo").unwrap()]);
+        assert_eq!(find_ignoring_case("ÄRGER ärger", "ärger"), [0, 7]);
+        assert_eq!(find_ignoring_case("aaaa", "aa"), [0, 2], "no overlap, as match_indices");
+        assert_eq!(find_ignoring_case("fooFOOfoo", "FOO"), [0, 3, 6]);
+        assert!(find_ignoring_case("x", "").is_empty());
+    }
 
     const T: &str = "a\n    b\n    c\nd";
 

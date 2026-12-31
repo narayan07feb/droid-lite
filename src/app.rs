@@ -2612,6 +2612,8 @@ impl App {
             .iter()
             .map(|t| (t.path.clone(), t.text.clone()))
             .collect();
+        // Find in Files ignores letter case unless "Match case" is on; usages always match it
+        let case = code_refs || self.settings.find_case;
         let (tx, rx) = channel();
         let c = ctx.clone();
         self.status = format!("Searching for `{word}`…");
@@ -2628,10 +2630,12 @@ impl App {
                 else {
                     continue;
                 };
-                if !text.contains(&word) {
+                if case && !text.contains(&word) {
                     continue;
                 }
-                let hits: Vec<usize> = if code_refs && is_code(&f) {
+                let hits: Vec<usize> = if !case {
+                    crate::edit::find_ignoring_case(&text, &word)
+                } else if code_refs && is_code(&f) {
                     let hits = crate::refactor::occurrences_in(&f, &text, &word).into_iter();
                     match &target {
                         Some(t) => {
@@ -3762,6 +3766,13 @@ impl App {
                 r.request_focus();
                 // Android Studio's sign of the state; a click is a choice by hand, as the shortcut
                 // again
+                if s.kind == SearchKind::FindInFiles
+                    && ui
+                        .checkbox(&mut self.settings.find_case, "Match case")
+                        .clicked()
+                {
+                    self.settings.save();
+                }
                 if Wide::tab(s.kind).is_some() {
                     let mut on = s.wide.on;
                     if ui.checkbox(&mut on, "Include non-project items").clicked() {
