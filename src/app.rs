@@ -2625,7 +2625,7 @@ impl App {
         let c = ctx.clone();
         self.status = format!("Searching for `{word}`…");
         self.xref.submit("find", move |_, stale| {
-            let mut out = Vec::new();
+            let mut out: Vec<FoundLine> = Vec::new();
             for f in files {
                 if stale() {
                     return;
