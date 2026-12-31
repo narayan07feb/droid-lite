@@ -2326,8 +2326,29 @@ impl App {
                         )
                     }
                     1 if libs_ui::is_binary_archive(&found[0].path) => {
-                        self.status =
-                            format!("`{word}`: {} (no sources downloaded)", found[0].detail)
+                        // a name guess: the stub opens only when the file imports it or shares its package
+                        let s = self.libs.named(&word).next().cloned();
+                        // after a dot the name may be a member of the receiver, which wins and is not
+                        // listed here (`x.toString()` beside an imported extension)
+                        let text = &self.tabs[self.active].text;
+                        let member_call = typing::member_call(text, at);
+                        let syms = &self.tabs[self.active].syms;
+                        match s.filter(|s| {
+                            *syms.package == *s.package
+                                || syms.imports.iter().any(|i| {
+                                    let rest = match &*s.package {
+                                        "" => Some(&**i),
+                                        p => i.strip_prefix(p).and_then(|r| r.strip_prefix('.')),
+                                    };
+                                    rest.is_some_and(|r| r == word || r == "*")
+                                })
+                        }) {
+                            // a function listed by two archives may sit in another facade in each
+                            Some(s) if s.kind.is_type() || !member_call && !self.libs.ambiguous(&s.qualified()) => {
+                                self.open_class_stub(s.archive.to_path_buf(), s.package.to_string(), word, s.kind.is_type())
+                            }
+                            _ => self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail),
+                        }
                     }
                     1 => {
                         let Hit { path, name, .. } = found.into_iter().next().unwrap();
@@ -5058,13 +5079,25 @@ impl App {
                         out.response.request_focus();
                         *cursor = c;
                         *selection = c..c;
-                    } else if let Some(target) = goto.take() {
-                        let ci = text[..target.min(text.len())].chars().count();
+                    } else if let Some(mut target) = goto.take() {
+                        // an offset kept from another text (history, a stub read again) stays inside a letter
+                        target = target.min(text.len());
+                        while !text.is_char_boundary(target) {
+                            target -= 1;
+                        }
+                        let ci = text[..target].chars().count();
                         let mut st = out.state.clone();
-                        let picked = select.take();
+                        // a selection start on a letter boundary too, the same for egui and the tab
+                        let picked = select.take().map(|r| {
+                            let mut a = r.start.min(target);
+                            while !text.is_char_boundary(a) {
+                                a -= 1;
+                            }
+                            a..target
+                        });
                         let range = match &picked {
                             Some(r) => CCursorRange::two(
-                                CCursor::new(text[..r.start.min(text.len())].chars().count()),
+                                CCursor::new(text[..r.start].chars().count()),
                                 CCursor::new(ci),
                             ),
                             None => CCursorRange::one(CCursor::new(ci)),
@@ -5080,10 +5113,9 @@ impl App {
                             r.expand2(egui::vec2(0.0, row_h * 6.0)),
                             Some(Align::Center),
                         );
-                        *cursor = target.min(text.len());
+                        *cursor = target;
                         // a find match stays selected; a plain jump has no selection
-                        *selection =
-                            picked.map_or(*cursor..*cursor, |r| r.start.min(*cursor)..*cursor);
+                        *selection = picked.unwrap_or(target..target);
                     } else if let Some(r) = out.cursor_range {
                         let at = byte_of_char(text, r.primary.index.0);
                         user_moved |= at != *cursor;

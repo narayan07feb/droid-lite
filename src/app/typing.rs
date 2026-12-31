@@ -262,6 +262,108 @@ impl App {
     }
 }
 
+/// The identifier under a byte offset follows a receiver's dot (`x.name`, `x?.name`, `x.\n name`,
+/// `x./* c */name`, `x. // c\n name`), not on an import line and not a range (`1..name`).
+pub(super) fn member_call(text: &str, at: usize) -> bool {
+    word_at(text, at.min(text.len())).is_some_and(|(a, _)| {
+        let line = &text[text[..a].rfind('\n').map_or(0, |i| i + 1)..a];
+        let before = skip_back(&text[..a]);
+        before.ends_with('.')
+            && !before.ends_with("..")
+            && !line
+                .trim_start()
+                .strip_prefix("import")
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// `text` without what trails it: spaces, line breaks, `//` comments and (nested) `/* */` ones.
+fn skip_back(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        let start = text.rfind('\n').map_or(0, |i| i + 1);
+        if let Some(i) = line_comment(&text[start..]) {
+            text = &text[..start + i];
+            continue;
+        }
+        let Some(b) = text.strip_suffix("*/") else { return text };
+        // back to the matching opener, counting nested comments
+        let (bytes, mut depth, mut i) = (b.as_bytes(), 1, b.len());
+        while depth > 0 && i >= 2 {
+            match &bytes[i - 2..i] {
+                b"*/" => (depth, i) = (depth + 1, i - 2),
+                b"/*" => (depth, i) = (depth - 1, i - 2),
+                _ => i -= 1,
+            }
+        }
+        if depth > 0 {
+            return text;
+        }
+        text = &b[..i];
+    }
+}
+
+/// Where a `//` comment starts on one line, outside a string, a char literal and a `/* */` comment.
+fn line_comment(line: &str) -> Option<usize> {
+    let (mut quoted, mut block, mut chars) = (false, 0, line.char_indices().peekable());
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' if block == 0 => quoted = !quoted,
+            _ if quoted => {}
+            // a char literal (`'"'`, `'\''`, `'\u0041'`); an apostrophe in prose (`doesn't`) is none
+            '\'' if block == 0 => {
+                let rest = &line[i + 1..];
+                let len = match rest.strip_prefix('\\') {
+                    Some(esc) => esc
+                        .char_indices()
+                        .skip(1)
+                        .find(|&(_, c)| c == '\'')
+                        .map(|(j, _)| j + 1),
+                    None => {
+                        let mut cs = rest.chars();
+                        cs.next().filter(|_| cs.next() == Some('\'')).map(char::len_utf8)
+                    }
+                };
+                if let Some(len) = len.filter(|&l| l <= 6) {
+                    while chars.peek().is_some_and(|&(j, _)| j <= i + 1 + len) {
+                        chars.next();
+                    }
+                }
+            }
+            '/' if next == Some('*') => {
+                block += 1;
+                chars.next();
+            }
+            '*' if block > 0 && next == Some('/') => {
+                block -= 1;
+                chars.next();
+            }
+            '/' if block == 0 && next == Some('/') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn member_call_reads_the_text_before_the_name() {
+    let at = |t: &str| member_call(t, t.find("step").unwrap() + 1);
+    for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()",
+        "x. // c\n    step()", "x./* o /* i */ o */step()", "\"a//b\".step()", "x. // a\n // b\n step()",
+        "x. /* see https://example.com */ step()", "f('\"'). // c\n step()",
+        "/* a\n doesn't */ x. // advance\n step()", "f('\\''). // c\n step()"] {
+        assert!(at(t), "{t:?}");
+    }
+    for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()",
+        "// Done.\nstep()", "import/* c */a.step", "f(\"x.\") // y.\nstep()"] {
+        assert!(!at(t), "{t:?}");
+    }
+}
+
 /// The identifier under a byte offset, if any.
 pub(super) fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
     let (a, b) = word_bounds(text, at);
