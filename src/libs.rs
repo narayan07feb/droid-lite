@@ -464,9 +464,6 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
     // met could be older than what another library needs, e.g. androidx.activity for activity-compose). A
     // version only goes up, so a circle of dependencies ends too.
     let mut best: HashMap<String, (Option<usize>, VersionKey)> = HashMap::new();
-    // per group:name of the artifact found, its place: a multiplatform root (`ui-test`) gives its
-    // -android variant, and asking for `ui-test-android` itself must not add that library again
-    let mut slot: HashMap<String, usize> = HashMap::new();
     while let Some((g, a, v)) = queue.pop_front() {
         let ga = format!("{g}:{a}");
         let asked = v.as_deref().map(version_key);
@@ -479,21 +476,6 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
             best.entry(ga).or_default();
             continue;
         };
-        let (found_ga, version) = art.id.rsplit_once(':').unwrap_or((&art.id, ""));
-        let found = version_key(version);
-        let place = match (place, slot.get(found_ga)) {
-            // the same library under another name: keep the higher version, in its one place
-            (None, Some(&j)) => {
-                let kept = version_key(arts[j].id.rsplit(':').next().unwrap_or(""));
-                if found <= kept {
-                    best.insert(ga, (Some(j), asked.unwrap_or_default().max(kept)));
-                    continue;
-                }
-                Some(j)
-            }
-            (place, _) => place,
-        };
-        slot.insert(found_ga.to_string(), place.unwrap_or(arts.len()));
         for f in &art.files {
             if f.extension().is_some_and(|e| e == "pom")
                 && let Ok(p) = std::fs::read_to_string(f)
@@ -507,6 +489,7 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
                 queue.extend(module_android_deps(&m));
             }
         }
+        let found = version_key(art.id.rsplit(':').next().unwrap_or(""));
         let had = asked.unwrap_or_default().max(found);
         best.insert(ga, (Some(place.unwrap_or(arts.len())), had));
         match place {
@@ -514,6 +497,22 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
             None => arts.push(art),
         }
     }
+    // one entry per library, the highest version: a multiplatform root (`ui-test`) gives its -android
+    // variant, which a pom can ask for again by its own name (`ui-test-android`)
+    let mut best_of: HashMap<&str, (usize, VersionKey)> = HashMap::new();
+    for (i, a) in arts.iter().enumerate() {
+        let (lib, v) = a.id.rsplit_once(':').unwrap_or((&a.id, ""));
+        let v = version_key(v);
+        if best_of.get(&lib).is_none_or(|(_, had)| v > *had) {
+            best_of.insert(lib, (i, v));
+        }
+    }
+    let keep: HashSet<usize> = best_of.into_values().map(|(i, _)| i).collect();
+    let mut i = 0;
+    arts.retain(|_| {
+        i += 1;
+        keep.contains(&(i - 1))
+    });
     arts
 }
 
