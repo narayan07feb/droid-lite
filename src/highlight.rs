@@ -311,8 +311,17 @@ pub fn layout_lines(
         lines.clear();
         return fonts.layout_job(job.clone());
     }
-    match span.filter(|_| !lines.is_empty()) {
+    // lines laid out at another pixel density are laid out again
+    match span.filter(|_| lines.first().is_some_and(|g| g.pixels_per_point == pixels_per_point)) {
         Some((start, old_end, new_end)) => {
+            // `patch` merges the edit into one section, which can run on past the edited lines (a
+            // comment over several lines): its lines take its colour too
+            let at = job.sections.partition_point(|s| s.byte_range.end.0 <= start);
+            let reach = job.sections[at..]
+                .iter()
+                .take_while(|s| s.byte_range.start.0 <= new_end)
+                .fold(new_end, |r, s| r.max(s.byte_range.end.0));
+            let old_reach = reach - new_end + old_end;
             // old line i covers bytes s..=e: e is its `\n`, or the end of the text for the last line
             let (mut k, mut ks, mut m, mut me) = (None, 0, lines.len() - 1, 0);
             let mut s = 0;
@@ -323,7 +332,7 @@ pub fn layout_lines(
                     ks = s;
                 }
                 me = e;
-                if e >= old_end {
+                if e >= old_reach {
                     m = i;
                     break;
                 }
@@ -343,7 +352,11 @@ pub fn layout_lines(
             *lines = line_jobs(job, 0, usize::MAX).into_iter().map(|l| fonts.layout_job(l)).collect();
         }
     }
-    std::sync::Arc::new(egui::Galley::concat(std::sync::Arc::new(job.clone()), lines, pixels_per_point))
+    let mut whole = job.clone();
+    if whole.wrap.max_width.is_finite() {
+        whole.wrap.max_width = whole.wrap.max_width.round(); // as epaint keeps it in the joined galley
+    }
+    std::sync::Arc::new(egui::Galley::concat(std::sync::Arc::new(whole), lines, pixels_per_point))
 }
 
 #[cfg(test)]
@@ -575,12 +588,15 @@ mod line_tests {
     /// Random edits; after each one the galley joined from the kept lines must equal epaint's
     /// layout of the whole job (rows, glyph x, colours, sizes: `Galley` compares all of them).
     fn check(start: &str, wrap: f32, min_h: f32, seed: u64) {
-        const PIECES: [&str; 10] = ["a", "b", " ", "\n", "\r\n", "é", "{", "\"", "//", "\n\n"];
+        const PIECES: [&str; 12] = ["a", "b", " ", "\n", "\r\n", "é", "{", "\"", "//", "\n\n", "/*", "*/"];
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let ppp = ui.ctx().pixels_per_point();
             let mut text = start.to_string();
-            let mut job = super::job(&text, egui::FontId::monospace(13.0), &[], &[]);
+            let marks = [(2..9, egui::Color32::RED)];
+            let bg = [(5..14, egui::Color32::BLUE)];
+            let (m, b): (&[_], &[_]) = if text.len() >= 14 { (&marks, &bg) } else { (&[], &[]) };
+            let mut job = super::job(&text, egui::FontId::monospace(13.0), m, b);
             job.wrap.max_width = wrap;
             job.first_row_min_height = min_h;
             let mut lines = Vec::new();
@@ -620,6 +636,29 @@ mod line_tests {
                 text = new;
             }
         });
+        out.textures_delta.clear(); // no renderer here to take the font texture
+    }
+
+    /// One edit, from `before` to `after`, checked against the whole layout.
+    fn edit(before: &str, after: &str) {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ppp = ui.ctx().pixels_per_point();
+            let mut job = super::job(before, egui::FontId::monospace(13.0), &[], &[]);
+            let mut lines = Vec::new();
+            ui.fonts_mut(|f| super::layout_lines(f, ppp, &job, &mut lines, None));
+            let span = super::patch(&mut job, after);
+            let g = ui.fonts_mut(|f| super::layout_lines(f, ppp, &job, &mut lines, Some(span)));
+            assert_eq!(*g, *ui.fonts_mut(|f| f.layout_job(job.clone())), "{before:?} -> {after:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_comment_cut_open_colours_its_later_lines_as_the_whole_layout_does() {
+        // the cut merges the rest of the comment into the keyword before it
+        edit("val /*a\nb*/\nz", "v\nb*/\nz");
+        edit("x\n/* a\nb\nc */\nd", "x\n a\nb\nc */\nd");
     }
 
     #[test]
@@ -637,5 +676,6 @@ mod line_tests {
         let long = "val a = listOf(1, 2, 3).map { it * 2 }.filter { it > 2 } // a long line that wraps\n";
         check(&long.repeat(4), 120.0, 0.0, 7);
         check("one\r\ntwo\n", 60.0, 30.0, 11);
+        check("a\nb /* c\nd */ e\n", 60.4, 0.0, 13);
     }
 }

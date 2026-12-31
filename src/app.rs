@@ -516,6 +516,8 @@ struct EditorCache {
     galley: std::sync::Arc<egui::Galley>,
     /// One galley per line of `job`, joined into `galley`: a key lays out only the lines it touched.
     lines: Vec<std::sync::Arc<egui::Galley>>,
+    /// How full the glyph atlas was after the last layout: lower now = epaint cleared it.
+    atlas: f32,
     /// `galley` with room for the link rows, and the key of the rows it was made for.
     shown: Option<(u64, std::sync::Arc<egui::Galley>)>,
 }
@@ -4893,20 +4895,31 @@ impl App {
                 Some(c) if c.job.text != s && !*recolor => {
                     let span = highlight::patch(&mut c.job, s);
                     let ppp = ui.ctx().pixels_per_point();
-                    c.galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &c.job, &mut c.lines, Some(span)));
+                    c.galley = ui.fonts_mut(|f| {
+                        // shortcut: epaint clears a full glyph atlas, and the kept lines point into the old
+                        // one; a lower fill than at our last layout shows that. Missed if the new atlas
+                        // already grew past it; upgrade if epaint shows its atlas generation.
+                        let span = (f.font_atlas_fill_ratio() >= c.atlas).then_some(span);
+                        let g = highlight::layout_lines(f, ppp, &c.job, &mut c.lines, span);
+                        c.atlas = f.font_atlas_fill_ratio();
+                        g
+                    });
                     c.key = key;
                 }
                 _ => {
                     let job = highlight::job(s, font.clone(), &marks, &bg);
                     let mut lines = Vec::new();
                     let ppp = ui.ctx().pixels_per_point();
-                    let galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &job, &mut lines, None));
+                    let (galley, atlas) = ui.fonts_mut(|f| {
+                        (highlight::layout_lines(f, ppp, &job, &mut lines, None), f.font_atlas_fill_ratio())
+                    });
                     let again = pre_key.as_deref().is_some_and(|p| p != s);
                     *cache = Some(EditorCache {
                         key,
                         job,
                         galley,
                         lines,
+                        atlas,
                         shown: None,
                     });
                     *recolor = again;
