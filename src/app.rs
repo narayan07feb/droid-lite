@@ -2326,8 +2326,27 @@ impl App {
                         )
                     }
                     1 if libs_ui::is_binary_archive(&found[0].path) => {
-                        self.status =
-                            format!("`{word}`: {} (no sources downloaded)", found[0].detail)
+                        // a name guess: the stub opens only when the file imports it or shares its package
+                        let s = self.libs.named(&word).next().cloned();
+                        let syms = &self.tabs[self.active].syms;
+                        match s.filter(|s| {
+                            *syms.package == *s.package
+                                || syms.imports.iter().any(|i| {
+                                    i.strip_prefix(&*s.package)
+                                        .and_then(|r| r.strip_prefix('.'))
+                                        .is_some_and(|r| r == word || r == "*")
+                                })
+                        }) {
+                            Some(s) => self.open_class_stub(
+                                s.archive.to_path_buf(),
+                                s.package.to_string(),
+                                word,
+                                s.kind.is_type(),
+                            ),
+                            None => {
+                                self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail)
+                            }
+                        }
                     }
                     1 => {
                         let Hit { path, name, .. } = found.into_iter().next().unwrap();

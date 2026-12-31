@@ -576,6 +576,24 @@ impl App {
         true
     }
 
+    /// A library class or top-level function that has no source: a read-only stub of its class
+    /// file (the file facade for a function), read on a worker as a jar or an aar can be big.
+    pub(super) fn open_class_stub(&mut self, archive: PathBuf, package: String, name: String, is_type: bool) {
+        self.fetches.cancel();
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            super::hold::wait(&super::hold::LOOKUP);
+            let _ = tx.send(class_stub(&archive, &package, &name, is_type));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.fetches.looking = Some(rx);
+        self.fetches.nav = Some(self.nav);
+    }
+
     /// One fitting declaration opens; several that fit as well go to the picker.
     fn open_found(&mut self, hits: Vec<(PathBuf, usize, String)>) {
         self.fetches.nav = None;
@@ -1605,6 +1623,34 @@ impl Lookup {
             .copied();
         Looked::Stub(path, text, at, why.to_string())
     }
+}
+
+/// [`App::open_class_stub`]'s worker: the stub at the class, or at the function's first overload.
+fn class_stub(archive: &Path, package: &str, name: &str, is_type: bool) -> Looked {
+    let found = if is_type {
+        let entry = libsrc::class_entry(&if package.is_empty() { name.to_string() } else { format!("{package}.{name}") });
+        libsrc::class_bytes(archive, &entry).map(|b| (entry, b))
+    } else {
+        libsrc::facade_with(archive, package, name)
+    };
+    let why = format!("`{name}`: no sources downloaded; signatures from the class file");
+    let Some((entry, text)) = found.and_then(|(e, b)| Some((e, libsrc::stub(&b, &why)?))) else {
+        return Looked::NotFound(format!("`{name}`: no sources downloaded, and no class file to show"), None);
+    };
+    let path = PathBuf::from(format!(
+        "{}!/{}.java (no source)",
+        archive.display(),
+        entry.trim_end_matches(".class")
+    ));
+    let at = if is_type {
+        libsrc::class_offset(&text, name)
+    } else {
+        // a JVM name: `Box(` or mangled `Box-xyz(`
+        text.match_indices(name).map(|(o, _)| o).find(|&o| {
+            text[..o].ends_with(' ') && text[o + name.len()..].starts_with(['(', '-'])
+        })
+    };
+    Looked::Stub(path, text, at, why)
 }
 
 /// A source file's text (a file, or `jar!/entry`), up to 16 MB.

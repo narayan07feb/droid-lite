@@ -11186,6 +11186,48 @@ fn maven_fixture_with(
 const GEO_JAVA: &str = "package demo.geo;\n\npublic class Locator extends Base {\n    public void locate(String name, long timeout) {}\n    protected void secret() {}\n    public static class Spot {\n        public void pin(int level) {}\n    }\n}\n";
 const GEO_BASE: &str = "package demo.geo;\n\npublic class Base {\n    public void reset(boolean hard) {}\n}\n";
 
+/// A Kotlin file facade as javac can make it: a class named `…Kt` with a static method.
+const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n    public static int locateAll(int level) { return level; }\n}\n";
+
+#[test]
+fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_when_imported() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\n\nfun find(l: Locator) {\n    locateAll(1)\n}\n";
+    let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), ("demo/geo/LocateKt.java", GEO_FACADE)];
+    let Some((f, file)) = maven_fixture("gotostub", &java, None, kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    // a top-level function: the stub of its file facade, at the function
+    goto_at(&mut h, &file, "locateAll(1", 0);
+    let p = tab(&h).path.to_string_lossy().to_string();
+    assert!(p.ends_with("geo-1.0.jar!/demo/geo/LocateKt.java (no source)"), "{p} / {}", h.state().status);
+    assert!(tab(&h).readonly);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateAll("), "{}", &tab(&h).text[tab(&h).cursor..]);
+    assert_eq!(h.state().fetches.started, 0, "no download from a name guess");
+    // a class named in the file: its stub
+    goto_at(&mut h, &file, "Locator) {", 0);
+    let p = tab(&h).path.to_string_lossy().to_string();
+    assert!(p.ends_with("geo-1.0.jar!/demo/geo/Locator.java (no source)"), "{p} / {}", h.state().status);
+    // not imported, other package: the name guess opens nothing
+    let other = f.path("app/src/main/java/com/demo/loc/Other.kt");
+    std::fs::write(&other, "package com.demo.loc\n\nfun other() {\n    locateAll(2)\n}\n").unwrap();
+    let tabs = h.state().tabs.len();
+    goto_at(&mut h, &other, "locateAll(2", 0);
+    assert_eq!(h.state().tabs.len(), tabs + 1, "only the file itself opened");
+    assert!(tab(&h).path == other && h.state().status.contains("no sources downloaded"), "{}", h.state().status);
+}
+
+#[test]
+fn e2e_goto_by_name_finds_a_function_facade_inside_an_aar() {
+    let kt = "package com.demo.loc\n\nimport demo.geo.*\n\nfun find() {\n    locateAll(1)\n}\n";
+    let java = [("demo/geo/LocateKt.java", GEO_FACADE)];
+    let Some((f, file)) = maven_fixture_with("gotostubaar", &java, None, kt, true, None) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "locateAll(1", 0);
+    let p = tab(&h).path.to_string_lossy().to_string();
+    assert!(p.ends_with("geo-1.0.aar!/demo/geo/LocateKt.java (no source)"), "{p} / {}", h.state().status);
+}
+
 #[test]
 fn e2e_goto_follows_nested_classes_and_supertypes_into_a_downloaded_sources_jar() {
     let kt = "package com.demo.loc\n\nimport demo.geo.Locator\n\nfun find(l: Locator, s: Locator.Spot) {\n    s.pin(2)\n    l.reset(true)\n}\n";
