@@ -464,6 +464,9 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
     // met could be older than what another library needs, e.g. androidx.activity for activity-compose). A
     // version only goes up, so a circle of dependencies ends too.
     let mut best: HashMap<String, (Option<usize>, VersionKey)> = HashMap::new();
+    // per group:name of the artifact found, its place: a multiplatform root (`ui-test`) gives its
+    // -android variant, and asking for `ui-test-android` itself must not add that library again
+    let mut slot: HashMap<String, usize> = HashMap::new();
     while let Some((g, a, v)) = queue.pop_front() {
         let ga = format!("{g}:{a}");
         let asked = v.as_deref().map(version_key);
@@ -476,6 +479,21 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
             best.entry(ga).or_default();
             continue;
         };
+        let (found_ga, version) = art.id.rsplit_once(':').unwrap_or((&art.id, ""));
+        let found = version_key(version);
+        let place = match (place, slot.get(found_ga)) {
+            // the same library under another name: keep the higher version, in its one place
+            (None, Some(&j)) => {
+                let kept = version_key(arts[j].id.rsplit(':').next().unwrap_or(""));
+                if found <= kept {
+                    best.insert(ga, (Some(j), asked.unwrap_or_default().max(kept)));
+                    continue;
+                }
+                Some(j)
+            }
+            (place, _) => place,
+        };
+        slot.insert(found_ga.to_string(), place.unwrap_or(arts.len()));
         for f in &art.files {
             if f.extension().is_some_and(|e| e == "pom")
                 && let Ok(p) = std::fs::read_to_string(f)
@@ -489,7 +507,6 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
                 queue.extend(module_android_deps(&m));
             }
         }
-        let found = version_key(art.id.rsplit(':').next().unwrap_or(""));
         let had = asked.unwrap_or_default().max(found);
         best.insert(ga, (Some(place.unwrap_or(arts.len())), had));
         match place {
@@ -1044,6 +1061,52 @@ pub(crate) mod tests {
         );
         assert!(libs.named("CoreButton").next().unwrap().composable);
         assert!(libs.named("hidden").next().is_none());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A multiplatform root (`x`, its pom names `x-android`) and its -android variant asked again are
+    /// one library: one entry, its names not ambiguous, the higher version kept. Another library with
+    /// the same name still makes it ambiguous.
+    #[test]
+    fn a_root_and_its_android_variant_are_one_library() {
+        let home = std::env::temp_dir().join(format!("droid-lite-gradle-variant-{}", std::process::id()));
+        let c = home.join("caches/modules-2/files-2.1");
+        let lib = |group: &str, name: &str, version: &str, deps: &str, kt: Option<&str>| {
+            let d = c.join(group).join(name).join(version).join("h");
+            std::fs::create_dir_all(&d).unwrap();
+            let dep = |n: &str| format!("<dependency><groupId>demo.x</groupId><artifactId>{n}</artifactId><version>{version}</version></dependency>");
+            let deps: String = deps.split_whitespace().map(dep).collect();
+            std::fs::write(d.join(format!("{name}-{version}.pom")), format!("<project><dependencies>{deps}</dependencies></project>")).unwrap();
+            if let Some(kt) = kt {
+                jar(&d.join(format!("{name}-{version}.jar")), &[]);
+                jar(&d.join(format!("{name}-{version}-sources.jar")), &[("demo/x/Steps.kt".into(), kt.as_bytes().to_vec())]);
+            }
+        };
+        let step = Some("package demo.x\nfun step() {}\n");
+        let run = |deps: &str| {
+            let root = home.join("project");
+            std::fs::create_dir_all(root.join("gradle")).unwrap();
+            std::fs::write(root.join("gradle/libs.versions.toml"), format!("[libraries]\n{deps}")).unwrap();
+            let _guard = crate::app::test_lock();
+            // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
+            unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+            let libs = index(&root, &[]);
+            unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+            libs
+        };
+        let _ = std::fs::remove_dir_all(&home);
+        lib("demo.x", "x", "1.0", "x-android", None);
+        lib("demo.x", "x-android", "1.0", "", step);
+        lib("demo.x", "x-android", "2.0", "", step);
+        lib("demo.other", "other", "1.0", "", step);
+        let x = "x = { module = \"demo.x:x\", version = \"1.0\" }\n";
+        let libs = run(x);
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false), "the root's pom names its variant");
+        let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"2.0\" }}\n"));
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false), "asked again, higher");
+        assert!(libs.named("step").next().unwrap().artifact.ends_with("x-android:2.0"));
+        let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
         std::fs::remove_dir_all(&home).ok();
     }
 
