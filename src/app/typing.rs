@@ -314,15 +314,23 @@ fn line_comment(line: &str) -> Option<usize> {
             }
             '"' if block == 0 => quoted = !quoted,
             _ if quoted => {}
-            // a char literal: `'"'`, `'\''`
+            // a char literal (`'"'`, `'\''`, `'\u0041'`); an apostrophe in prose (`doesn't`) is none
             '\'' if block == 0 => {
-                while let Some((_, n)) = chars.next() {
-                    match n {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '\'' => break,
-                        _ => {}
+                let rest = &line[i + 1..];
+                let len = match rest.strip_prefix('\\') {
+                    Some(esc) => esc
+                        .char_indices()
+                        .skip(1)
+                        .find(|&(_, c)| c == '\'')
+                        .map(|(j, _)| j + 1),
+                    None => {
+                        let mut cs = rest.chars();
+                        cs.next().filter(|_| cs.next() == Some('\'')).map(char::len_utf8)
+                    }
+                };
+                if let Some(len) = len.filter(|&l| l <= 6) {
+                    while chars.peek().is_some_and(|&(j, _)| j <= i + 1 + len) {
+                        chars.next();
                     }
                 }
             }
@@ -346,7 +354,8 @@ fn member_call_reads_the_text_before_the_name() {
     let at = |t: &str| member_call(t, t.find("step").unwrap() + 1);
     for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()",
         "x. // c\n    step()", "x./* o /* i */ o */step()", "\"a//b\".step()", "x. // a\n // b\n step()",
-        "x. /* see https://example.com */ step()", "f('\"'). // c\n step()"] {
+        "x. /* see https://example.com */ step()", "f('\"'). // c\n step()",
+        "/* a\n doesn't */ x. // advance\n step()", "f('\\''). // c\n step()"] {
         assert!(at(t), "{t:?}");
     }
     for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()",
