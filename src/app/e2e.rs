@@ -12951,6 +12951,10 @@ fn e2e_r5_ordinary_stub_reuses_its_text_after_a_retry() {
     assert!(h.state().status.contains("offline"), "the reason is in the status, not the stub");
     let longer = "offline and the SDK repository is still unreachable";
     fail(longer);
+    let a = h.state_mut();
+    a.tabs[a.active].goto = Some(0); // the retry must move the cursor back to the method
+    steps(&mut h, 2);
+    assert_eq!(tab(&h).cursor, 0);
     for (_, at) in h.state_mut().fetches.ended.values_mut() {
         *at -= Duration::from_secs(601);
     }

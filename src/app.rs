@@ -2340,7 +2340,7 @@ impl App {
                                 })
                         }) {
                             // a function listed by two archives may sit in another facade in each
-                            Some(s) if s.kind.is_type() || !self.libs.ambiguous(&format!("{}.{word}", s.package)) => {
+                            Some(s) if s.kind.is_type() || !self.libs.ambiguous(&s.qualified()) => {
                                 self.open_class_stub(s.archive.to_path_buf(), s.package.to_string(), word, s.kind.is_type())
                             }
                             _ => self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail),
@@ -5086,7 +5086,7 @@ impl App {
                         let picked = select.take();
                         let range = match &picked {
                             Some(r) => CCursorRange::two(
-                                CCursor::new(text[..r.start.min(text.len())].chars().count()),
+                                CCursor::new(text[..(0..=r.start.min(target)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)].chars().count()),
                                 CCursor::new(ci),
                             ),
                             None => CCursorRange::one(CCursor::new(ci)),
