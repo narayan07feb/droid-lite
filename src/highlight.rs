@@ -129,12 +129,9 @@ fn append(
     }
 }
 
-/// Applies one contiguous edit to a coloured job without re-colouring the file: sections before
-/// the edit stay, sections after it shift, and the edited span takes the colour of the section it
-/// starts in. A full re-colour follows once typing pauses.
-pub fn patch(job: &mut LayoutJob, new: &str) {
-    use egui::text::ByteIndex as B;
-    let old = job.text.as_str();
+/// The one changed byte span between `old` and `new`, on char boundaries: `(start, old_end,
+/// new_end)`, so `old[start..old_end]` became `new[start..new_end]`.
+pub fn edit_span(old: &str, new: &str) -> (usize, usize, usize) {
     let mut start = old
         .bytes()
         .zip(new.bytes())
@@ -154,7 +151,35 @@ pub fn patch(job: &mut LayoutJob, new: &str) {
     while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
         suffix -= 1;
     }
-    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    (start, old.len() - suffix, new.len() - suffix)
+}
+
+/// Moves a range of the old text over an edit from `edit_span` by the rules `patch` moves a
+/// section by, so a stored underline stays where `patch` draws it. A range inside deleted text
+/// becomes empty at the edit; it is never dropped.
+pub fn shift(
+    r: &Range<usize>,
+    (start, old_end, new_end): (usize, usize, usize),
+    old_len: usize,
+) -> Range<usize> {
+    let (a, b) = (r.start, r.end.max(r.start));
+    if b <= start {
+        // `patch` grows the section before a pure insertion only at the end of the text
+        let grows = b == start && start == old_len && old_end == start && new_end > start;
+        a..if grows { new_end } else { b }
+    } else if a >= old_end && a > start {
+        a - old_end + new_end..b - old_end + new_end
+    } else {
+        a.min(start)..if b >= old_end { b - old_end + new_end } else { new_end }
+    }
+}
+
+/// Applies one contiguous edit to a coloured job without re-colouring the file: sections before
+/// the edit stay, sections after it shift, and the edited span takes the colour of the section it
+/// starts in. A full re-colour follows once typing pauses.
+pub fn patch(job: &mut LayoutJob, new: &str) {
+    use egui::text::ByteIndex as B;
+    let (start, old_end, new_end) = edit_span(&job.text, new);
     let mut out: Vec<egui::text::LayoutSection> = Vec::with_capacity(job.sections.len());
     let mut merged: Option<usize> = None; // index in `out` of the section that took the edit
     for mut sec in std::mem::take(&mut job.sections) {
@@ -328,6 +353,30 @@ mod bg_tests {
         let see = egui::Color32::from_rgba_unmultiplied(0xE0, 0xA0, 0x30, 50);
         let job = super::job("val count = 1", egui::FontId::monospace(13.0), &[], &[(4..9, see)]);
         assert_eq!(colour(&job, see), [crate::theme::t().text].into());
+    }
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::*;
+
+    /// "bb" of "aa bb cc" (3..5) after each edit, as `patch` moves the section of "bb".
+    #[test]
+    fn a_range_moves_like_its_section() {
+        for (new, want) in [
+            ("zaa bb cc", 4..6), // before it
+            ("aa bxb cc", 3..6), // inside: it grows
+            ("aa xbb cc", 3..6), // at its start: it takes the key
+            ("aa bbx cc", 3..5), // at its end: the next section takes it
+            ("aa bb ccz", 3..5), // after it
+            ("aa  cc", 3..3),    // deleted: empty at the edit, kept
+            ("a", 1..1),         // all after the first byte deleted
+        ] {
+            let span = edit_span("aa bb cc", new);
+            assert_eq!(shift(&(3..5), span, 8), want, "{new}");
+        }
+        // a pure insertion at the very end grows the range that ends there, as `patch` does
+        assert_eq!(shift(&(3..5), edit_span("aa bb", "aa bbx"), 5), 3..6);
     }
 }
 
