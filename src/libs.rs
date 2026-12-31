@@ -277,8 +277,13 @@ fn find_artifact(cache: &Path, group: &str, name: &str, version: Option<&str>) -
         (None, Some((id, files))) => Some(Artifact { id, files }),
         // no code in the wanted version nor a -android/-jvm variant (Gradle resolved this version but
         // used another one): the best cached version with code, so the library is not lost
-        (Some((id, files)), None) => match version_with_code(cache, group, name, version) {
-            Some((id, code)) => Some(Artifact { id, files: code }),
+        // (its pom and .module still say what the wanted version depends on)
+        (Some((id, mut files)), None) => match version_with_code(cache, group, name, version) {
+            Some((id, code)) => {
+                files.retain(|f| !f.extension().is_some_and(|e| e == "jar" || e == "aar"));
+                files.extend(code);
+                Some(Artifact { id, files })
+            }
             None => Some(Artifact { id, files }),
         },
         (None, None) => None,
@@ -1133,10 +1138,13 @@ pub(crate) mod tests {
         // a version with only its javadoc cached is no code: the index keeps a version that has names
         let d = c.join("demo.x/x-android/4.0/h");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("x-android-4.0.pom"), "<project></project>").unwrap();
+        let y = "<dependency><groupId>demo.x</groupId><artifactId>y</artifactId><version>4.0</version></dependency>";
+        std::fs::write(d.join("x-android-4.0.pom"), format!("<project><dependencies>{y}</dependencies></project>")).unwrap();
         jar(&d.join("x-android-4.0-javadoc.jar"), &[("index.html".into(), b"<html/>".to_vec())]);
+        lib("demo.x", "y", "4.0", "", Some("package demo.y\nfun yonder() {}\n"));
         let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"4.0\" }}\n"));
-        assert!(libs.named("step").next().is_some_and(|s| !s.artifact.ends_with(":4.0")), "a version with names, not the javadoc-only one");
+        assert!(libs.named("step").next().is_some_and(|s| s.artifact.ends_with("x-android:3.0")), "the next cached version with names");
+        assert!(libs.named("yonder").next().is_some(), "what the wanted version's pom depends on");
         assert!(!libs.ambiguous("demo.x.step"));
         let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
         assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
