@@ -303,16 +303,38 @@ fn skip_back(mut text: &str) -> &str {
     }
 }
 
-/// Where a `//` comment starts on one line, outside a string literal.
+/// Where a `//` comment starts on one line, outside a string, a char literal and a `/* */` comment.
 fn line_comment(line: &str) -> Option<usize> {
-    let (mut quoted, mut chars) = (false, line.char_indices().peekable());
+    let (mut quoted, mut block, mut chars) = (false, 0, line.char_indices().peekable());
     while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
         match c {
             '\\' if quoted => {
                 chars.next();
             }
-            '"' => quoted = !quoted,
-            '/' if !quoted && chars.peek().is_some_and(|&(_, n)| n == '/') => return Some(i),
+            '"' if block == 0 => quoted = !quoted,
+            _ if quoted => {}
+            // a char literal: `'"'`, `'\''`
+            '\'' if block == 0 => {
+                while let Some((_, n)) = chars.next() {
+                    match n {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '\'' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '/' if next == Some('*') => {
+                block += 1;
+                chars.next();
+            }
+            '*' if block > 0 && next == Some('/') => {
+                block -= 1;
+                chars.next();
+            }
+            '/' if block == 0 && next == Some('/') => return Some(i),
             _ => {}
         }
     }
@@ -323,7 +345,8 @@ fn line_comment(line: &str) -> Option<usize> {
 fn member_call_reads_the_text_before_the_name() {
     let at = |t: &str| member_call(t, t.find("step").unwrap() + 1);
     for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()",
-        "x. // c\n    step()", "x./* o /* i */ o */step()", "\"a//b\".step()", "x. // a\n // b\n step()"] {
+        "x. // c\n    step()", "x./* o /* i */ o */step()", "\"a//b\".step()", "x. // a\n // b\n step()",
+        "x. /* see https://example.com */ step()", "f('\"'). // c\n step()"] {
         assert!(at(t), "{t:?}");
     }
     for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()",
