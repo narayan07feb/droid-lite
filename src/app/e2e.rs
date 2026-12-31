@@ -11187,11 +11187,11 @@ const GEO_JAVA: &str = "package demo.geo;\n\npublic class Locator extends Base {
 const GEO_BASE: &str = "package demo.geo;\n\npublic class Base {\n    public void reset(boolean hard) {}\n}\n";
 
 /// A Kotlin file facade as javac can make it: a class named `…Kt` with a static method.
-const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n    public static int locateAll(int level) { return level; }\n}\n";
+const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n    public static int locateAll(int level) { return level; }\n    public static int locateEverything(int level) { return level; }\n}\n";
 
 #[test]
 fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_when_imported() {
-    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\n\nfun find(l: Locator) {\n    locateAll(1)\n}\n";
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\nimport demo.geo.locateEverything\n\nfun find(l: Locator) {\n    locateAll(1)\n    locateEverything(3)\n}\n";
     let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), ("demo/geo/LocateKt.java", GEO_FACADE)];
     let Some((f, file)) = maven_fixture("gotostub", &java, None, kt) else { return };
     let mut h = f.harness();
@@ -11203,6 +11203,9 @@ fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_whe
     assert!(tab(&h).readonly);
     assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateAll("), "{}", &tab(&h).text[tab(&h).cursor..]);
     assert_eq!(h.state().fetches.started, 0, "no download from a name guess");
+    // another function of that facade: the open stub is reused, and its offsets fit its text
+    goto_at(&mut h, &file, "locateEverything(3", 0);
+    assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateEverything("), "{}", &tab(&h).text[tab(&h).cursor..]);
     // a class named in the file: its stub
     goto_at(&mut h, &file, "Locator) {", 0);
     let p = tab(&h).path.to_string_lossy().to_string();

@@ -643,6 +643,8 @@ impl App {
         self.active = i;
         self.tabs[i].goto = at;
         self.status = why;
+        // the end of the jump, not the user moving on: kotlin-lsp's answer for it may still come
+        self.nav_seen.0 = Some(path);
     }
 }
 
@@ -1628,13 +1630,16 @@ impl Lookup {
 /// [`App::open_class_stub`]'s worker: the stub at the class, or at the function's first overload.
 fn class_stub(archive: &Path, package: &str, name: &str, is_type: bool) -> Looked {
     let found = if is_type {
-        let entry = libsrc::class_entry(&if package.is_empty() { name.to_string() } else { format!("{package}.{name}") });
+        // the index lists no nested class, so the class file is the package's folder and the name
+        let entry = format!("{}{name}.class", package.replace('.', "/") + if package.is_empty() { "" } else { "/" });
         libsrc::class_bytes(archive, &entry).map(|b| (entry, b))
     } else {
         libsrc::facade_with(archive, package, name)
     };
-    let why = format!("`{name}`: no sources downloaded; signatures from the class file");
-    let Some((entry, text)) = found.and_then(|(e, b)| Some((e, libsrc::stub(&b, &why)?))) else {
+    // the same text for every name in the class: a stub already open is reused with its offsets
+    let note = "no sources downloaded: signatures from the class file";
+    let why = format!("`{name}`: {note}");
+    let Some((entry, text)) = found.and_then(|(e, b)| Some((e, libsrc::stub(&b, note)?))) else {
         return Looked::NotFound(format!("`{name}`: no sources downloaded, and no class file to show"), None);
     };
     let path = PathBuf::from(format!(

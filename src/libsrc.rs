@@ -1449,9 +1449,10 @@ pub fn class_bytes(archive: &Path, entry: &str) -> Option<Vec<u8>> {
     read(&mut z, entry)
 }
 
-/// The Kotlin file facade (`pkg/BoxKt.class`) in `archive` whose static methods include the
-/// top-level function `name` (a name mangled for inline-class parameters, `Box-xyz`, counts, as
-/// the library index reads it): its entry and bytes.
+/// The one public Kotlin file facade (`pkg/BoxKt.class`) in `archive` whose static methods include
+/// the top-level function `name` (a name mangled for inline-class parameters, `Box-xyz`, counts, as
+/// the library index reads it): its entry and bytes. Two facades with that name give None: the
+/// call's arguments would have to choose.
 pub fn facade_with(archive: &Path, package: &str, name: &str) -> Option<(String, Vec<u8>)> {
     fn scan<R: std::io::Read + std::io::Seek>(
         z: &mut zip::ZipArchive<R>,
@@ -1466,16 +1467,19 @@ pub fn facade_with(archive: &Path, package: &str, name: &str) -> Option<(String,
             })
             .map(String::from)
             .collect();
-        facades.into_iter().find_map(|n| {
+        let mut fits = facades.into_iter().filter_map(|n| {
             let e = z.by_name(&n).ok()?;
             if e.size() > MAX_CLASS {
                 return None;
             }
             let mut v = Vec::new();
             std::io::Read::read_to_end(&mut std::io::Read::take(e, MAX_CLASS), &mut v).ok()?;
-            let c = crate::classfile::parse(&v)?;
+            // as the index: a multifile part (`XKt__YKt`) or another hidden facade is not listed
+            let c = crate::classfile::parse(&v).filter(|c| c.public)?;
             c.statics.iter().any(|(m, _)| m.split('-').next() == Some(name)).then_some((n, v))
-        })
+        });
+        let one = fits.next()?;
+        fits.next().is_none().then_some(one)
     }
     let dir = match package {
         "" => String::new(),

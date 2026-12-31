@@ -2332,9 +2332,11 @@ impl App {
                         match s.filter(|s| {
                             *syms.package == *s.package
                                 || syms.imports.iter().any(|i| {
-                                    i.strip_prefix(&*s.package)
-                                        .and_then(|r| r.strip_prefix('.'))
-                                        .is_some_and(|r| r == word || r == "*")
+                                    let rest = match &*s.package {
+                                        "" => Some(&**i),
+                                        p => i.strip_prefix(p).and_then(|r| r.strip_prefix('.')),
+                                    };
+                                    rest.is_some_and(|r| r == word || r == "*")
                                 })
                         }) {
                             Some(s) => self.open_class_stub(
