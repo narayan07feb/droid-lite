@@ -5083,10 +5083,17 @@ impl App {
                         }
                         let ci = text[..target].chars().count();
                         let mut st = out.state.clone();
-                        let picked = select.take();
+                        // a selection start on a letter boundary too, the same for egui and the tab
+                        let picked = select.take().map(|r| {
+                            let mut a = r.start.min(target);
+                            while !text.is_char_boundary(a) {
+                                a -= 1;
+                            }
+                            a..target
+                        });
                         let range = match &picked {
                             Some(r) => CCursorRange::two(
-                                CCursor::new(text[..(0..=r.start.min(target)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)].chars().count()),
+                                CCursor::new(text[..r.start].chars().count()),
                                 CCursor::new(ci),
                             ),
                             None => CCursorRange::one(CCursor::new(ci)),
@@ -5102,10 +5109,9 @@ impl App {
                             r.expand2(egui::vec2(0.0, row_h * 6.0)),
                             Some(Align::Center),
                         );
-                        *cursor = target.min(text.len());
+                        *cursor = target;
                         // a find match stays selected; a plain jump has no selection
-                        *selection =
-                            picked.map_or(*cursor..*cursor, |r| r.start.min(*cursor)..*cursor);
+                        *selection = picked.unwrap_or(target..target);
                     } else if let Some(r) = out.cursor_range {
                         let at = byte_of_char(text, r.primary.index.0);
                         user_moved |= at != *cursor;
