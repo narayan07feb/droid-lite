@@ -11191,7 +11191,7 @@ const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n  
 
 #[test]
 fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_when_imported() {
-    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\nimport demo.geo.locateEverything\n\nfun find(l: Locator) {\n    locateAll(1)\n    locateEverything(3)\n}\n";
+    let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\nimport demo.geo.locateEverything\n\nfun find(l: Locator) {\n    locateAll(1)\n    locateEverything(3)\n    l.locate(\"a\", 1L)\n}\n";
     let java = [("demo/geo/Locator.java", GEO_JAVA), ("demo/geo/Base.java", GEO_BASE), ("demo/geo/LocateKt.java", GEO_FACADE)];
     let Some((f, file)) = maven_fixture("gotostub", &java, None, kt) else { return };
     let mut h = f.harness();
@@ -11205,11 +11205,19 @@ fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_whe
     assert_eq!(h.state().fetches.started, 0, "no download from a name guess");
     // another function of that facade: the open stub is reused, and its offsets fit its text
     goto_at(&mut h, &file, "locateEverything(3", 0);
+    assert!(tab(&h).path.to_string_lossy().ends_with("LocateKt.java (no source)"), "{}", h.state().status);
     assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateEverything("), "{}", &tab(&h).text[tab(&h).cursor..]);
     // a class named in the file: its stub
     goto_at(&mut h, &file, "Locator) {", 0);
     let p = tab(&h).path.to_string_lossy().to_string();
     assert!(p.ends_with("geo-1.0.jar!/demo/geo/Locator.java (no source)"), "{p} / {}", h.state().status);
+    // a call into that class, its sources not in the repository: the call's stub (another note)
+    // replaces the open one, so its offset fits the text shown
+    goto_at(&mut h, &file, "locate(\"a\"", 0);
+    wait(&mut h, "the call's stub at its method", |a| {
+        let t = &a.tabs[a.active];
+        t.path.to_string_lossy().ends_with("Locator.java (no source)") && t.text[t.cursor..].starts_with("locate(String")
+    });
     // not imported, other package: the name guess opens nothing
     let other = f.path("app/src/main/java/com/demo/loc/Other.kt");
     std::fs::write(&other, "package com.demo.loc\n\nfun other() {\n    locateAll(2)\n}\n").unwrap();

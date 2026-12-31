@@ -627,8 +627,9 @@ impl App {
             self.forward.clear();
         }
         let i = match self.tabs.iter().position(|t| t.path == path) {
-            Some(i) => i,
-            None => {
+            Some(i) if self.tabs[i].text == text => i,
+            // a stub of the same class from another jump has another note: `at` is in this text
+            open => {
                 if self.fetches.stubs.len() >= 50 {
                     self.fetches.stubs.clear(); // a few kept is enough for Back and Recent files
                 }
@@ -636,8 +637,16 @@ impl App {
                 let mut tab = Tab::open(&path, text);
                 tab.readonly = true;
                 tab.reanalyse();
-                self.tabs.push(tab);
-                self.tabs.len() - 1
+                match open {
+                    Some(i) => {
+                        self.tabs[i] = tab;
+                        i
+                    }
+                    None => {
+                        self.tabs.push(tab);
+                        self.tabs.len() - 1
+                    }
+                }
             }
         };
         self.active = i;
