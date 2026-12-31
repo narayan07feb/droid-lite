@@ -849,6 +849,13 @@ fn read_other(path: &Path) -> Result<String, String> {
 }
 
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
+    let mut l = found_line_on(path, text, o, 0);
+    l.line = text[..l.offset].matches('\n').count() + 1;
+    l
+}
+
+/// The found line at `o`, with its line number given (many hits in one file count on from the last).
+fn found_line_on(path: &Path, text: &str, o: usize, line: usize) -> FoundLine {
     // an offset from another version of the file is kept inside this one
     let mut o = o.min(text.len());
     while !text.is_char_boundary(o) {
@@ -859,7 +866,7 @@ fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
     FoundLine {
         path: path.to_path_buf(),
         offset: o,
-        line: text[..o].matches('\n').count() + 1,
+        line,
         text: text[ls..le].trim().chars().take(160).collect(),
         access: None,
     }
@@ -2655,7 +2662,21 @@ impl App {
                         .filter(|&o| !code_refs || word_bounds(&text, o) == (o, o + word.len()))
                         .collect()
                 };
-                out.extend(hits.into_iter().map(|o| found_line(&f, &text, o)));
+                // the cap holds inside one file too, and lines count on from the last hit (hits go left
+                // to right), so a file with many matches costs one pass
+                let (mut at, mut line) = (0, 1);
+                for o in hits.into_iter().take(5000 - out.len()) {
+                    if stale() {
+                        return;
+                    }
+                    let o = o.min(text.len());
+                    if o < at {
+                        (at, line) = (0, 1);
+                    }
+                    line += text.as_bytes()[at..o].iter().filter(|&&b| b == b'\n').count();
+                    at = o;
+                    out.push(found_line_on(&f, &text, o, line));
+                }
                 if out.len() >= 5000 {
                     break;
                 }

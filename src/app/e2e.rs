@@ -14585,7 +14585,6 @@ fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
     assert_eq!(lines, vec![5, 7], "the remember lint moved down with its line");
 }
 
-/// A file of 20 lines with diagnostics at `marks` (a word to find, then a byte offset into it).
 #[test]
 fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
     let f = Fixture::new("find-case");
@@ -14627,6 +14626,24 @@ fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
     assert_eq!(lines(&mut h, "toMutableList", true), [("kt", 1), ("xml", 1)]);
 }
 
+#[test]
+fn e2e_find_in_files_stops_at_5000_lines_inside_one_file() {
+    let f = Fixture::new("find-cap");
+    let kt = f.path("app/src/main/java/com/demo/Many.kt");
+    std::fs::create_dir_all(kt.parent().unwrap()).unwrap();
+    // 6,000 matches in one file, two on each line
+    std::fs::write(&kt, "aA\n".repeat(3000)).unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().search_project("a".into(), false, None, &ctx);
+    wait(&mut h, "search", |a| a.find_rx.is_none());
+    let found: Vec<usize> = h.state().found.iter().filter(|l| l.path == kt).map(|l| l.line).collect();
+    assert_eq!(found.len(), 5000, "the cap holds inside one file");
+    assert_eq!((found[0], found[1], found[2]), (1, 1, 2), "two hits on one line, then the next line");
+    assert_eq!(found[4999], 2500, "line numbers count on from the last hit");
+}
+
+/// A file of 20 lines with diagnostics at `marks` (a word to find, then a byte offset into it).
 fn diag_file(name: &str, marks: &[(&str, usize)]) -> (Fixture, Harness<'static, App>, String) {
     let f = Fixture::new(name);
     let p = f.path("app/src/main/java/com/demo/Marks.kt");

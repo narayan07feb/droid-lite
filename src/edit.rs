@@ -154,7 +154,9 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
     if word.is_empty() {
         return out;
     }
-    if word.is_ascii() {
+    // K (Kelvin sign), ſ, İ and ı match k, s and i, so those need the letter path in a non-ASCII text
+    let k_s_i = word.bytes().any(|b| matches!(b | 0x20, b'k' | b's' | b'i'));
+    if word.is_ascii() && (text.is_ascii() || !k_s_i) {
         // an ASCII byte never occurs inside a longer UTF-8 letter, so each match starts on a char
         let (t, w) = (text.as_bytes(), word.as_bytes());
         let mut i = 0;
@@ -168,7 +170,16 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
         }
         return out;
     }
-    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    // as Java's regionMatches: same upper case or same lower case, one letter each (İ lowers to i)
+    let up = |c: char| {
+        let mut u = c.to_uppercase();
+        match (u.next(), u.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    };
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let same = |a: char, b: char| a == b || up(a) == up(b) || low(a) == low(b);
     let mut next = 0;
     for (o, _) in text.char_indices() {
         if o < next {
@@ -349,6 +360,12 @@ mod tests {
         assert_eq!(find_ignoring_case("aaaa", "aa"), [0, 2], "no overlap, as match_indices");
         assert_eq!(find_ignoring_case("fooFOOfoo", "FOO"), [0, 3, 6]);
         assert!(find_ignoring_case("x", "").is_empty());
+        // each pair matches both ways
+        for (a, b) in [("k", "\u{212A}"), ("i", "İ"), ("i", "ı"), ("σ", "ς"), ("s", "ſ"), ("ä", "Ä")] {
+            assert_eq!(find_ignoring_case(&format!("x {b}"), a), [2], "{a} finds {b}");
+            assert_eq!(find_ignoring_case(&format!("x {a}"), b), [2], "{b} finds {a}");
+        }
+        assert!(find_ignoring_case("straße", "STRASSE").is_empty(), "ß is one letter, SS two");
     }
 
     const T: &str = "a\n    b\n    c\nd";
