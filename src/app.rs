@@ -68,7 +68,13 @@ struct Tab {
     /// Shared with the index (no copy per typing pause).
     syms: Arc<FileSyms>,
     lints: Vec<Lint>,
-    diagnostics: Vec<(usize, u8, String)>,
+    /// Each underline stored once when the diagnostics arrive, then moved with each edit.
+    diagnostics: Vec<(std::ops::Range<usize>, u8, String)>,
+    /// The text the diagnostic ranges are for, and a new number for each new set.
+    diag_text: String,
+    diag_gen: u64,
+    /// The text the set came for and its ranges: an undo back to that text gets them back.
+    diag_set: (String, Vec<std::ops::Range<usize>>),
     /// One message per problem line, painted at its end, and the key of the problems it was made
     /// for: made again only when they change (an analysis), never per frame or per keystroke.
     line_problems: (u64, Vec<(usize, u8, String)>),
@@ -112,21 +118,23 @@ struct Tab {
 fn list_line_problems(tab: &mut Tab, build: &[(usize, u8, String)]) {
     // the same problems as the Problems list and the count, one message per line; LSP severity
     // 1 error, 2 warning, 3 information, 4 hint
-    let probs = || {
+    let sev = |s: u8| match s { 1 => 0_u8, 2 => 1, _ => 2 };
+    let fixed = || {
         tab.lints
             .iter()
             .map(|l| (l.offset, if l.severity == Severity::Warning { 1_u8 } else { 2 }, &*l.message))
-            .chain(build.iter().chain(&tab.diagnostics).map(|(o, s, m)| {
-                (*o, match *s { 1 => 0_u8, 2 => 1, _ => 2 }, &**m)
-            }))
+            .chain(build.iter().map(|(o, s, m)| (*o, sev(*s), &**m)))
     };
-    // keyed on the problems and the last analysis, not on each keystroke: while typing their
-    // offsets wait for the next analysis (as the underline does); a new analysis lists them
-    // again, so a new line above a problem that kept its offset moves the message too
+    let probs = || fixed().chain(tab.diagnostics.iter().map(|(r, s, m)| (r.start, sev(*s), &**m)));
+    // keyed on the problems and the last analysis, not on each keystroke: while typing the lint
+    // offsets wait for the next analysis and the diagnostics count by their set; a new analysis
+    // lists them again, so a new line above a problem moves its message too
     let pkey = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        probs().for_each(|p| p.hash(&mut h));
+        // the diagnostics by their set: their move with each edit lists nothing again
+        fixed().for_each(|p| p.hash(&mut h));
+        tab.diag_gen.hash(&mut h);
         tab.analysed.hash(&mut h);
         h.finish()
     };
@@ -369,6 +377,9 @@ impl Tab {
             syms: Arc::default(),
             lints: Vec::new(),
             diagnostics: Vec::new(),
+            diag_text: String::new(),
+            diag_gen: 0,
+            diag_set: (String::new(), Vec::new()),
             line_problems: (0, Vec::new()),
             cache: None,
             recolor: false,
@@ -398,6 +409,45 @@ impl Tab {
     fn mark_edited(&mut self) {
         self.rev = new_rev();
         self.dirty_since = Some(Instant::now());
+    }
+
+    /// New diagnostics (start offsets in the current text) replace the old ones; each underline
+    /// ends at the end of its word in this text.
+    fn set_diagnostics(&mut self, diags: Vec<(usize, u8, String)>) {
+        self.diagnostics = diags
+            .into_iter()
+            .map(|(o, s, m)| (o..word_bounds(&self.text, o).1.max(o + 1), s, m))
+            .collect();
+        self.diag_text = if self.diagnostics.is_empty() { String::new() } else { self.text.clone() };
+        self.diag_set = (self.diag_text.clone(), self.diagnostics.iter().map(|d| d.0.clone()).collect());
+        self.diag_gen = new_rev();
+        self.recolor = true;
+    }
+
+    /// Moves the diagnostic ranges over the edits since they were stored, by the rules
+    /// `highlight::patch` moves the colours by, so underline, hover and list stay on their word.
+    /// Where `patch` cannot draw the same (an edit over a range's edge, or several edits at once)
+    /// the next layout re-colours from the moved ranges.
+    fn follow_edits(&mut self) {
+        if self.diagnostics.is_empty() || self.diag_text == self.text {
+            return;
+        }
+        if self.text == self.diag_set.0 {
+            // back to the text they came for (an undo): their own ranges again
+            for (d, r) in self.diagnostics.iter_mut().zip(&self.diag_set.1) {
+                d.0 = r.clone();
+            }
+            self.recolor = true;
+        } else {
+            let span = highlight::edit_span(&self.diag_text, &self.text);
+            let old_len = self.diag_text.len();
+            for d in &mut self.diagnostics {
+                let (r, exact) = highlight::shift(&d.0, span, old_len);
+                d.0 = r;
+                self.recolor |= !exact;
+            }
+        }
+        self.diag_text.clone_from(&self.text);
     }
 
     fn reanalyse(&mut self) {
@@ -1517,7 +1567,7 @@ impl App {
             self.lsp_tried = false;
             self.lsp_every_variant = false;
             self.lsp_found = None;
-            self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
+            self.tabs.iter_mut().for_each(|t| t.set_diagnostics(Vec::new()));
         } else if self.tabs.iter().any(|t| is_code(&t.path)) {
             self.start_lsp();
         }
@@ -2919,7 +2969,7 @@ impl App {
                     self.notice(lsp_exit_line(&name, code, &reason));
                     self.lsp = None; // not started again: it would end the same way
                     // its errors would stay for ever: nothing is left to take them back
-                    self.tabs.iter_mut().for_each(|t| t.diagnostics.clear());
+                    self.tabs.iter_mut().for_each(|t| t.set_diagnostics(Vec::new()));
                     break;
                 }
                 lsp::Event::References(locs) => {
@@ -2945,10 +2995,11 @@ impl App {
                 }
                 lsp::Event::Diagnostics(path, diags) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
-                        t.diagnostics = diags
+                        let diags = diags
                             .into_iter()
                             .map(|(l, c, s, m)| (lsp::offset(&t.text, l, c), s, m))
                             .collect();
+                        t.set_diagnostics(diags);
                         t.recolor = true;
                     }
                 }
@@ -4669,6 +4720,10 @@ impl App {
         // a running checkout may rewrite the file: no edits until it ends
         let locked = self.checkout_busy();
         let tab = &mut self.tabs[self.active];
+        tab.follow_edits();
+        // a full re-colour made in a key's frame used marks for the text before the key: do it again
+        let pre_key = tab.recolor.then(|| tab.text.clone());
+        let diag_gen = tab.diag_gen;
         let id = egui::Id::unique(("editor", &tab.path));
         let mut marks: Vec<(std::ops::Range<usize>, Color32)> = tab
             .lints
@@ -4703,12 +4758,14 @@ impl App {
                 if *s == 1 { error() } else { warn() },
             )
         }));
-        marks.extend(tab.diagnostics.iter().map(|(o, s, _)| {
-            (
-                *o..*o + word_bounds(&tab.text, *o).1.saturating_sub(*o).max(1),
-                if *s == 1 { error() } else { warn() },
-            )
-        }));
+        // the diagnostics move with each edit as `patch` moves their colours: keyed on their set
+        let fixed_marks = marks.len();
+        marks.extend(
+            tab.diagnostics
+                .iter()
+                .filter(|(r, _, _)| !r.is_empty()) // all its text deleted: `job` would underline the word around it
+                .map(|(r, s, _)| (r.clone(), if *s == 1 { error() } else { warn() })),
+        );
         list_line_problems(tab, &build);
         // background highlights: find matches and the bracket pair at the cursor
         let mut bg: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
@@ -4812,12 +4869,14 @@ impl App {
             selection,
             lints,
             diagnostics,
+            diag_text,
+            diag_set,
             line_problems,
             annotations,
             readonly,
             ..
         } = tab;
-        let marks_key = marks.iter().chain(bg.iter()).fold(0x9e37u64, |h, (r, c)| {
+        let marks_key = marks[..fixed_marks].iter().chain(bg.iter()).fold(diag_gen, |h, (r, c)| {
             h.rotate_left(7)
                 ^ (r.start as u64)
                 ^ ((r.end as u64) << 20)
@@ -4837,13 +4896,14 @@ impl App {
                 _ => {
                     let job = highlight::job(s, font.clone(), &marks, &bg);
                     let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                    let again = pre_key.as_deref().is_some_and(|p| p != s);
                     *cache = Some(EditorCache {
                         key,
                         job,
                         galley,
                         shown: None,
                     });
-                    *recolor = false;
+                    *recolor = again;
                 }
             }
             let Some(c) = cache.as_mut() else {
@@ -5128,6 +5188,16 @@ impl App {
                     if let Some(pos) = out.response.hover_pos() {
                         let c = out.galley.cursor_from_pos(pos - out.galley_pos);
                         let b = byte_of_char(text, c.index.0);
+                        // a key typed in this frame edited after `follow_edits`: read the ranges as it will move them
+                        let stale = !diagnostics.is_empty() && **diag_text != **text;
+                        // checked once here, never per problem: an undo back to the text the set came for
+                        let undo = stale && **text == diag_set.0;
+                        let span = (stale && !undo).then(|| highlight::edit_span(diag_text, text));
+                        let at = |i: usize, r: &std::ops::Range<usize>| match span {
+                            _ if undo => diag_set.1.get(i).cloned().unwrap_or_default(),
+                            Some(sp) => highlight::shift(r, sp, diag_text.len()).0,
+                            None => r.clone(),
+                        };
                         let msgs: Vec<String> = lints
                             .iter()
                             .filter(|l| (l.offset..l.offset + l.len).contains(&b))
@@ -5135,10 +5205,9 @@ impl App {
                             .chain(
                                 diagnostics
                                     .iter()
-                                    .filter(|(o, _, _)| {
-                                        (*o..word_bounds(text, *o).1.max(o + 1)).contains(&b)
-                                    })
-                                    .map(|(_, _, m)| m.clone()),
+                                    .enumerate()
+                                    .filter(|(i, (r, _, _))| at(*i, r).contains(&b))
+                                    .map(|(_, (_, _, m))| m.clone()),
                             )
                             .collect();
                         if !msgs.is_empty() {
@@ -6026,6 +6095,10 @@ impl App {
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
         match self.bottom {
             Bottom::Problems => {
+                // the editor's keys (a quick fix) may have edited after the frame-start pass
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.follow_edits();
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -6069,14 +6142,16 @@ impl App {
                         let Some(t) = self.tabs.get(self.active) else {
                             return;
                         };
-                        let line_of =
-                            |o: usize| t.text[..o.min(t.text.len())].matches('\n').count() + 1;
+                        // bytes: an offset may sit inside a character until its next move
+                        let line_of = |o: usize| {
+                            t.text.as_bytes()[..o.min(t.text.len())].iter().filter(|&&b| b == b'\n').count() + 1
+                        };
                         let rows = t
                             .diagnostics
                             .iter()
-                            .map(|(o, s, m)| {
+                            .map(|(r, s, m)| {
                                 (
-                                    *o,
+                                    r.start,
                                     if *s == 1 {
                                         (ic::X, error())
                                     } else {
@@ -6292,6 +6367,8 @@ impl eframe::App for App {
         self.poll_format();
         watch.stage("disk changes", || self.poll_disk(&ctx));
         watch.stage("analysis", || self.settle(false));
+        // before anything reads them (the Problems list draws before the editor)
+        self.tabs.iter_mut().for_each(Tab::follow_edits);
         watch.stage("git blame", || self.poll_git(&ctx));
         self.poll_diff(&ctx);
         self.finish_land();

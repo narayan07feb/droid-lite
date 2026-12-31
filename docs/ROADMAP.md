@@ -25,6 +25,12 @@ this repository). Fix the biggest group of misses first, one small pull request 
 after.
 Target: 99 % the same answers for each feature, and the perf check does not get worse.
 
+## Open small items
+
+- Editor at rest: each frame compares the whole text of a tab with problem underlines to the text they are for, to
+  see if they must move: once for each tab, and up to four times for the open tab (frame start, editor, Problems,
+  hover). Small: keep a text version number and compare that instead.
+
 ## Parked until the owner asks
 
 All the work in the list below that is not done yet, the terminal tab too (its pull request stays a draft). When
