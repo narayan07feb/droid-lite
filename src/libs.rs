@@ -340,9 +340,35 @@ fn pom_deps(pom: &str) -> Vec<(String, String, Option<String>)> {
         .collect()
 }
 
+/// One entry per library (`group:name` of the artifact found), its highest version, in the order
+/// found: a multiplatform root (`ui-test`) gives its -android variant, which a pom can ask for again
+/// by its own name (`ui-test-android`), and the same archive read twice made all its names ambiguous.
+fn one_per_library(mut arts: Vec<Artifact>) -> Vec<Artifact> {
+    let mut best: HashMap<&str, (usize, (bool, VersionKey))> = HashMap::new();
+    for (i, a) in arts.iter().enumerate() {
+        let (lib, v) = a.id.rsplit_once(':').unwrap_or((&a.id, ""));
+        // a version with only its javadoc (or a -metadata jar) cached has no names to read
+        let names = a.files.iter().any(|f| {
+            let n = f.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            (n.ends_with(".jar") || n.ends_with(".aar")) && !n.ends_with("-javadoc.jar") && !n.contains("-metadata-")
+        });
+        let v = (names, version_key(v));
+        if best.get(lib).is_none_or(|(_, had)| v > *had) {
+            best.insert(lib, (i, v));
+        }
+    }
+    let keep: HashSet<usize> = best.into_values().map(|(i, _)| i).collect();
+    let mut i = 0;
+    arts.retain(|_| {
+        i += 1;
+        keep.contains(&(i - 1))
+    });
+    arts
+}
+
 /// Follows the dependencies breadth first and reads every artifact's symbols.
 pub fn index(root: &Path, scripts: &[PathBuf]) -> Libraries {
-    let arts = resolve(root, scripts, 800);
+    let arts = one_per_library(resolve(root, scripts, 800));
     let rows = read_all(&arts, cache_dir().as_deref());
     // strings repeat a lot (packages, names, archives): keep one copy of each
     let mut pool: HashSet<Arc<str>> = HashSet::new();
@@ -1044,6 +1070,77 @@ pub(crate) mod tests {
         );
         assert!(libs.named("CoreButton").next().unwrap().composable);
         assert!(libs.named("hidden").next().is_none());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A multiplatform root (`x`, its pom names `x-android`) and its -android variant asked again are
+    /// one library: one entry, its names not ambiguous, the higher version kept. Another library with
+    /// the same name still makes it ambiguous.
+    #[test]
+    fn a_root_and_its_android_variant_are_one_library() {
+        let home = std::env::temp_dir().join(format!("droid-lite-gradle-variant-{}", std::process::id()));
+        let c = home.join("caches/modules-2/files-2.1");
+        let lib = |group: &str, name: &str, version: &str, deps: &str, kt: Option<&str>| {
+            let d = c.join(group).join(name).join(version).join("h");
+            std::fs::create_dir_all(&d).unwrap();
+            let dep = |n: &str| format!("<dependency><groupId>demo.x</groupId><artifactId>{n}</artifactId><version>{version}</version></dependency>");
+            let deps: String = deps.split_whitespace().map(dep).collect();
+            std::fs::write(d.join(format!("{name}-{version}.pom")), format!("<project><dependencies>{deps}</dependencies></project>")).unwrap();
+            if let Some(kt) = kt {
+                jar(&d.join(format!("{name}-{version}.jar")), &[]);
+                jar(&d.join(format!("{name}-{version}-sources.jar")), &[("demo/x/Steps.kt".into(), kt.as_bytes().to_vec())]);
+            }
+        };
+        let step = Some("package demo.x\nfun step() {}\n");
+        let run = |deps: &str| {
+            let root = home.join("project");
+            std::fs::create_dir_all(root.join("gradle")).unwrap();
+            std::fs::write(root.join("gradle/libs.versions.toml"), format!("[libraries]\n{deps}")).unwrap();
+            let _guard = crate::app::test_lock();
+            // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
+            unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+            let libs = index(&root, &[]);
+            unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+            libs
+        };
+        let _ = std::fs::remove_dir_all(&home);
+        lib("demo.x", "x", "1.0", "x-android", None);
+        lib("demo.x", "x-android", "1.0", "", step);
+        lib("demo.x", "x-android", "2.0", "", step);
+        lib("demo.other", "other", "1.0", "", step);
+        let x = "x = { module = \"demo.x:x\", version = \"1.0\" }\n";
+        let libs = run(x);
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false), "the root's pom names its variant");
+        let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"2.0\" }}\n"));
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false), "asked again, higher");
+        assert!(libs.named("step").next().unwrap().artifact.ends_with("x-android:2.0"));
+        // a higher version with only its sources cached: its names for the index, the lower one's class files for a preview
+        let d = c.join("demo.x/x-android/3.0/h");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x-android-3.0.pom"), "<project></project>").unwrap();
+        let jump = "package demo.x\nfun step() {}\nfun jump() {}\n";
+        jar(&d.join("x-android-3.0-sources.jar"), &[("demo/x/Steps.kt".into(), jump.as_bytes().to_vec())]);
+        let xa3 = format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"3.0\" }}\n");
+        let libs = run(&xa3);
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false));
+        assert!(libs.named("jump").next().is_some_and(|j| j.artifact.ends_with("x-android:3.0")), "the highest version's names");
+        let guard = crate::app::test_lock();
+        // SAFETY: only these tests read DROID_LITE_GRADLE_HOME, and they run under the e2e lock.
+        unsafe { std::env::set_var("DROID_LITE_GRADLE_HOME", &home) };
+        let archives = class_archives(&home.join("project"), &[]);
+        unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
+        drop(guard);
+        assert!(archives.iter().any(|f| f.ends_with("x-android-1.0.jar")), "a preview keeps the class files: {archives:?}");
+        // a version with only its javadoc cached has no names: the index keeps one that has
+        let d = c.join("demo.x/x-android/4.0/h");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x-android-4.0.pom"), "<project></project>").unwrap();
+        jar(&d.join("x-android-4.0-javadoc.jar"), &[("index.html".into(), b"<html/>".to_vec())]);
+        let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"4.0\" }}\n"));
+        assert!(libs.named("step").next().is_some_and(|s| s.artifact.ends_with("x-android:1.0")), "the version with names, not the javadoc-only one");
+        assert!(!libs.ambiguous("demo.x.step"));
+        let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
+        assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
         std::fs::remove_dir_all(&home).ok();
     }
 
