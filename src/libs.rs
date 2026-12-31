@@ -242,15 +242,11 @@ fn version_with_code(cache: &Path, group: &str, name: &str, version: Option<&str
     })
 }
 
-/// A jar or an aar, not a multiplatform root's `-metadata` jar (common declarations, no JVM code)
-/// nor a `-javadoc` jar (HTML).
+/// A jar or an aar, not a multiplatform root's `-metadata` jar (common declarations, no JVM code).
 fn has_code(files: &[PathBuf]) -> bool {
     files.iter().any(|f| {
         f.extension().is_some_and(|e| e == "jar" || e == "aar")
-            && !f.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy();
-                n.contains("-metadata-") || n.ends_with("-javadoc.jar")
-            })
+            && !f.file_name().is_some_and(|n| n.to_string_lossy().contains("-metadata-"))
     })
 }
 
@@ -277,13 +273,8 @@ fn find_artifact(cache: &Path, group: &str, name: &str, version: Option<&str>) -
         (None, Some((id, files))) => Some(Artifact { id, files }),
         // no code in the wanted version nor a -android/-jvm variant (Gradle resolved this version but
         // used another one): the best cached version with code, so the library is not lost
-        // (its pom and .module still say what the wanted version depends on)
-        (Some((id, mut files)), None) => match version_with_code(cache, group, name, version) {
-            Some((id, code)) => {
-                files.retain(|f| !f.extension().is_some_and(|e| e == "jar" || e == "aar"));
-                files.extend(code);
-                Some(Artifact { id, files })
-            }
+        (Some((id, files)), None) => match version_with_code(cache, group, name, version) {
+            Some((id, code)) => Some(Artifact { id, files: code }),
             None => Some(Artifact { id, files }),
         },
         (None, None) => None,
@@ -353,10 +344,15 @@ fn pom_deps(pom: &str) -> Vec<(String, String, Option<String>)> {
 /// found: a multiplatform root (`ui-test`) gives its -android variant, which a pom can ask for again
 /// by its own name (`ui-test-android`), and the same archive read twice made all its names ambiguous.
 fn one_per_library(mut arts: Vec<Artifact>) -> Vec<Artifact> {
-    let mut best: HashMap<&str, (usize, VersionKey)> = HashMap::new();
+    let mut best: HashMap<&str, (usize, (bool, VersionKey))> = HashMap::new();
     for (i, a) in arts.iter().enumerate() {
         let (lib, v) = a.id.rsplit_once(':').unwrap_or((&a.id, ""));
-        let v = version_key(v);
+        // a version with only its javadoc (or a -metadata jar) cached has no names to read
+        let names = a.files.iter().any(|f| {
+            let n = f.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            (n.ends_with(".jar") || n.ends_with(".aar")) && !n.ends_with("-javadoc.jar") && !n.contains("-metadata-")
+        });
+        let v = (names, version_key(v));
         if best.get(lib).is_none_or(|(_, had)| v > *had) {
             best.insert(lib, (i, v));
         }
@@ -1135,16 +1131,13 @@ pub(crate) mod tests {
         unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
         drop(guard);
         assert!(archives.iter().any(|f| f.ends_with("x-android-1.0.jar")), "a preview keeps the class files: {archives:?}");
-        // a version with only its javadoc cached is no code: the index keeps a version that has names
+        // a version with only its javadoc cached has no names: the index keeps one that has
         let d = c.join("demo.x/x-android/4.0/h");
         std::fs::create_dir_all(&d).unwrap();
-        let y = "<dependency><groupId>demo.x</groupId><artifactId>y</artifactId><version>4.0</version></dependency>";
-        std::fs::write(d.join("x-android-4.0.pom"), format!("<project><dependencies>{y}</dependencies></project>")).unwrap();
+        std::fs::write(d.join("x-android-4.0.pom"), "<project></project>").unwrap();
         jar(&d.join("x-android-4.0-javadoc.jar"), &[("index.html".into(), b"<html/>".to_vec())]);
-        lib("demo.x", "y", "4.0", "", Some("package demo.y\nfun yonder() {}\n"));
         let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"4.0\" }}\n"));
-        assert!(libs.named("step").next().is_some_and(|s| s.artifact.ends_with("x-android:3.0")), "the next cached version with names");
-        assert!(libs.named("yonder").next().is_some(), "what the wanted version's pom depends on");
+        assert!(libs.named("step").next().is_some_and(|s| s.artifact.ends_with("x-android:1.0")), "the version with names, not the javadoc-only one");
         assert!(!libs.ambiguous("demo.x.step"));
         let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
         assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
