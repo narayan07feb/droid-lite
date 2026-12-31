@@ -849,6 +849,13 @@ fn read_other(path: &Path) -> Result<String, String> {
 }
 
 fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
+    let mut l = found_line_on(path, text, o, 0);
+    l.line = text[..l.offset].matches('\n').count() + 1;
+    l
+}
+
+/// The found line at `o`, with its line number given (many hits in one file count on from the last).
+fn found_line_on(path: &Path, text: &str, o: usize, line: usize) -> FoundLine {
     // an offset from another version of the file is kept inside this one
     let mut o = o.min(text.len());
     while !text.is_char_boundary(o) {
@@ -859,7 +866,7 @@ fn found_line(path: &Path, text: &str, o: usize) -> FoundLine {
     FoundLine {
         path: path.to_path_buf(),
         offset: o,
-        line: text[..o].matches('\n').count() + 1,
+        line,
         text: text[ls..le].trim().chars().take(160).collect(),
         access: None,
     }
@@ -2612,11 +2619,13 @@ impl App {
             .iter()
             .map(|t| (t.path.clone(), t.text.clone()))
             .collect();
+        // Find in Files ignores letter case unless "Match case" is on; usages always match it
+        let case = code_refs || self.settings.find_case;
         let (tx, rx) = channel();
         let c = ctx.clone();
         self.status = format!("Searching for `{word}`…");
         self.xref.submit("find", move |_, stale| {
-            let mut out = Vec::new();
+            let mut out: Vec<FoundLine> = Vec::new();
             for f in files {
                 if stale() {
                     return;
@@ -2628,10 +2637,13 @@ impl App {
                 else {
                     continue;
                 };
-                if !text.contains(&word) {
+                if case && !text.contains(&word) {
                     continue;
                 }
-                let hits: Vec<usize> = if code_refs && is_code(&f) {
+                let left = 5000 - out.len();
+                let hits: Vec<usize> = if !case {
+                    crate::edit::find_ignoring_case(&text, &word, left)
+                } else if code_refs && is_code(&f) {
                     let hits = crate::refactor::occurrences_in(&f, &text, &word).into_iter();
                     match &target {
                         Some(t) => {
@@ -2649,9 +2661,36 @@ impl App {
                     text.match_indices(&word)
                         .map(|(o, _)| o)
                         .filter(|&o| !code_refs || word_bounds(&text, o) == (o, o + word.len()))
+                        .take(left)
                         .collect()
                 };
-                out.extend(hits.into_iter().map(|o| found_line(&f, &text, o)));
+                // the cap holds inside one file too, and lines count on from the last hit (hits go left
+                // to right), each line read once, so a file with many matches costs one pass
+                let (mut at, mut line, first) = (0, 1, out.len());
+                for o in hits.into_iter().take(left) {
+                    if stale() {
+                        return;
+                    }
+                    let mut o = o.min(text.len());
+                    while !text.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    let back = o < at;
+                    if back {
+                        (at, line) = (0, 1);
+                    }
+                    let nl = text.as_bytes()[at..o].iter().filter(|&&b| b == b'\n').count();
+                    line += nl;
+                    at = o;
+                    let l = match out.last() {
+                        // another hit on the line of the last one shows the same line
+                        Some(p) if out.len() > first && nl == 0 && !back => {
+                            FoundLine { offset: o, ..p.clone() }
+                        }
+                        _ => found_line_on(&f, &text, o, line),
+                    };
+                    out.push(l);
+                }
                 if out.len() >= 5000 {
                     break;
                 }
@@ -3762,6 +3801,13 @@ impl App {
                 r.request_focus();
                 // Android Studio's sign of the state; a click is a choice by hand, as the shortcut
                 // again
+                if s.kind == SearchKind::FindInFiles
+                    && ui
+                        .checkbox(&mut self.settings.find_case, "Match case")
+                        .clicked()
+                {
+                    self.settings.save();
+                }
                 if Wide::tab(s.kind).is_some() {
                     let mut on = s.wide.on;
                     if ui.checkbox(&mut on, "Include non-project items").clicked() {

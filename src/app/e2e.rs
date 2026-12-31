@@ -14585,6 +14585,67 @@ fn e2e_line_problem_messages_follow_a_new_line_that_keeps_offsets() {
     assert_eq!(lines, vec![5, 7], "the remember lint moved down with its line");
 }
 
+#[test]
+fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
+    let f = Fixture::new("find-case");
+    let kt = f.path("app/src/main/java/com/demo/Case.kt");
+    let xml = f.path("app/src/main/res/values/case.xml");
+    for p in [&kt, &xml] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    std::fs::write(&kt, "val toMutableList = 1\nval b = TOMUTABLELIST\nval c = tomutablelist\n").unwrap();
+    std::fs::write(&xml, "<r><a n=\"toMutableList\"/><b n=\"TOMUTABLELIST\"/></r>\n").unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    let lines = |h: &mut Harness<'static, App>, word: &str, code_refs: bool| {
+        h.state_mut().search_project(word.into(), code_refs, None, &ctx);
+        wait(h, "search", |a| a.find_rx.is_none());
+        let mut v: Vec<(&str, usize)> = h
+            .state()
+            .found
+            .iter()
+            .filter(|l| l.path == kt || l.path == xml)
+            .map(|l| (if l.path == kt { "kt" } else { "xml" }, l.line))
+            .collect();
+        v.sort();
+        v
+    };
+    let all = [("kt", 1), ("kt", 2), ("kt", 3), ("xml", 1), ("xml", 1)];
+    assert!(!h.state().settings.find_case, "off by default");
+    assert_eq!(lines(&mut h, "tomutablelist", false), all);
+    // the switch is in the Find in Files window and is saved
+    h.state_mut().run(Action::FindInFiles, &ctx);
+    steps(&mut h, 2);
+    h.get_by_label("Match case").click();
+    steps(&mut h, 2);
+    assert!(h.state().settings.find_case);
+    assert!(comfort::Settings::load().find_case, "kept for the next start");
+    assert_eq!(lines(&mut h, "tomutablelist", false), [("kt", 3)]);
+    // usages always match the letter case, in code and in XML
+    h.state_mut().settings.find_case = false;
+    assert_eq!(lines(&mut h, "toMutableList", true), [("kt", 1), ("xml", 1)]);
+}
+
+#[test]
+fn e2e_find_in_files_stops_at_5000_lines_inside_one_file() {
+    let f = Fixture::new("find-cap");
+    let kt = f.path("app/src/main/java/com/demo/Many.kt");
+    std::fs::create_dir_all(kt.parent().unwrap()).unwrap();
+    // 6,000 matches in one file, two on each line, of a word no other fixture file has
+    std::fs::write(&kt, "zqxZQX\n".repeat(3000)).unwrap();
+    let mut h = f.harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().search_project("zqx".into(), false, None, &ctx);
+    wait(&mut h, "search", |a| a.find_rx.is_none());
+    assert_eq!(h.state().found.len(), 5000, "the cap holds inside one file");
+    assert!(h.state().found.iter().all(|l| l.path == kt && l.text == "zqxZQX"));
+    let offsets: Vec<usize> = h.state().found.iter().take(3).map(|l| l.offset).collect();
+    assert_eq!(offsets, [0, 3, 7], "a hit on the same line keeps its own offset");
+    let found: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!((found[0], found[1], found[2]), (1, 1, 2), "two hits on one line, then the next line");
+    assert_eq!(found[4999], 2500, "line numbers count on from the last hit");
+}
+
 /// A file of 20 lines with diagnostics at `marks` (a word to find, then a byte offset into it).
 fn diag_file(name: &str, marks: &[(&str, usize)]) -> (Fixture, Harness<'static, App>, String) {
     let f = Fixture::new(name);

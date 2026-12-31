@@ -146,6 +146,45 @@ pub fn line_offset(text: &str, spec: &str) -> Option<usize> {
     Some(start.min(text.len()) + at.map_or(row.len(), |(i, _)| i))
 }
 
+/// Start of each match of `word` in `text` that ignores letter case, left to right and not
+/// overlapping, as `match_indices` gives exact ones. Each letter folds to one letter, so offsets map
+/// back to the text even where a fold has another byte length. Stops after `max` matches.
+pub fn find_ignoring_case(text: &str, word: &str, max: usize) -> Vec<usize> {
+    if word.is_empty() || max == 0 {
+        return Vec::new();
+    }
+    // K (Kelvin sign), ſ, İ and ı match k, s and i, so those need the letter path in a non-ASCII text
+    let k_s_i = word.bytes().any(|b| matches!(b | 0x20, b'k' | b's' | b'i'));
+    if word.is_ascii() && (text.is_ascii() || !k_s_i) {
+        // same byte length, so the offsets are the text's; match_indices stays linear on any query
+        let (t, w) = (text.to_ascii_lowercase(), word.to_ascii_lowercase());
+        return t.match_indices(&w).map(|(o, _)| o).take(max).collect();
+    }
+    // as Java's regionMatches: same upper case, or same lower case of the upper case (İ and ı give i)
+    let fold = |c: char| {
+        let mut u = c.to_uppercase();
+        let up = match (u.next(), u.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        };
+        up.to_lowercase().next().unwrap_or(up)
+    };
+    let (t, w): (String, String) = (text.chars().map(fold).collect(), word.chars().map(fold).collect());
+    // the folded text has one letter per letter of the text: walk both to map each match back
+    let mut orig = text.char_indices().map(|(o, _)| o);
+    let mut folded = t.char_indices().map(|(o, _)| o);
+    let mut out = Vec::new();
+    for (f, _) in t.match_indices(&w).take(max) {
+        while let (Some(fo), Some(o)) = (folded.next(), orig.next()) {
+            if fo == f {
+                out.push(o);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Every match of `query`, optionally case-sensitive and whole-word only.
 pub fn find_all(text: &str, query: &str, case: bool, whole: bool) -> Vec<Range<usize>> {
     if query.is_empty() {
@@ -301,6 +340,28 @@ pub fn matching_bracket(text: &str, cursor: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_ignoring_case_gives_the_offsets_in_the_text() {
+        assert_eq!(find_ignoring_case("a toMutableList b TOMUTABLELIST", "tomutablelist", 99), [2, 18]);
+        // `İ` is 2 bytes and its lower case 3: later offsets stay those of the text
+        let t = "İ x TODO todo";
+        assert_eq!(find_ignoring_case(t, "todo", 99), [t.find("TODO").unwrap(), t.rfind("todo").unwrap()]);
+        assert_eq!(find_ignoring_case("ÄRGER ärger", "ärger", 99), [0, 7]);
+        assert_eq!(find_ignoring_case("aaaa", "aa", 99), [0, 2], "no overlap, as match_indices");
+        assert_eq!(find_ignoring_case("fooFOOfoo", "FOO", 99), [0, 3, 6]);
+        assert!(find_ignoring_case("x", "", 99).is_empty());
+        // each pair matches both ways
+        for (a, b) in [("k", "\u{212A}"), ("i", "İ"), ("i", "ı"), ("ı", "İ"), ("σ", "ς"), ("s", "ſ"), ("ä", "Ä")] {
+            assert_eq!(find_ignoring_case(&format!("x {b}"), a, 99), [2], "{a} finds {b}");
+            assert_eq!(find_ignoring_case(&format!("x {a}"), b, 99), [2], "{b} finds {a}");
+        }
+        assert!(find_ignoring_case("straße", "STRASSE", 99).is_empty(), "ß is one letter, SS two");
+        assert_eq!(find_ignoring_case("aAaA", "a", 3), [0, 1, 2], "stops at max");
+        assert_eq!(find_ignoring_case("é ABC abc", "abc", 99), [3, 7], "offsets of the text after é");
+        assert_eq!(find_ignoring_case("İ K k", "k", 99), [3, 5], "letter path: offsets of the text, not the folded one");
+        assert_eq!(find_ignoring_case("äÄäÄ", "ä", 3), [0, 2, 4], "stops at max");
+    }
 
     const T: &str = "a\n    b\n    c\nd";
 

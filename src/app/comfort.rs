@@ -25,6 +25,8 @@ pub(super) struct Settings {
     pub hide_imports: bool,
     pub hide_xml: bool,
     pub usage_path: String,
+    /// Find in Files matches letter case. Off by default, as in Android Studio.
+    pub find_case: bool,
     /// The base PR or branch picked for a branch, keyed by `<project root>\t<branch>`.
     pub pr_bases: std::collections::BTreeMap<String, String>,
     /// Bottom panel height, left and right panel widths; changed only by dragging a panel edge.
@@ -45,6 +47,7 @@ impl Default for Settings {
             hide_imports: false,
             hide_xml: false,
             usage_path: String::new(),
+            find_case: false,
             pr_bases: Default::default(),
             panels: [160.0, 260.0, 340.0],
         }
@@ -72,6 +75,7 @@ impl Settings {
             hide_imports: v["hide_imports"].as_bool().unwrap_or(d.hide_imports),
             hide_xml: v["hide_xml"].as_bool().unwrap_or(d.hide_xml),
             usage_path: v["usage_path"].as_str().map_or(d.usage_path, String::from),
+            find_case: v["find_case"].as_bool().unwrap_or(d.find_case),
             pr_bases: v["pr_bases"]
                 .as_object()
                 .map(|m| {
@@ -91,7 +95,7 @@ impl Settings {
         if let Some(c) = config_dir() {
             let _ = std::fs::create_dir_all(&c);
             let v = json!({ "font_size": self.font_size, "light": self.light, "autosave": self.autosave, "format_on_save": self.format_on_save, "lsp": self.lsp, "lsp_one_variant": self.lsp_one_variant, "lsp_heap": self.lsp_heap,
-                "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "pr_bases": self.pr_bases, "panels": self.panels });
+                "hide_tests": self.hide_tests, "hide_imports": self.hide_imports, "hide_xml": self.hide_xml, "usage_path": self.usage_path, "find_case": self.find_case, "pr_bases": self.pr_bases, "panels": self.panels });
             let _ = std::fs::write(
                 c.join("settings.json"),
                 serde_json::to_string_pretty(&v).unwrap_or_default(),
