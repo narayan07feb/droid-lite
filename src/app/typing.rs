@@ -263,34 +263,71 @@ impl App {
 }
 
 /// The identifier under a byte offset follows a receiver's dot (`x.name`, `x?.name`, `x.\n name`,
-/// `x./* c */name`), not on an import line and not a range (`1..name`).
+/// `x./* c */name`, `x. // c\n name`), not on an import line and not a range (`1..name`).
 pub(super) fn member_call(text: &str, at: usize) -> bool {
     word_at(text, at.min(text.len())).is_some_and(|(a, _)| {
         let line = &text[text[..a].rfind('\n').map_or(0, |i| i + 1)..a];
-        // shortcut: a `//` comment between the dot and the name is not skipped
-        let mut before = text[..a].trim_end();
-        while let Some(b) = before
-            .strip_suffix("*/")
-            .and_then(|b| b.rfind("/*").map(|i| &b[..i]))
-        {
-            before = b.trim_end();
-        }
+        let before = skip_back(&text[..a]);
         before.ends_with('.')
             && !before.ends_with("..")
             && !line
                 .trim_start()
                 .strip_prefix("import")
-                .is_some_and(|r| r.starts_with(char::is_whitespace))
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
     })
+}
+
+/// `text` without what trails it: spaces, line breaks, `//` comments and (nested) `/* */` ones.
+fn skip_back(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        let start = text.rfind('\n').map_or(0, |i| i + 1);
+        if let Some(i) = line_comment(&text[start..]) {
+            text = &text[..start + i];
+            continue;
+        }
+        let Some(b) = text.strip_suffix("*/") else { return text };
+        // back to the matching opener, counting nested comments
+        let (bytes, mut depth, mut i) = (b.as_bytes(), 1, b.len());
+        while depth > 0 && i >= 2 {
+            match &bytes[i - 2..i] {
+                b"*/" => (depth, i) = (depth + 1, i - 2),
+                b"/*" => (depth, i) = (depth - 1, i - 2),
+                _ => i -= 1,
+            }
+        }
+        if depth > 0 {
+            return text;
+        }
+        text = &b[..i];
+    }
+}
+
+/// Where a `//` comment starts on one line, outside a string literal.
+fn line_comment(line: &str) -> Option<usize> {
+    let (mut quoted, mut chars) = (false, line.char_indices().peekable());
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '/' if !quoted && chars.peek().is_some_and(|&(_, n)| n == '/') => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 #[test]
 fn member_call_reads_the_text_before_the_name() {
     let at = |t: &str| member_call(t, t.find("step").unwrap() + 1);
-    for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()"] {
+    for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()",
+        "x. // c\n    step()", "x./* o /* i */ o */step()", "\"a//b\".step()", "x. // a\n // b\n step()"] {
         assert!(at(t), "{t:?}");
     }
-    for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()"] {
+    for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()",
+        "// Done.\nstep()", "import/* c */a.step", "f(\"x.\") // y.\nstep()"] {
         assert!(!at(t), "{t:?}");
     }
 }
