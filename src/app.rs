@@ -4763,6 +4763,7 @@ impl App {
         marks.extend(
             tab.diagnostics
                 .iter()
+                .filter(|(r, _, _)| !r.is_empty()) // all its text deleted: `job` would underline the word around it
                 .map(|(r, s, _)| (r.clone(), if *s == 1 { error() } else { warn() })),
         );
         list_line_problems(tab, &build);
@@ -4868,6 +4869,8 @@ impl App {
             selection,
             lints,
             diagnostics,
+            diag_text,
+            diag_set,
             line_problems,
             annotations,
             readonly,
@@ -5185,6 +5188,14 @@ impl App {
                     if let Some(pos) = out.response.hover_pos() {
                         let c = out.galley.cursor_from_pos(pos - out.galley_pos);
                         let b = byte_of_char(text, c.index.0);
+                        // a key typed in this frame edited after `follow_edits`: read the ranges as it will move them
+                        let stale = !diagnostics.is_empty() && **diag_text != **text;
+                        let span = stale.then(|| highlight::edit_span(diag_text, text));
+                        let at = |i: usize, r: &std::ops::Range<usize>| match span {
+                            Some(_) if **text == diag_set.0 => diag_set.1.get(i).cloned().unwrap_or_default(),
+                            Some(sp) => highlight::shift(r, sp, diag_text.len()).0,
+                            None => r.clone(),
+                        };
                         let msgs: Vec<String> = lints
                             .iter()
                             .filter(|l| (l.offset..l.offset + l.len).contains(&b))
@@ -5192,8 +5203,9 @@ impl App {
                             .chain(
                                 diagnostics
                                     .iter()
-                                    .filter(|(r, _, _)| r.contains(&b))
-                                    .map(|(_, _, m)| m.clone()),
+                                    .enumerate()
+                                    .filter(|(i, (r, _, _))| at(*i, r).contains(&b))
+                                    .map(|(_, (_, _, m))| m.clone()),
                             )
                             .collect();
                         if !msgs.is_empty() {
@@ -6081,6 +6093,10 @@ impl App {
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
         match self.bottom {
             Bottom::Problems => {
+                // the editor's keys (a quick fix) may have edited after the frame-start pass
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.follow_edits();
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

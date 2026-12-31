@@ -14791,8 +14791,20 @@ fn e2e_two_edits_in_one_frame_never_spread_an_underline() {
     t.text.insert(above, 'x');
     t.mark_edited();
     steps(&mut h, 2);
-    assert!(stored(&h).iter().all(|s| s.len() <= "value7".len()), "{:?}", stored(&h));
-    assert!(underlined(&h).iter().all(|s| s.len() <= "value7".len()), "{:?}", underlined(&h));
+    assert_eq!(stored(&h), [""], "kept, collapsed: the edit span covers it");
+    assert!(underlined(&h).is_empty(), "{:?}", underlined(&h));
+}
+
+/// An underline whose text is all deleted draws nothing, even when the edit joins the letters
+/// around it into one word.
+#[test]
+fn e2e_a_deleted_underline_inside_a_joined_word_draws_nothing() {
+    let (_f, mut h, text) = diag_file("diag-join", &[("value7 ", 2)]);
+    let o = text.find("value7 ").unwrap() + 2;
+    edit(&mut h, o..o + "lue7 = ".len(), ""); // "vacompute(7"
+    after_recolor(&mut h);
+    assert_eq!(stored(&h), [""]);
+    assert!(underlined(&h).is_empty(), "{:?}", underlined(&h));
 }
 
 /// A two-byte letter typed above an underline with Problems open: the list reads moved offsets
