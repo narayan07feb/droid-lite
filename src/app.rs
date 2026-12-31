@@ -2339,22 +2339,11 @@ impl App {
                                     rest.is_some_and(|r| r == word || r == "*")
                                 })
                         }) {
-                            Some(s) => {
-                                // the index keeps one of the archives that list the name
-                                let mut archives: Vec<PathBuf> = self
-                                    .libs
-                                    .syms
-                                    .iter()
-                                    .filter(|x| x.name == s.name && x.package == s.package)
-                                    .map(|x| x.archive.to_path_buf())
-                                    .collect();
-                                archives.sort();
-                                archives.dedup();
-                                self.open_class_stub(archives, s.package.to_string(), word, s.kind.is_type())
+                            // a function listed by two archives may sit in another facade in each
+                            Some(s) if s.kind.is_type() || !self.libs.ambiguous(&format!("{}.{word}", s.package)) => {
+                                self.open_class_stub(s.archive.to_path_buf(), s.package.to_string(), word, s.kind.is_type())
                             }
-                            None => {
-                                self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail)
-                            }
+                            _ => self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail),
                         }
                     }
                     1 => {
@@ -5086,8 +5075,13 @@ impl App {
                         out.response.request_focus();
                         *cursor = c;
                         *selection = c..c;
-                    } else if let Some(target) = goto.take() {
-                        let ci = text[..target.min(text.len())].chars().count();
+                    } else if let Some(mut target) = goto.take() {
+                        // an offset kept from another text (history, a stub read again) stays inside a letter
+                        target = target.min(text.len());
+                        while !text.is_char_boundary(target) {
+                            target -= 1;
+                        }
+                        let ci = text[..target].chars().count();
                         let mut st = out.state.clone();
                         let picked = select.take();
                         let range = match &picked {

@@ -12947,7 +12947,8 @@ fn e2e_r5_ordinary_stub_reuses_its_text_after_a_retry() {
     goto_at(&mut h, &file, "getString(1)", 1);
     wait(&mut h, "offline stub", |a| a.tabs[a.active].path.to_string_lossy().ends_with("Context.java (no source)"));
     let (path, original) = (tab(&h).path.clone(), tab(&h).text.clone());
-    assert!(original.contains("getString(int p0)") && original.contains("offline"));
+    assert!(original.contains("getString(int p0)"));
+    assert!(h.state().status.contains("offline"), "the reason is in the status, not the stub");
     let longer = "offline and the SDK repository is still unreachable";
     fail(longer);
     for (_, at) in h.state_mut().fetches.ended.values_mut() {
@@ -12958,8 +12959,8 @@ fn e2e_r5_ordinary_stub_reuses_its_text_after_a_retry() {
     assert_eq!(h.state().fetches.started, 2);
     assert!(h.state().status.contains("still unreachable"));
     assert_eq!(tab(&h).text, original);
-    let retry_at = original.find("getString(int p0)").unwrap() + longer.len() - "offline".len();
-    assert_eq!(tab(&h).cursor, retry_at.min(original.len()));
+    // one stub text for every jump: the cursor is at the method again
+    assert_eq!(tab(&h).cursor, original.find("getString(int p0)").unwrap());
 }
 
 #[test]

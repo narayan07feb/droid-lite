@@ -578,14 +578,14 @@ impl App {
 
     /// A library class or top-level function that has no source: a read-only stub of its class
     /// file (the file facade for a function), read on a worker as a jar or an aar can be big.
-    pub(super) fn open_class_stub(&mut self, archives: Vec<PathBuf>, package: String, name: String, is_type: bool) {
+    pub(super) fn open_class_stub(&mut self, archive: PathBuf, package: String, name: String, is_type: bool) {
         self.fetches.cancel();
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             #[cfg(test)]
             super::hold::wait(&super::hold::LOOKUP);
-            let _ = tx.send(class_stub(&archives, &package, &name, is_type));
+            let _ = tx.send(class_stub(&archive, &package, &name, is_type));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -619,7 +619,7 @@ impl App {
     }
 
     /// The stub of a class without source, read-only, at the member when it can tell.
-    fn open_stub(&mut self, path: PathBuf, text: String, at: Option<usize>, why: String) {
+    fn open_stub(&mut self, path: PathBuf, text: String, mut at: Option<usize>, why: String) {
         self.fetches.nav = None;
         if let Some(t) = self.tabs.get(self.active) {
             // Back returns to the call, as after any jump
@@ -628,7 +628,12 @@ impl App {
         }
         let i = match self.tabs.iter().position(|t| t.path == path) {
             // every stub of a class has the same text (`libsrc::STUB_NOTE`), so `at` fits an open one
-            Some(i) => i,
+            Some(i) => {
+                if self.tabs[i].text != text {
+                    at = None; // a rebuilt jar: `at` is in the new text, the tab shows the old
+                }
+                i
+            }
             None => {
                 if self.fetches.stubs.len() >= 50 {
                     self.fetches.stubs.clear(); // a few kept is enough for Back and Recent files
@@ -1628,25 +1633,16 @@ impl Lookup {
 }
 
 /// [`App::open_class_stub`]'s worker: the stub at the class, or at the function's first overload.
-/// `archives` are all that list the name (the index keeps one of them): a function whose facade
-/// differs between them opens nothing, as the call's arguments would have to choose.
-fn class_stub(archives: &[PathBuf], package: &str, name: &str, is_type: bool) -> Looked {
+fn class_stub(archive: &Path, package: &str, name: &str, is_type: bool) -> Looked {
     let found = if is_type {
         // the index lists no nested class, so the class file is the package's folder and the name
         let entry = format!("{}{name}.class", package.replace('.', "/") + if package.is_empty() { "" } else { "/" });
-        archives.iter().find_map(|a| Some((a, entry.clone(), libsrc::class_bytes(a, &entry)?)))
+        libsrc::class_bytes(archive, &entry).map(|b| (entry, b))
     } else {
-        let fits: Vec<(&PathBuf, String, Vec<u8>)> = archives
-            .iter()
-            .filter_map(|a| libsrc::facade_with(a, package, name).map(|(e, b)| (a, e, b)))
-            .collect();
-        match fits.first() {
-            Some((_, e, _)) if fits.iter().all(|f| f.1 == *e) => fits.into_iter().next(),
-            _ => None,
-        }
+        libsrc::facade_with(archive, package, name)
     };
     let why = format!("`{name}`: no sources downloaded; signatures from the class file");
-    let Some((archive, entry, text)) = found.and_then(|(a, e, b)| Some((a, e, libsrc::stub(&b, libsrc::STUB_NOTE)?))) else {
+    let Some((entry, text)) = found.and_then(|(e, b)| Some((e, libsrc::stub(&b, libsrc::STUB_NOTE)?))) else {
         return Looked::NotFound(format!("`{name}`: no sources downloaded, and no one class file to show"), None);
     };
     let path = PathBuf::from(format!(
@@ -1655,7 +1651,9 @@ fn class_stub(archives: &[PathBuf], package: &str, name: &str, is_type: bool) ->
         entry.trim_end_matches(".class")
     ));
     let at = if is_type {
+        // an annotation renders as `@interface Name`
         libsrc::class_offset(&text, name)
+            .or_else(|| text.find(&format!("@interface {name} ")).map(|o| o + "@interface ".len()))
     } else {
         // a static JVM method (a top-level function): `Box(` or mangled `Box-xyz(`
         text.match_indices(name).map(|(o, _)| o).find(|&o| {
