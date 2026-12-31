@@ -2328,6 +2328,15 @@ impl App {
                     1 if libs_ui::is_binary_archive(&found[0].path) => {
                         // a name guess: the stub opens only when the file imports it or shares its package
                         let s = self.libs.named(&word).next().cloned();
+                        // after a dot the name may be a member of the receiver, which wins and is not
+                        // listed here (`x.toString()` beside an imported extension)
+                        let text = &self.tabs[self.active].text;
+                        let member_call =
+                            typing::word_at(text, at.min(text.len())).is_some_and(|(a, _)| {
+                                let line = &text[text[..a].rfind('\n').map_or(0, |i| i + 1)..a];
+                                line.trim_end().ends_with('.')
+                                    && !line.trim_start().starts_with("import ")
+                            });
                         let syms = &self.tabs[self.active].syms;
                         match s.filter(|s| {
                             *syms.package == *s.package
@@ -2340,7 +2349,7 @@ impl App {
                                 })
                         }) {
                             // a function listed by two archives may sit in another facade in each
-                            Some(s) if s.kind.is_type() || !self.libs.ambiguous(&s.qualified()) => {
+                            Some(s) if s.kind.is_type() || !member_call && !self.libs.ambiguous(&s.qualified()) => {
                                 self.open_class_stub(s.archive.to_path_buf(), s.package.to_string(), word, s.kind.is_type())
                             }
                             _ => self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail),
