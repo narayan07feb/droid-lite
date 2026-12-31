@@ -262,6 +262,39 @@ impl App {
     }
 }
 
+/// The identifier under a byte offset follows a receiver's dot (`x.name`, `x?.name`, `x.\n name`,
+/// `x./* c */name`), not on an import line and not a range (`1..name`).
+pub(super) fn member_call(text: &str, at: usize) -> bool {
+    word_at(text, at.min(text.len())).is_some_and(|(a, _)| {
+        let line = &text[text[..a].rfind('\n').map_or(0, |i| i + 1)..a];
+        // shortcut: a `//` comment between the dot and the name is not skipped
+        let mut before = text[..a].trim_end();
+        while let Some(b) = before
+            .strip_suffix("*/")
+            .and_then(|b| b.rfind("/*").map(|i| &b[..i]))
+        {
+            before = b.trim_end();
+        }
+        before.ends_with('.')
+            && !before.ends_with("..")
+            && !line
+                .trim_start()
+                .strip_prefix("import")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+    })
+}
+
+#[test]
+fn member_call_reads_the_text_before_the_name() {
+    let at = |t: &str| member_call(t, t.find("step").unwrap() + 1);
+    for t in ["x.step()", "x?.step()", "x.\n    step()", "x\n    .step()", "x./* c */step()", "x. /* a */ /* b */ step()"] {
+        assert!(at(t), "{t:?}");
+    }
+    for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()"] {
+        assert!(!at(t), "{t:?}");
+    }
+}
+
 /// The identifier under a byte offset, if any.
 pub(super) fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
     let (a, b) = word_bounds(text, at);

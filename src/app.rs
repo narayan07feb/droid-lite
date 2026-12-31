@@ -2331,12 +2331,7 @@ impl App {
                         // after a dot the name may be a member of the receiver, which wins and is not
                         // listed here (`x.toString()` beside an imported extension)
                         let text = &self.tabs[self.active].text;
-                        let member_call =
-                            typing::word_at(text, at.min(text.len())).is_some_and(|(a, _)| {
-                                let line = &text[text[..a].rfind('\n').map_or(0, |i| i + 1)..a];
-                                line.trim_end().ends_with('.')
-                                    && !line.trim_start().starts_with("import ")
-                            });
+                        let member_call = typing::member_call(text, at);
                         let syms = &self.tabs[self.active].syms;
                         match s.filter(|s| {
                             *syms.package == *s.package
