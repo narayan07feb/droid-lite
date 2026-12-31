@@ -154,23 +154,29 @@ pub fn edit_span(old: &str, new: &str) -> (usize, usize, usize) {
     (start, old.len() - suffix, new.len() - suffix)
 }
 
-/// Moves a range of the old text over an edit from `edit_span` by the rules `patch` moves a
-/// section by, so a stored underline stays where `patch` draws it. A range inside deleted text
-/// becomes empty at the edit; it is never dropped.
+/// Moves a range of the old text over an edit from `edit_span`. `true`: exact, and `patch` draws
+/// the same (the edit is before, after or inside the range, or typed at its start, which `patch`
+/// gives the word's colour). `false`: the edit covers its start, its end or all of it; the part
+/// that survives is kept (empty if none) and the caller must re-colour.
 pub fn shift(
     r: &Range<usize>,
     (start, old_end, new_end): (usize, usize, usize),
     old_len: usize,
-) -> Range<usize> {
+) -> (Range<usize>, bool) {
     let (a, b) = (r.start, r.end.max(r.start));
+    let moved = |x: usize| x - old_end + new_end; // only for x >= old_end
     if b <= start {
-        // `patch` grows the section before a pure insertion only at the end of the text
-        let grows = b == start && start == old_len && old_end == start && new_end > start;
-        a..if grows { new_end } else { b }
+        // `patch` grows the last section over text typed at the very end: not this range
+        let at_end = b == start && start == old_len && old_end == start && new_end > start;
+        (a..b, !at_end)
     } else if a >= old_end && a > start {
-        a - old_end + new_end..b - old_end + new_end
+        (moved(a)..moved(b), true)
+    } else if a <= start && old_end <= b && (old_end == start || old_end - start < b - a) {
+        (a..moved(b), true)
     } else {
-        a.min(start)..if b >= old_end { b - old_end + new_end } else { new_end }
+        let s = if a < start { a } else { new_end };
+        let e = if b > old_end { moved(b) } else if a < start { start } else { new_end };
+        (s..e.max(s), false)
     }
 }
 
@@ -360,23 +366,27 @@ mod bg_tests {
 mod shift_tests {
     use super::*;
 
-    /// "bb" of "aa bb cc" (3..5) after each edit, as `patch` moves the section of "bb".
+    /// "bb" of "aa bb cc" (3..5) after each edit; `true` where `patch` draws the same.
     #[test]
     fn a_range_moves_like_its_section() {
-        for (new, want) in [
-            ("zaa bb cc", 4..6), // before it
-            ("aa bxb cc", 3..6), // inside: it grows
-            ("aa xbb cc", 3..6), // at its start: it takes the key
-            ("aa bbx cc", 3..5), // at its end: the next section takes it
-            ("aa bb ccz", 3..5), // after it
-            ("aa  cc", 3..3),    // deleted: empty at the edit, kept
-            ("a", 1..1),         // all after the first byte deleted
+        for (new, want, exact) in [
+            ("zaa bb cc", 4..6, true),  // before it
+            ("aa bxb cc", 3..6, true),  // inside: it grows
+            ("aa xbb cc", 3..6, true),  // typed at its start: the word takes it
+            ("aa bbx cc", 3..5, true),  // typed at its end: the next section takes it
+            ("aa bb ccz", 3..5, true),  // after it
+            ("aa b cc", 3..4, true),    // a part of it deleted
+            ("ab cc", 1..2, false),     // its start deleted: the surviving "b"
+            ("aa b", 3..4, false),      // its end deleted with what follows
+            ("aa  cc", 3..3, false),    // all of it deleted: empty, kept
+            ("a", 1..1, false),         // all after the first byte deleted
+            ("zz", 2..2, false),        // the whole text replaced
         ] {
             let span = edit_span("aa bb cc", new);
-            assert_eq!(shift(&(3..5), span, 8), want, "{new}");
+            assert_eq!(shift(&(3..5), span, 8), (want, exact), "{new}");
         }
-        // a pure insertion at the very end grows the range that ends there, as `patch` does
-        assert_eq!(shift(&(3..5), edit_span("aa bb", "aa bbx"), 5), 3..6);
+        // typed at the very end after it: `patch` grows its section, so re-colour
+        assert_eq!(shift(&(3..5), edit_span("aa bb", "aa bbx"), 5), (3..5, false));
     }
 }
 

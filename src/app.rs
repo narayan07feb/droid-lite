@@ -73,6 +73,8 @@ struct Tab {
     /// The text the diagnostic ranges are for, and a new number for each new set.
     diag_text: String,
     diag_gen: u64,
+    /// The text the set came for and its ranges: an undo back to that text gets them back.
+    diag_set: (String, Vec<std::ops::Range<usize>>),
     /// One message per problem line, painted at its end, and the key of the problems it was made
     /// for: made again only when they change (an analysis), never per frame or per keystroke.
     line_problems: (u64, Vec<(usize, u8, String)>),
@@ -377,6 +379,7 @@ impl Tab {
             diagnostics: Vec::new(),
             diag_text: String::new(),
             diag_gen: 0,
+            diag_set: (String::new(), Vec::new()),
             line_problems: (0, Vec::new()),
             cache: None,
             recolor: false,
@@ -416,20 +419,33 @@ impl Tab {
             .map(|(o, s, m)| (o..word_bounds(&self.text, o).1.max(o + 1), s, m))
             .collect();
         self.diag_text = if self.diagnostics.is_empty() { String::new() } else { self.text.clone() };
+        self.diag_set = (self.diag_text.clone(), self.diagnostics.iter().map(|d| d.0.clone()).collect());
         self.diag_gen = new_rev();
         self.recolor = true;
     }
 
     /// Moves the diagnostic ranges over the edits since they were stored, by the rules
     /// `highlight::patch` moves the colours by, so underline, hover and list stay on their word.
+    /// Where `patch` cannot draw the same (an edit over a range's edge, or several edits at once)
+    /// the next layout re-colours from the moved ranges.
     fn follow_edits(&mut self) {
         if self.diagnostics.is_empty() || self.diag_text == self.text {
             return;
         }
-        let span = highlight::edit_span(&self.diag_text, &self.text);
-        let old_len = self.diag_text.len();
-        for d in &mut self.diagnostics {
-            d.0 = highlight::shift(&d.0, span, old_len);
+        if self.text == self.diag_set.0 {
+            // back to the text they came for (an undo): their own ranges again
+            for (d, r) in self.diagnostics.iter_mut().zip(&self.diag_set.1) {
+                d.0 = r.clone();
+            }
+            self.recolor = true;
+        } else {
+            let span = highlight::edit_span(&self.diag_text, &self.text);
+            let old_len = self.diag_text.len();
+            for d in &mut self.diagnostics {
+                let (r, exact) = highlight::shift(&d.0, span, old_len);
+                d.0 = r;
+                self.recolor |= !exact;
+            }
         }
         self.diag_text.clone_from(&self.text);
     }
@@ -6108,8 +6124,10 @@ impl App {
                         let Some(t) = self.tabs.get(self.active) else {
                             return;
                         };
-                        let line_of =
-                            |o: usize| t.text[..o.min(t.text.len())].matches('\n').count() + 1;
+                        // bytes: an offset may sit inside a character until its next move
+                        let line_of = |o: usize| {
+                            t.text.as_bytes()[..o.min(t.text.len())].iter().filter(|&&b| b == b'\n').count() + 1
+                        };
                         let rows = t
                             .diagnostics
                             .iter()
@@ -6331,6 +6349,8 @@ impl eframe::App for App {
         self.poll_format();
         watch.stage("disk changes", || self.poll_disk(&ctx));
         watch.stage("analysis", || self.settle(false));
+        // before anything reads them (the Problems list draws before the editor)
+        self.tabs.iter_mut().for_each(Tab::follow_edits);
         watch.stage("git blame", || self.poll_git(&ctx));
         self.poll_diff(&ctx);
         self.finish_land();

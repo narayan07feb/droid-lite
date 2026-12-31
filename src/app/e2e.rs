@@ -14617,18 +14617,37 @@ fn underlined(h: &Harness<'static, App>) -> Vec<String> {
     runs.into_iter().map(|r| job.text[r].to_string()).collect()
 }
 
-/// Types `c` at `at`: the key frame, then one frame with no input must reuse the layout (no full
+/// The text at each stored diagnostic range.
+fn stored(h: &Harness<'static, App>) -> Vec<String> {
+    let t = tab(h);
+    t.diagnostics.iter().map(|d| t.text.get(d.0.clone()).unwrap_or("?").to_string()).collect()
+}
+
+/// The coloured sections' buffer: a full re-colour builds a new one (a galley can come back
+/// from egui's cache for the same job, so it cannot tell).
+fn sections_id(h: &Harness<'static, App>) -> *const egui::text::LayoutSection {
+    tab(h).cache.as_ref().expect("laid out").job.sections.as_ptr()
+}
+
+/// Types `c` at `at`: the key frame, then one frame with no input must keep the colours (no full
 /// re-colour because the marks moved), and the analysis has not run in between.
 fn type_at(h: &mut Harness<'static, App>, at: usize, c: &str) {
     h.state_mut().tabs.last_mut().unwrap().goto = Some(at);
     steps(h, 2);
     h.event(Event::Text(c.to_string()));
     h.step();
-    let before = tab(h).cache.as_ref().map(|c| c.galley.clone()).expect("laid out");
+    let before = sections_id(h);
     h.step();
-    let after = tab(h).cache.as_ref().map(|c| c.galley.clone()).expect("laid out");
     assert!(tab(h).dirty_since.is_some(), "not analysed yet");
-    assert!(std::sync::Arc::ptr_eq(&before, &after), "the frame after a key keeps its layout");
+    assert_eq!(sections_id(h), before, "the frame after a key keeps its colours");
+}
+
+/// An edit made by the app, not typed: `range` of the text becomes `with`.
+fn edit(h: &mut Harness<'static, App>, range: std::ops::Range<usize>, with: &str) {
+    let t = h.state_mut().tabs.last_mut().unwrap();
+    t.text.replace_range(range, with);
+    t.mark_edited();
+    steps(h, 2);
 }
 
 /// After a full re-colour the underlines are still the same: the stored ranges moved too.
@@ -14642,6 +14661,7 @@ fn after_recolor(h: &mut Harness<'static, App>) -> Vec<String> {
 fn e2e_underline_stays_on_its_word_when_a_key_is_typed_above() {
     let (_f, mut h, text) = diag_file("diag-above", &[("value7 ", 0)]);
     type_at(&mut h, text.find("    val value2").unwrap(), "x");
+    assert_eq!(stored(&h), ["value7"]);
     assert_eq!(underlined(&h), ["value7"]);
     assert_eq!(after_recolor(&mut h), ["value7"]);
     assert_eq!(tab(&h).line_problems.1.len(), 1, "the problem is still listed");
@@ -14651,6 +14671,7 @@ fn e2e_underline_stays_on_its_word_when_a_key_is_typed_above() {
 fn e2e_underline_grows_when_a_key_is_typed_inside_it() {
     let (_f, mut h, text) = diag_file("diag-inside", &[("value7 ", 0)]);
     type_at(&mut h, text.find("value7 ").unwrap() + 3, "x");
+    assert_eq!(stored(&h), ["valxue7"]);
     assert_eq!(underlined(&h), ["valxue7"]);
     assert_eq!(after_recolor(&mut h), ["valxue7"]);
 }
@@ -14659,6 +14680,7 @@ fn e2e_underline_grows_when_a_key_is_typed_inside_it() {
 fn e2e_underline_takes_a_key_typed_at_its_start() {
     let (_f, mut h, text) = diag_file("diag-start", &[("value7 ", 0)]);
     type_at(&mut h, text.find("value7 ").unwrap(), "x");
+    assert_eq!(stored(&h), ["xvalue7"]);
     assert_eq!(underlined(&h), ["xvalue7"]);
     assert_eq!(after_recolor(&mut h), ["xvalue7"]);
 }
@@ -14668,7 +14690,7 @@ fn e2e_underline_keeps_its_end_when_a_key_is_typed_after_it() {
     let (_f, mut h, text) = diag_file("diag-end", &[("value7 ", 0)]);
     type_at(&mut h, text.find("value7 ").unwrap() + 6, "x");
     assert_eq!(underlined(&h), ["value7"]);
-    assert_eq!(tab(&h).diagnostics[0].0, text.find("value7 ").unwrap()..text.find("value7 ").unwrap() + 6);
+    assert_eq!(stored(&h), ["value7"]);
     // a full re-colour underlines each token a mark touches: the word is `value7x` now
     assert_eq!(after_recolor(&mut h), ["value7x"]);
 }
@@ -14680,6 +14702,7 @@ fn e2e_underline_follows_a_line_added_and_removed_above() {
     steps(&mut h, 2);
     key(&mut h, Modifiers::NONE, Key::Enter);
     assert!(tab(&h).text.len() > text.len(), "a line was added");
+    assert_eq!(stored(&h), ["value7"]);
     assert_eq!(underlined(&h), ["value7"]);
     assert_eq!(after_recolor(&mut h), ["value7"]);
     for _ in 0..12 {
@@ -14689,6 +14712,7 @@ fn e2e_underline_follows_a_line_added_and_removed_above() {
         key(&mut h, Modifiers::NONE, Key::Backspace);
     }
     assert_eq!(tab(&h).text, text, "the added line was removed again");
+    assert_eq!(stored(&h), ["value7"]);
     assert_eq!(underlined(&h), ["value7"]);
     assert_eq!(after_recolor(&mut h), ["value7"]);
 }
@@ -14699,6 +14723,7 @@ fn e2e_underline_comes_back_with_undo() {
     type_at(&mut h, text.find("    val value2").unwrap(), "x");
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(tab(&h).text, text, "undone");
+    assert_eq!(stored(&h), ["value7"]);
     assert_eq!(underlined(&h), ["value7"]);
     assert_eq!(after_recolor(&mut h), ["value7"]);
 }
@@ -14715,6 +14740,7 @@ fn e2e_new_diagnostics_in_the_frame_of_a_key_underline_their_word() {
     t.set_diagnostics(vec![(text.find("value9 ").unwrap(), 1, "new".into())]);
     t.recolor = true;
     steps(&mut h, 3);
+    assert_eq!(stored(&h), ["value9"], "made for the text before the key, moved over it once");
     assert_eq!(underlined(&h), ["value9"]);
     assert_eq!(after_recolor(&mut h), ["value9"]);
 }
@@ -14723,8 +14749,64 @@ fn e2e_new_diagnostics_in_the_frame_of_a_key_underline_their_word() {
 fn e2e_two_overlapping_underlines_follow_a_key_above() {
     let (_f, mut h, text) = diag_file("diag-overlap", &[("compute(9", 0), ("compute(9", 3)]);
     type_at(&mut h, text.find("    val value2").unwrap(), "x");
+    assert_eq!(stored(&h), ["compute", "pute"]);
     assert_eq!(underlined(&h), ["compute"]);
     assert_eq!(after_recolor(&mut h), ["compute"]);
+}
+
+/// Deleting across the start of an underline keeps the part that survives; the token it is in
+/// is underlined, never the text before it.
+#[test]
+fn e2e_underline_keeps_its_rest_when_its_start_is_deleted() {
+    let (_f, mut h, text) = diag_file("diag-cut", &[("value7 ", 0)]);
+    let o = text.find("value7 ").unwrap();
+    edit(&mut h, o - 3..o + 3, "");
+    assert_eq!(stored(&h), ["ue7"]);
+    assert_eq!(tab(&h).text[o - 4..o + 1].to_string(), "vue7 ", "`val value7` lost `al val`");
+    assert_eq!(underlined(&h), ["vue7"], "the word the rest is in");
+}
+
+/// A deleted underline is empty, and an undo back to the text it came for brings it back.
+#[test]
+fn e2e_a_deleted_underline_comes_back_with_its_text() {
+    let (_f, mut h, text) = diag_file("diag-gone", &[("value7 ", 0)]);
+    let o = text.find("value7 ").unwrap();
+    edit(&mut h, o..o + 6, "");
+    assert_eq!(stored(&h), [""]);
+    assert!(underlined(&h).is_empty(), "nothing is left to underline: {:?}", underlined(&h));
+    edit(&mut h, o..o, "value7");
+    assert_eq!(tab(&h).text, text);
+    assert_eq!(stored(&h), ["value7"]);
+    assert_eq!(underlined(&h), ["value7"]);
+}
+
+/// Two edits in one frame (one above, one below): an underline between them is never spread over
+/// the text between the edits.
+#[test]
+fn e2e_two_edits_in_one_frame_never_spread_an_underline() {
+    let (_f, mut h, text) = diag_file("diag-two", &[("value7 ", 0)]);
+    let (above, below) = (text.find("    val value2").unwrap(), text.find("    val value15").unwrap());
+    let t = h.state_mut().tabs.last_mut().unwrap();
+    t.text.insert(below, 'y');
+    t.text.insert(above, 'x');
+    t.mark_edited();
+    steps(&mut h, 2);
+    assert!(stored(&h).iter().all(|s| s.len() <= "value7".len()), "{:?}", stored(&h));
+    assert!(underlined(&h).iter().all(|s| s.len() <= "value7".len()), "{:?}", underlined(&h));
+}
+
+/// A two-byte letter typed above an underline with Problems open: the list reads moved offsets
+/// and never cuts a letter.
+#[test]
+fn e2e_problems_list_survives_a_wide_letter_typed_above() {
+    let (_f, mut h, text) = diag_file("diag-wide", &[("value7 ", 0)]);
+    h.state_mut().open_bottom(Bottom::Problems);
+    steps(&mut h, 2);
+    for _ in 0..3 {
+        type_at(&mut h, text.find("    val value2").unwrap(), "é");
+    }
+    assert_eq!(stored(&h), ["value7"]);
+    h.get_by_label_contains("line 8");
 }
 
 /// A keystroke with diagnostics lists no line messages again (the list waits for an analysis).
