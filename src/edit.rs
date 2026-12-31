@@ -359,6 +359,7 @@ mod tests {
         assert!(find_ignoring_case("straße", "STRASSE", 99).is_empty(), "ß is one letter, SS two");
         assert_eq!(find_ignoring_case("aAaA", "a", 3), [0, 1, 2], "stops at max");
         assert_eq!(find_ignoring_case("é ABC abc", "abc", 99), [3, 7], "offsets of the text after é");
+        assert_eq!(find_ignoring_case("İ K k", "k", 99), [3, 5], "letter path: offsets of the text, not the folded one");
         assert_eq!(find_ignoring_case("äÄäÄ", "ä", 3), [0, 2, 4], "stops at max");
     }
 
