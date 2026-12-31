@@ -497,12 +497,20 @@ fn resolve_from(start: Vec<(String, String, Option<String>)>, limit: usize) -> V
             None => arts.push(art),
         }
     }
-    // one entry per library, the highest version: a multiplatform root (`ui-test`) gives its -android
+    // one entry per library, the highest version with class files (a version with only sources
+    // cached would leave a preview none): a multiplatform root (`ui-test`) gives its -android
     // variant, which a pom can ask for again by its own name (`ui-test-android`)
-    let mut best_of: HashMap<&str, (usize, VersionKey)> = HashMap::new();
+    let mut best_of: HashMap<&str, (usize, (bool, VersionKey))> = HashMap::new();
     for (i, a) in arts.iter().enumerate() {
         let (lib, v) = a.id.rsplit_once(':').unwrap_or((&a.id, ""));
-        let v = version_key(v);
+        let classes = a.files.iter().any(|f| {
+            let n = f.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            (n.ends_with(".jar") || n.ends_with(".aar"))
+                && !n.ends_with("-sources.jar")
+                && !n.ends_with("-javadoc.jar")
+                && !n.contains("-metadata-")
+        });
+        let v = (classes, version_key(v));
         if best_of.get(&lib).is_none_or(|(_, had)| v > *had) {
             best_of.insert(lib, (i, v));
         }
@@ -1104,6 +1112,14 @@ pub(crate) mod tests {
         let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"2.0\" }}\n"));
         assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (1, false), "asked again, higher");
         assert!(libs.named("step").next().unwrap().artifact.ends_with("x-android:2.0"));
+        // a higher version with only its sources cached keeps the class files of the lower one
+        let d = c.join("demo.x/x-android/3.0/h");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x-android-3.0.pom"), "<project></project>").unwrap();
+        jar(&d.join("x-android-3.0-sources.jar"), &[("demo/x/Steps.kt".into(), step.unwrap().as_bytes().to_vec())]);
+        let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"3.0\" }}\n"));
+        assert_eq!(libs.artifacts, 1);
+        assert!(libs.named("step").next().unwrap().artifact.ends_with("x-android:1.0"), "the one with class files");
         let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
         assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
         std::fs::remove_dir_all(&home).ok();
