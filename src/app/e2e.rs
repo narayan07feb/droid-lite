@@ -11204,20 +11204,24 @@ fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_whe
     assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateAll("), "{}", &tab(&h).text[tab(&h).cursor..]);
     assert_eq!(h.state().fetches.started, 0, "no download from a name guess");
     // another function of that facade: the open stub is reused, and its offsets fit its text
+    let tabs = h.state().tabs.len();
     goto_at(&mut h, &file, "locateEverything(3", 0);
+    assert_eq!(h.state().tabs.len(), tabs, "the stub tab is reused");
     assert!(tab(&h).path.to_string_lossy().ends_with("LocateKt.java (no source)"), "{}", h.state().status);
     assert!(tab(&h).text[tab(&h).cursor..].starts_with("locateEverything("), "{}", &tab(&h).text[tab(&h).cursor..]);
     // a class named in the file: its stub
     goto_at(&mut h, &file, "Locator) {", 0);
     let p = tab(&h).path.to_string_lossy().to_string();
     assert!(p.ends_with("geo-1.0.jar!/demo/geo/Locator.java (no source)"), "{p} / {}", h.state().status);
-    // a call into that class, its sources not in the repository: the call's stub (another note)
-    // replaces the open one, so its offset fits the text shown
+    // a call into that class, its sources not in the repository: the call's stub is the same
+    // text, so the open tab is reused at the call's method
+    let tabs = h.state().tabs.len();
     goto_at(&mut h, &file, "locate(\"a\"", 0);
     wait(&mut h, "the call's stub at its method", |a| {
         let t = &a.tabs[a.active];
         t.path.to_string_lossy().ends_with("Locator.java (no source)") && t.text[t.cursor..].starts_with("locate(String")
     });
+    assert_eq!(h.state().tabs.len(), tabs, "one stub tab for the class");
     // not imported, other package: the name guess opens nothing
     let other = f.path("app/src/main/java/com/demo/loc/Other.kt");
     std::fs::write(&other, "package com.demo.loc\n\nfun other() {\n    locateAll(2)\n}\n").unwrap();

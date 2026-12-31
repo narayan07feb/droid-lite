@@ -578,14 +578,14 @@ impl App {
 
     /// A library class or top-level function that has no source: a read-only stub of its class
     /// file (the file facade for a function), read on a worker as a jar or an aar can be big.
-    pub(super) fn open_class_stub(&mut self, archive: PathBuf, package: String, name: String, is_type: bool) {
+    pub(super) fn open_class_stub(&mut self, archives: Vec<PathBuf>, package: String, name: String, is_type: bool) {
         self.fetches.cancel();
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             #[cfg(test)]
             super::hold::wait(&super::hold::LOOKUP);
-            let _ = tx.send(class_stub(&archive, &package, &name, is_type));
+            let _ = tx.send(class_stub(&archives, &package, &name, is_type));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -627,9 +627,9 @@ impl App {
             self.forward.clear();
         }
         let i = match self.tabs.iter().position(|t| t.path == path) {
-            Some(i) if self.tabs[i].text == text => i,
-            // a stub of the same class from another jump has another note: `at` is in this text
-            open => {
+            // every stub of a class has the same text (`libsrc::STUB_NOTE`), so `at` fits an open one
+            Some(i) => i,
+            None => {
                 if self.fetches.stubs.len() >= 50 {
                     self.fetches.stubs.clear(); // a few kept is enough for Back and Recent files
                 }
@@ -637,16 +637,8 @@ impl App {
                 let mut tab = Tab::open(&path, text);
                 tab.readonly = true;
                 tab.reanalyse();
-                match open {
-                    Some(i) => {
-                        self.tabs[i] = tab;
-                        i
-                    }
-                    None => {
-                        self.tabs.push(tab);
-                        self.tabs.len() - 1
-                    }
-                }
+                self.tabs.push(tab);
+                self.tabs.len() - 1
             }
         };
         self.active = i;
@@ -1232,7 +1224,7 @@ impl Lookup {
                     if info.fields.iter().any(|(name, _)| *name == call.member) {
                         return Ok(Vec::new());
                     }
-                    let (text, members) = libsrc::chain_stub(&info, "Signatures from the class file, no source", call);
+                    let (text, members) = libsrc::chain_stub(&info, libsrc::STUB_NOTE, call);
                     let path = PathBuf::from(format!("{}!/{}.java (return chain)", archive.display(), q.replace('.', "/")));
                     (ChainRead { path, text, members, stub: true }, info.supers)
                 }
@@ -1612,8 +1604,7 @@ impl Lookup {
     fn stub(&self, stub: Option<ClassFile>, why: &str, class: &str) -> Looked {
         let made = stub.as_ref().and_then(|s| {
             let bytes = libsrc::class_bytes(&s.archive, &s.entry)?;
-            let note = format!("{why}: signatures from the class file, no source");
-            Some((s, libsrc::stub(&bytes, &note)?))
+            Some((s, libsrc::stub(&bytes, libsrc::STUB_NOTE)?))
         });
         let Some((s, text)) = made else {
             return Looked::NotFound(
@@ -1637,19 +1628,26 @@ impl Lookup {
 }
 
 /// [`App::open_class_stub`]'s worker: the stub at the class, or at the function's first overload.
-fn class_stub(archive: &Path, package: &str, name: &str, is_type: bool) -> Looked {
+/// `archives` are all that list the name (the index keeps one of them): a function whose facade
+/// differs between them opens nothing, as the call's arguments would have to choose.
+fn class_stub(archives: &[PathBuf], package: &str, name: &str, is_type: bool) -> Looked {
     let found = if is_type {
         // the index lists no nested class, so the class file is the package's folder and the name
         let entry = format!("{}{name}.class", package.replace('.', "/") + if package.is_empty() { "" } else { "/" });
-        libsrc::class_bytes(archive, &entry).map(|b| (entry, b))
+        archives.iter().find_map(|a| Some((a, entry.clone(), libsrc::class_bytes(a, &entry)?)))
     } else {
-        libsrc::facade_with(archive, package, name)
+        let fits: Vec<(&PathBuf, String, Vec<u8>)> = archives
+            .iter()
+            .filter_map(|a| libsrc::facade_with(a, package, name).map(|(e, b)| (a, e, b)))
+            .collect();
+        match fits.first() {
+            Some((_, e, _)) if fits.iter().all(|f| f.1 == *e) => fits.into_iter().next(),
+            _ => None,
+        }
     };
-    // the same text for every name in the class: a stub already open is reused with its offsets
-    let note = "no sources downloaded: signatures from the class file";
-    let why = format!("`{name}`: {note}");
-    let Some((entry, text)) = found.and_then(|(e, b)| Some((e, libsrc::stub(&b, note)?))) else {
-        return Looked::NotFound(format!("`{name}`: no sources downloaded, and no class file to show"), None);
+    let why = format!("`{name}`: no sources downloaded; signatures from the class file");
+    let Some((archive, entry, text)) = found.and_then(|(a, e, b)| Some((a, e, libsrc::stub(&b, libsrc::STUB_NOTE)?))) else {
+        return Looked::NotFound(format!("`{name}`: no sources downloaded, and no one class file to show"), None);
     };
     let path = PathBuf::from(format!(
         "{}!/{}.java (no source)",
@@ -1659,9 +1657,10 @@ fn class_stub(archive: &Path, package: &str, name: &str, is_type: bool) -> Looke
     let at = if is_type {
         libsrc::class_offset(&text, name)
     } else {
-        // a JVM name: `Box(` or mangled `Box-xyz(`
+        // a static JVM method (a top-level function): `Box(` or mangled `Box-xyz(`
         text.match_indices(name).map(|(o, _)| o).find(|&o| {
-            text[..o].ends_with(' ') && text[o + name.len()..].starts_with(['(', '-'])
+            let line = &text[text[..o].rfind('\n').map_or(0, |n| n + 1)..o];
+            line.ends_with(' ') && line.contains("static ") && text[o + name.len()..].starts_with(['(', '-'])
         })
     };
     Looked::Stub(path, text, at, why)

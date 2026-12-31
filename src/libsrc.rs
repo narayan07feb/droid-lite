@@ -1709,6 +1709,10 @@ fn simple_type(ty: &str) -> String {
     }
 }
 
+/// The note at the top of every class-file stub. One text for all, so a stub tab already open for a
+/// class fits the offsets of any later jump into it.
+pub const STUB_NOTE: &str = "Signatures from the class file, no source";
+
 /// A stub for a class without source, from its class file: its public and protected constructors
 /// and methods as Java declarations, one per line, so Go to declaration has a line to show.
 pub fn stub(class_bytes: &[u8], note: &str) -> Option<String> {

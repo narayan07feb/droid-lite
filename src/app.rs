@@ -2339,12 +2339,19 @@ impl App {
                                     rest.is_some_and(|r| r == word || r == "*")
                                 })
                         }) {
-                            Some(s) => self.open_class_stub(
-                                s.archive.to_path_buf(),
-                                s.package.to_string(),
-                                word,
-                                s.kind.is_type(),
-                            ),
+                            Some(s) => {
+                                // the index keeps one of the archives that list the name
+                                let mut archives: Vec<PathBuf> = self
+                                    .libs
+                                    .syms
+                                    .iter()
+                                    .filter(|x| x.name == s.name && x.package == s.package)
+                                    .map(|x| x.archive.to_path_buf())
+                                    .collect();
+                                archives.sort();
+                                archives.dedup();
+                                self.open_class_stub(archives, s.package.to_string(), word, s.kind.is_type())
+                            }
                             None => {
                                 self.status = format!("`{word}`: {} (no sources downloaded)", found[0].detail)
                             }
