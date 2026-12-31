@@ -14806,7 +14806,7 @@ fn e2e_problems_list_survives_a_wide_letter_typed_above() {
         type_at(&mut h, text.find("    val value2").unwrap(), "é");
     }
     assert_eq!(stored(&h), ["value7"]);
-    h.get_by_label_contains("line 8");
+    h.get_by_label_contains("problem at value7"); // the row is drawn: no panic on a stale offset
 }
 
 /// A keystroke with diagnostics lists no line messages again (the list waits for an analysis).
