@@ -514,6 +514,8 @@ struct EditorCache {
     key: u64,
     job: egui::text::LayoutJob,
     galley: std::sync::Arc<egui::Galley>,
+    /// One galley per line of `job`, joined into `galley`: a key lays out only the lines it touched.
+    lines: Vec<std::sync::Arc<egui::Galley>>,
     /// `galley` with room for the link rows, and the key of the rows it was made for.
     shown: Option<(u64, std::sync::Arc<egui::Galley>)>,
 }
@@ -4889,18 +4891,22 @@ impl App {
                 Some(c) if c.key == key && !*recolor => {}
                 // typing: patch the colours at the edit, re-colour fully once analysis settles
                 Some(c) if c.job.text != s && !*recolor => {
-                    highlight::patch(&mut c.job, s);
-                    c.galley = ui.fonts_mut(|f| f.layout_job(c.job.clone()));
+                    let span = highlight::patch(&mut c.job, s);
+                    let ppp = ui.ctx().pixels_per_point();
+                    c.galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &c.job, &mut c.lines, Some(span)));
                     c.key = key;
                 }
                 _ => {
                     let job = highlight::job(s, font.clone(), &marks, &bg);
-                    let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                    let mut lines = Vec::new();
+                    let ppp = ui.ctx().pixels_per_point();
+                    let galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &job, &mut lines, None));
                     let again = pre_key.as_deref().is_some_and(|p| p != s);
                     *cache = Some(EditorCache {
                         key,
                         job,
                         galley,
+                        lines,
                         shown: None,
                     });
                     *recolor = again;

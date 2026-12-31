@@ -183,7 +183,8 @@ pub fn shift(
 /// Applies one contiguous edit to a coloured job without re-colouring the file: sections before
 /// the edit stay, sections after it shift, and the edited span takes the colour of the section it
 /// starts in. A full re-colour follows once typing pauses.
-pub fn patch(job: &mut LayoutJob, new: &str) {
+/// Returns the edit as `edit_span` gives it, so the caller can lay out only the lines it touched.
+pub fn patch(job: &mut LayoutJob, new: &str) -> (usize, usize, usize) {
     use egui::text::ByteIndex as B;
     let (start, old_end, new_end) = edit_span(&job.text, new);
     let mut out: Vec<egui::text::LayoutSection> = Vec::with_capacity(job.sections.len());
@@ -240,6 +241,109 @@ pub fn patch(job: &mut LayoutJob, new: &str) {
     }
     job.sections = out;
     job.text = new.to_string();
+    (start, old_end, new_end)
+}
+
+/// The jobs of the lines that start in `from..=to`, cut at each `\n` exactly as epaint 0.37 cuts a
+/// job it caches line by line (`GalleyCache::layout_each_paragraph_individually`): joined with
+/// `Galley::concat` they lay out as the whole job does.
+fn line_jobs(job: &LayoutJob, from: usize, to: usize) -> Vec<LayoutJob> {
+    use egui::text::{ByteIndex as B, LayoutSection};
+    let mut out = Vec::new();
+    let mut current = job.sections.partition_point(|s| s.byte_range.end <= B(from));
+    let mut start = from;
+    while start < job.text.len() && start <= to {
+        let mut end = job.text[start..].find('\n').map_or(job.text.len(), |i| start + i);
+        if end == job.text.len() - 1 && job.text.ends_with('\n') {
+            end += 1; // epaint keeps a last `\n` in the last line
+        }
+        let mut wrap = job.wrap.clone();
+        if job.text[start..end].contains('\n') {
+            // shortcut: the last line keeps its `\n`, and `layout_job` would cut it once more and join
+            // the one piece; epaint lays that line out whole. A row limit this high is never reached,
+            // so the layout is the same. Upgrade if epaint gives a public way to lay out uncut.
+            wrap.max_rows = usize::MAX - 1;
+        }
+        let mut line = LayoutJob {
+            text: job.text[start..end].to_owned(),
+            sections: Vec::new(),
+            wrap,
+            first_row_min_height: if start == 0 { job.first_row_min_height } else { 0.0 },
+            break_on_newline: job.break_on_newline,
+            halign: job.halign,
+            justify: job.justify,
+            round_output_to_gui: job.round_output_to_gui,
+            keep_trailing_whitespace: job.keep_trailing_whitespace,
+        };
+        for sec in &job.sections[current..] {
+            let r = &sec.byte_range;
+            if r.end <= B(start) {
+                current += 1;
+            } else if B(end) < r.start {
+                break;
+            } else {
+                line.sections.push(LayoutSection {
+                    leading_space: if B(start) <= r.start { sec.leading_space } else { 0.0 },
+                    byte_range: r.start.saturating_sub(start)..r.end.min(B(end)).saturating_sub(start),
+                    format: sec.format.clone(),
+                });
+            }
+        }
+        out.push(line);
+        start = end + 1;
+    }
+    out
+}
+
+/// Lays out `job` and keeps each line's galley in `lines`. After an edit (`span` as `patch` returns
+/// it; `lines` still as they were before it) only the lines the edit touched are laid out again,
+/// the rest are reused: epaint's own line cache forgets lines not used in the last frame, so a
+/// key after a quiet moment laid out the whole file. The result equals `fonts.layout_job(job)`.
+pub fn layout_lines(
+    fonts: &mut egui::epaint::text::FontsView<'_>,
+    pixels_per_point: f32,
+    job: &LayoutJob,
+    lines: &mut Vec<std::sync::Arc<egui::Galley>>,
+    span: Option<(usize, usize, usize)>,
+) -> std::sync::Arc<egui::Galley> {
+    // epaint lays out uncut a job with a row limit, without line breaks or without a `\n`
+    if !(job.break_on_newline && job.wrap.max_rows == usize::MAX && job.text.contains('\n')) {
+        lines.clear();
+        return fonts.layout_job(job.clone());
+    }
+    match span.filter(|_| !lines.is_empty()) {
+        Some((start, old_end, new_end)) => {
+            // old line i covers bytes s..=e: e is its `\n`, or the end of the text for the last line
+            let (mut k, mut ks, mut m, mut me) = (None, 0, lines.len() - 1, 0);
+            let mut s = 0;
+            for (i, g) in lines.iter().enumerate() {
+                let e = s + g.text().len();
+                if k.is_none() && e >= start {
+                    k = Some(i);
+                    ks = s;
+                }
+                me = e;
+                if e >= old_end {
+                    m = i;
+                    break;
+                }
+                s = e + 1;
+            }
+            let mut k = k.unwrap_or(lines.len() - 1);
+            let to = (me + new_end).saturating_sub(old_end);
+            // an edit that reaches the end can make the line before it the last one, which keeps its `\n`
+            if k > 0 && to + 1 >= job.text.len() {
+                k -= 1;
+                ks -= lines[k].text().len() + 1;
+            }
+            let new: Vec<_> = line_jobs(job, ks, to).into_iter().map(|l| fonts.layout_job(l)).collect();
+            lines.splice(k..=m, new);
+        }
+        None => {
+            *lines = line_jobs(job, 0, usize::MAX).into_iter().map(|l| fonts.layout_job(l)).collect();
+        }
+    }
+    std::sync::Arc::new(egui::Galley::concat(std::sync::Arc::new(job.clone()), lines, pixels_per_point))
 }
 
 #[cfg(test)]
@@ -463,5 +567,75 @@ mod perf {
                 println!("round {round}: full colour {:.1} ms, patch {:.2} ms, layout {:.1} ms ({} rows)", (b - a).as_secs_f64() * 1e3, (c - b).as_secs_f64() * 1e3, (d - c).as_secs_f64() * 1e3, g.rows.len());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    /// Random edits; after each one the galley joined from the kept lines must equal epaint's
+    /// layout of the whole job (rows, glyph x, colours, sizes: `Galley` compares all of them).
+    fn check(start: &str, wrap: f32, min_h: f32, seed: u64) {
+        const PIECES: [&str; 10] = ["a", "b", " ", "\n", "\r\n", "é", "{", "\"", "//", "\n\n"];
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ppp = ui.ctx().pixels_per_point();
+            let mut text = start.to_string();
+            let mut job = super::job(&text, egui::FontId::monospace(13.0), &[], &[]);
+            job.wrap.max_width = wrap;
+            job.first_row_min_height = min_h;
+            let mut lines = Vec::new();
+            let g = ui.fonts_mut(|f| super::layout_lines(f, ppp, &job, &mut lines, None));
+            assert_eq!(*g, *ui.fonts_mut(|f| f.layout_job(job.clone())), "start {text:?}");
+            let mut r = seed;
+            let mut rnd = |n: usize| {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                (r % n.max(1) as u64) as usize
+            };
+            for step in 0..1500 {
+                let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+                let mut new = text.clone();
+                let (a, b) = (cuts[rnd(cuts.len())], cuts[rnd(cuts.len())]);
+                let (a, b) = (a.min(b), a.max(b));
+                match rnd(4) {
+                    // delete a range (Backspace that joins lines, a cut)
+                    0 => new.replace_range(a..b, ""),
+                    // replace a range (a paste over a selection)
+                    1 if text.len() < 300 => new.replace_range(a..b, PIECES[rnd(PIECES.len())]),
+                    // type or paste at one place (Enter, several lines, at byte 0 or the end)
+                    _ if text.len() < 300 => {
+                        let s: String = (0..1 + rnd(3)).map(|_| PIECES[rnd(PIECES.len())]).collect();
+                        new.insert_str(a, &s);
+                    }
+                    _ => new.replace_range(a..b, ""),
+                }
+                if new == text {
+                    continue;
+                }
+                let span = super::patch(&mut job, &new);
+                let g = ui.fonts_mut(|f| super::layout_lines(f, ppp, &job, &mut lines, Some(span)));
+                let whole = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                assert_eq!(*g, *whole, "step {step}: {text:?} -> {new:?}");
+                text = new;
+            }
+        });
+    }
+
+    #[test]
+    fn joined_lines_equal_the_whole_layout_under_random_edits() {
+        for (i, s) in ["", "a", "x\n", "\n\n\n", "one\ntwo\n\nthree", "fun a() {\r\n    val x = 1\r\n}\r\n"]
+            .iter()
+            .enumerate()
+        {
+            check(s, f32::INFINITY, 0.0, 0x9e37_79b9 + i as u64);
+        }
+    }
+
+    #[test]
+    fn joined_lines_equal_the_whole_layout_when_wrapped_and_with_a_first_row_height() {
+        let long = "val a = listOf(1, 2, 3).map { it * 2 }.filter { it > 2 } // a long line that wraps\n";
+        check(&long.repeat(4), 120.0, 0.0, 7);
+        check("one\r\ntwo\n", 60.0, 30.0, 11);
     }
 }
