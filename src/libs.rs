@@ -242,11 +242,15 @@ fn version_with_code(cache: &Path, group: &str, name: &str, version: Option<&str
     })
 }
 
-/// A jar or an aar, not a multiplatform root's `-metadata` jar (common declarations, no JVM code).
+/// A jar or an aar, not a multiplatform root's `-metadata` jar (common declarations, no JVM code)
+/// nor a `-javadoc` jar (HTML).
 fn has_code(files: &[PathBuf]) -> bool {
     files.iter().any(|f| {
         f.extension().is_some_and(|e| e == "jar" || e == "aar")
-            && !f.file_name().is_some_and(|n| n.to_string_lossy().contains("-metadata-"))
+            && !f.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.contains("-metadata-") || n.ends_with("-javadoc.jar")
+            })
     })
 }
 
@@ -1126,6 +1130,14 @@ pub(crate) mod tests {
         unsafe { std::env::remove_var("DROID_LITE_GRADLE_HOME") };
         drop(guard);
         assert!(archives.iter().any(|f| f.ends_with("x-android-1.0.jar")), "a preview keeps the class files: {archives:?}");
+        // a version with only its javadoc cached is no code: the index keeps a version that has names
+        let d = c.join("demo.x/x-android/4.0/h");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x-android-4.0.pom"), "<project></project>").unwrap();
+        jar(&d.join("x-android-4.0-javadoc.jar"), &[("index.html".into(), b"<html/>".to_vec())]);
+        let libs = run(&format!("{x}xa = {{ module = \"demo.x:x-android\", version = \"4.0\" }}\n"));
+        assert!(libs.named("step").next().is_some_and(|s| !s.artifact.ends_with(":4.0")), "a version with names, not the javadoc-only one");
+        assert!(!libs.ambiguous("demo.x.step"));
         let libs = run(&format!("{x}other = {{ module = \"demo.other:other\", version = \"1.0\" }}\n"));
         assert_eq!((libs.artifacts, libs.ambiguous("demo.x.step")), (2, true), "another library: still ambiguous");
         std::fs::remove_dir_all(&home).ok();
