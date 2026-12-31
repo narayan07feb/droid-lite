@@ -14658,6 +14658,23 @@ fn after_recolor(h: &mut Harness<'static, App>) -> Vec<String> {
 }
 
 #[test]
+fn e2e_a_cleared_glyph_atlas_lays_the_editor_out_again() {
+    let (_f, mut h, _text) = diag_file("atlas-probe", &[]);
+    steps(&mut h, 2);
+    let quiet = sections_id(&h);
+    steps(&mut h, 2);
+    assert_eq!(sections_id(&h), quiet, "quiet frames keep the laid-out text");
+    // as after epaint cleared its atlas: the probe galley comes back as a new one
+    let fake = h.state().tabs.last().unwrap().cache.as_ref().unwrap().galley.clone();
+    h.state_mut().tabs.last_mut().unwrap().cache.as_mut().unwrap().probe = fake;
+    steps(&mut h, 1);
+    assert_ne!(sections_id(&h), quiet, "a new probe lays the whole text out again");
+    let again = sections_id(&h);
+    steps(&mut h, 2);
+    assert_eq!(sections_id(&h), again, "and then keeps it");
+}
+
+#[test]
 fn e2e_underline_stays_on_its_word_when_a_key_is_typed_above() {
     let (_f, mut h, text) = diag_file("diag-above", &[("value7 ", 0)]);
     type_at(&mut h, text.find("    val value2").unwrap(), "x");

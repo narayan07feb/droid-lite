@@ -516,8 +516,8 @@ struct EditorCache {
     galley: std::sync::Arc<egui::Galley>,
     /// One galley per line of `job`, joined into `galley`: a key lays out only the lines it touched.
     lines: Vec<std::sync::Arc<egui::Galley>>,
-    /// How full the glyph atlas was after the last layout: lower now = epaint cleared it.
-    atlas: f32,
+    /// A tiny galley laid out each frame: a new one means epaint cleared its atlas and galley cache.
+    probe: std::sync::Arc<egui::Galley>,
     /// `galley` with room for the link rows, and the key of the rows it was made for.
     shown: Option<(u64, std::sync::Arc<egui::Galley>)>,
 }
@@ -4889,37 +4889,32 @@ impl App {
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _w: f32| {
             let s = buf.as_str();
             let key = hash(s) ^ marks_key ^ u64::from(ui.ctx().pixels_per_point().to_bits());
+            // epaint clears its galley cache when it clears a full glyph atlas, and our kept galleys
+            // then point into the old atlas: a tiny job laid out each frame comes back as the same
+            // galley only while that cache was kept
+            let probe = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::single_section("\u{2063}".into(), Default::default())));
+            let atlas_kept = cache.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.probe, &probe));
             match cache.as_mut() {
-                Some(c) if c.key == key && !*recolor => {}
+                Some(c) if c.key == key && !*recolor && atlas_kept => {}
                 // typing: patch the colours at the edit, re-colour fully once analysis settles
-                Some(c) if c.job.text != s && !*recolor => {
+                Some(c) if c.job.text != s && !*recolor && atlas_kept => {
                     let span = highlight::patch(&mut c.job, s);
                     let ppp = ui.ctx().pixels_per_point();
-                    c.galley = ui.fonts_mut(|f| {
-                        // shortcut: epaint clears a full glyph atlas, and the kept lines point into the old
-                        // one; a lower fill than at our last layout shows that. Missed if the new atlas
-                        // already grew past it; upgrade if epaint shows its atlas generation.
-                        let span = (f.font_atlas_fill_ratio() >= c.atlas).then_some(span);
-                        let g = highlight::layout_lines(f, ppp, &c.job, &mut c.lines, span);
-                        c.atlas = f.font_atlas_fill_ratio();
-                        g
-                    });
+                    c.galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &c.job, &mut c.lines, Some(span)));
                     c.key = key;
                 }
                 _ => {
                     let job = highlight::job(s, font.clone(), &marks, &bg);
                     let mut lines = Vec::new();
                     let ppp = ui.ctx().pixels_per_point();
-                    let (galley, atlas) = ui.fonts_mut(|f| {
-                        (highlight::layout_lines(f, ppp, &job, &mut lines, None), f.font_atlas_fill_ratio())
-                    });
+                    let galley = ui.fonts_mut(|f| highlight::layout_lines(f, ppp, &job, &mut lines, None));
                     let again = pre_key.as_deref().is_some_and(|p| p != s);
                     *cache = Some(EditorCache {
                         key,
                         job,
                         galley,
                         lines,
-                        atlas,
+                        probe,
                         shown: None,
                     });
                     *recolor = again;
