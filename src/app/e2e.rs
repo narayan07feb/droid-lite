@@ -14631,14 +14631,17 @@ fn e2e_find_in_files_stops_at_5000_lines_inside_one_file() {
     let f = Fixture::new("find-cap");
     let kt = f.path("app/src/main/java/com/demo/Many.kt");
     std::fs::create_dir_all(kt.parent().unwrap()).unwrap();
-    // 6,000 matches in one file, two on each line
-    std::fs::write(&kt, "aA\n".repeat(3000)).unwrap();
+    // 6,000 matches in one file, two on each line, of a word no other fixture file has
+    std::fs::write(&kt, "zqxZQX\n".repeat(3000)).unwrap();
     let mut h = f.harness();
     let ctx = h.ctx.clone();
-    h.state_mut().search_project("a".into(), false, None, &ctx);
+    h.state_mut().search_project("zqx".into(), false, None, &ctx);
     wait(&mut h, "search", |a| a.find_rx.is_none());
-    let found: Vec<usize> = h.state().found.iter().filter(|l| l.path == kt).map(|l| l.line).collect();
-    assert_eq!(found.len(), 5000, "the cap holds inside one file");
+    assert_eq!(h.state().found.len(), 5000, "the cap holds inside one file");
+    assert!(h.state().found.iter().all(|l| l.path == kt && l.text == "zqxZQX"));
+    let offsets: Vec<usize> = h.state().found.iter().take(3).map(|l| l.offset).collect();
+    assert_eq!(offsets, [0, 3, 7], "a hit on the same line keeps its own offset");
+    let found: Vec<usize> = h.state().found.iter().map(|l| l.line).collect();
     assert_eq!((found[0], found[1], found[2]), (1, 1, 2), "two hits on one line, then the next line");
     assert_eq!(found[4999], 2500, "line numbers count on from the last hit");
 }

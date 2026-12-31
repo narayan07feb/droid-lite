@@ -2640,8 +2640,9 @@ impl App {
                 if case && !text.contains(&word) {
                     continue;
                 }
+                let left = 5000 - out.len();
                 let hits: Vec<usize> = if !case {
-                    crate::edit::find_ignoring_case(&text, &word)
+                    crate::edit::find_ignoring_case(&text, &word, left)
                 } else if code_refs && is_code(&f) {
                     let hits = crate::refactor::occurrences_in(&f, &text, &word).into_iter();
                     match &target {
@@ -2660,22 +2661,35 @@ impl App {
                     text.match_indices(&word)
                         .map(|(o, _)| o)
                         .filter(|&o| !code_refs || word_bounds(&text, o) == (o, o + word.len()))
+                        .take(left)
                         .collect()
                 };
                 // the cap holds inside one file too, and lines count on from the last hit (hits go left
-                // to right), so a file with many matches costs one pass
-                let (mut at, mut line) = (0, 1);
-                for o in hits.into_iter().take(5000 - out.len()) {
+                // to right), each line read once, so a file with many matches costs one pass
+                let (mut at, mut line, first) = (0, 1, out.len());
+                for o in hits.into_iter().take(left) {
                     if stale() {
                         return;
                     }
-                    let o = o.min(text.len());
-                    if o < at {
+                    let mut o = o.min(text.len());
+                    while !text.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    let back = o < at;
+                    if back {
                         (at, line) = (0, 1);
                     }
-                    line += text.as_bytes()[at..o].iter().filter(|&&b| b == b'\n').count();
+                    let nl = text.as_bytes()[at..o].iter().filter(|&&b| b == b'\n').count();
+                    line += nl;
                     at = o;
-                    out.push(found_line_on(&f, &text, o, line));
+                    let l = match out.last() {
+                        // another hit on the line of the last one shows the same line
+                        Some(p) if out.len() > first && nl == 0 && !back => {
+                            FoundLine { offset: o, ..p.clone() }
+                        }
+                        _ => found_line_on(&f, &text, o, line),
+                    };
+                    out.push(l);
                 }
                 if out.len() >= 5000 {
                     break;

@@ -148,10 +148,10 @@ pub fn line_offset(text: &str, spec: &str) -> Option<usize> {
 
 /// Start of each match of `word` in `text` that ignores letter case, left to right and not
 /// overlapping, as `match_indices` gives exact ones. Compares letter by letter, so a letter whose
-/// lower case has another byte length does not move later offsets.
-pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
+/// lower case has another byte length does not move later offsets. Stops after `max` matches.
+pub fn find_ignoring_case(text: &str, word: &str, max: usize) -> Vec<usize> {
     let mut out = Vec::new();
-    if word.is_empty() {
+    if word.is_empty() || max == 0 {
         return out;
     }
     // K (Kelvin sign), ſ, İ and ı match k, s and i, so those need the letter path in a non-ASCII text
@@ -163,6 +163,9 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
         while i + w.len() <= t.len() {
             if t[i..i + w.len()].eq_ignore_ascii_case(w) {
                 out.push(i);
+                if out.len() == max {
+                    break;
+                }
                 i += w.len();
             } else {
                 i += 1;
@@ -170,7 +173,7 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
         }
         return out;
     }
-    // as Java's regionMatches: same upper case or same lower case, one letter each (İ lowers to i)
+    // as Java's regionMatches: same upper case, or same lower case of the upper case (İ and ı give i)
     let up = |c: char| {
         let mut u = c.to_uppercase();
         match (u.next(), u.next()) {
@@ -179,7 +182,7 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
         }
     };
     let low = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let same = |a: char, b: char| a == b || up(a) == up(b) || low(a) == low(b);
+    let same = |a: char, b: char| a == b || up(a) == up(b) || low(up(a)) == low(up(b));
     let mut next = 0;
     for (o, _) in text.char_indices() {
         if o < next {
@@ -188,6 +191,9 @@ pub fn find_ignoring_case(text: &str, word: &str) -> Vec<usize> {
         let mut rest = text[o..].chars();
         if word.chars().all(|c| rest.next().is_some_and(|t| same(t, c))) {
             out.push(o);
+            if out.len() == max {
+                break;
+            }
             next = text.len() - rest.as_str().len();
         }
     }
@@ -352,20 +358,22 @@ mod tests {
 
     #[test]
     fn find_ignoring_case_gives_the_offsets_in_the_text() {
-        assert_eq!(find_ignoring_case("a toMutableList b TOMUTABLELIST", "tomutablelist"), [2, 18]);
+        assert_eq!(find_ignoring_case("a toMutableList b TOMUTABLELIST", "tomutablelist", 99), [2, 18]);
         // `İ` is 2 bytes and its lower case 3: later offsets stay those of the text
         let t = "İ x TODO todo";
-        assert_eq!(find_ignoring_case(t, "todo"), [t.find("TODO").unwrap(), t.rfind("todo").unwrap()]);
-        assert_eq!(find_ignoring_case("ÄRGER ärger", "ärger"), [0, 7]);
-        assert_eq!(find_ignoring_case("aaaa", "aa"), [0, 2], "no overlap, as match_indices");
-        assert_eq!(find_ignoring_case("fooFOOfoo", "FOO"), [0, 3, 6]);
-        assert!(find_ignoring_case("x", "").is_empty());
+        assert_eq!(find_ignoring_case(t, "todo", 99), [t.find("TODO").unwrap(), t.rfind("todo").unwrap()]);
+        assert_eq!(find_ignoring_case("ÄRGER ärger", "ärger", 99), [0, 7]);
+        assert_eq!(find_ignoring_case("aaaa", "aa", 99), [0, 2], "no overlap, as match_indices");
+        assert_eq!(find_ignoring_case("fooFOOfoo", "FOO", 99), [0, 3, 6]);
+        assert!(find_ignoring_case("x", "", 99).is_empty());
         // each pair matches both ways
-        for (a, b) in [("k", "\u{212A}"), ("i", "İ"), ("i", "ı"), ("σ", "ς"), ("s", "ſ"), ("ä", "Ä")] {
-            assert_eq!(find_ignoring_case(&format!("x {b}"), a), [2], "{a} finds {b}");
-            assert_eq!(find_ignoring_case(&format!("x {a}"), b), [2], "{b} finds {a}");
+        for (a, b) in [("k", "\u{212A}"), ("i", "İ"), ("i", "ı"), ("ı", "İ"), ("σ", "ς"), ("s", "ſ"), ("ä", "Ä")] {
+            assert_eq!(find_ignoring_case(&format!("x {b}"), a, 99), [2], "{a} finds {b}");
+            assert_eq!(find_ignoring_case(&format!("x {a}"), b, 99), [2], "{b} finds {a}");
         }
-        assert!(find_ignoring_case("straße", "STRASSE").is_empty(), "ß is one letter, SS two");
+        assert!(find_ignoring_case("straße", "STRASSE", 99).is_empty(), "ß is one letter, SS two");
+        assert_eq!(find_ignoring_case("aAaA", "a", 3), [0, 1, 2], "stops at max");
+        assert_eq!(find_ignoring_case("äÄäÄ", "ä", 3), [0, 2, 4], "stops at max");
     }
 
     const T: &str = "a\n    b\n    c\nd";
