@@ -2163,7 +2163,7 @@ impl App {
                 self.goto_lib_call(call, at);
                 return;
             }
-            _ => self.index.read().definitions(&word, &path),
+            _ => self.visible_definitions(&word, &path, at, false),
         };
         self.goto_defs(word, path, at, defs);
     }
@@ -2284,8 +2284,75 @@ impl App {
     /// project class's library supertype that the library does not declare (a project or standard
     /// library function).
     pub(super) fn goto_named(&mut self, word: String, path: PathBuf, at: usize) {
-        let defs = self.index.read().definitions(&word, &path);
+        // the library call this follows was the resolver's answer for this version of the file
+        let defs = self.visible_definitions(&word, &path, at, true);
         self.goto_defs(word, path, at, defs);
+    }
+
+    /// The project declarations of `word` that the use at `at` of `path` can see, once the resolver
+    /// has read this version of the file, or `resolved` says the caller had its answer (before that,
+    /// and in a comment or a string, all of them, as the name alone gives them): none that is private
+    /// in another file (kept: a `private val` constructor property, whose modifier the index does
+    /// not hold and which is also a parameter any file may name in a call; a private Java field,
+    /// which Lombok may give an accessor), and in a Kotlin file no member of another file's class
+    /// as `@Name` (a type), nor on an exact import line into no project package (a library's).
+    fn visible_definitions(&self, word: &str, path: &Path, at: usize, resolved: bool) -> Vec<Hit> {
+        let index = self.index.read();
+        let defs = index.definitions(word, path);
+        let Some(t) = self.tabs.get(self.active).filter(|t| t.path == path) else {
+            return defs;
+        };
+        let read = resolved
+            || self.xref.for_file(&t.path, t.rev).is_some()
+            || self.one_res.as_ref().is_some_and(|(p, r, a, _)| *p == t.path && *r == t.rev && *a == at);
+        if !read {
+            return defs;
+        }
+        let place = typing::place_of(&t.text, at);
+        if place == typing::Place::Free {
+            return defs;
+        }
+        let kotlin = path.extension().is_some_and(|e| e == "kt" || e == "kts");
+        let member_ruled_out = |f: &crate::kotlin::FileSyms, d: &crate::kotlin::Decl| match &place {
+            _ if !kotlin => false,
+            typing::Place::Annotation => !d.kind.is_type(),
+            // an import into a library's packages (`kotlin.test.Test`) names no project member; one
+            // into a project package (or a default-package name), or while the project is still
+            // being indexed (its package may not be known yet), may name any: not judged
+            typing::Place::Import(written) => {
+                self.indexing.is_none()
+                    && !f.package.is_empty()
+                    && !index.files.iter().any(|(p, g)| {
+                        // nothing imports from a build script (`.kts`)
+                        if p.extension().is_some_and(|e| e == "kts") {
+                            return false;
+                        }
+                        if g.package.is_empty() {
+                            // a default-package name an import starts with (`import Actions.refresh`)
+                            let first = written.split('.').next().unwrap_or("");
+                            return g.decls.iter().any(|d| d.name.trim_matches('`') == first);
+                        }
+                        // the scanner keeps backticks (``package `demo` ``)
+                        let package = g.package.replace('`', "");
+                        written.strip_prefix(&*package).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+                    })
+            }
+            typing::Place::Free | typing::Place::Other => false,
+        };
+        defs.into_iter()
+            .filter(|h| {
+                h.path == path
+                    || index
+                        .files
+                        .get(&h.path)
+                        .and_then(|f| f.decls.iter().find(|d| d.offset == h.offset).map(|d| (f, d)))
+                        .is_none_or(|(f, d)| {
+                            let lombok = d.kind == crate::kotlin::Kind::Property
+                                && h.path.extension().is_some_and(|e| e == "java");
+                            (lombok || !d.has_modifier("private")) && !(d.container.is_some() && member_ruled_out(f, d))
+                        })
+            })
+            .collect()
     }
 
     /// Opens `defs` for `word` at `at` of `path`: one opens, several go to the picker, none looks in
@@ -2333,8 +2400,14 @@ impl App {
                         let text = &self.tabs[self.active].text;
                         let member_call = typing::member_call(text, at);
                         let syms = &self.tabs[self.active].syms;
+                        // what every Kotlin file imports on the JVM without an import line
+                        const KOTLIN_DEFAULT: [&str; 10] = ["kotlin", "kotlin.annotation", "kotlin.collections",
+                            "kotlin.comparisons", "kotlin.io", "kotlin.ranges", "kotlin.sequences", "kotlin.text",
+                            "kotlin.jvm", "java.lang"];
+                        let kotlin = path.extension().is_some_and(|e| e == "kt" || e == "kts");
                         match s.filter(|s| {
                             *syms.package == *s.package
+                                || kotlin && KOTLIN_DEFAULT.contains(&&*s.package)
                                 || syms.imports.iter().any(|i| {
                                     let rest = match &*s.package {
                                         "" => Some(&**i),
