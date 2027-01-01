@@ -363,6 +363,10 @@ pub fn scan(src: &str) -> FileSyms {
     let mut pending_body: Option<Atom> = None;
     let mut annotations: Vec<Atom> = Vec::new();
     let mut modifiers: Vec<Atom> = Vec::new();
+    // enum bodies: open `(` as (frame depth, decl count, end offset), and the entries made in open
+    // bodies as (frame depth, decl index)
+    let mut parens: Vec<(usize, usize, usize)> = Vec::new();
+    let mut entries: Vec<(usize, usize)> = Vec::new();
 
     while s.i < s.t.len() {
         let recording = frames.last().is_none_or(|f| f.is_some());
@@ -408,6 +412,13 @@ pub fn scan(src: &str) -> FileSyms {
             }
             "}" => {
                 frames.pop();
+                // both lists go by depth upward: a closed body's marks and entries are at their ends
+                while parens.last().is_some_and(|&(d, ..)| d > frames.len()) {
+                    parens.pop();
+                }
+                while entries.last().is_some_and(|&(d, _)| d > frames.len()) {
+                    entries.pop(); // a closed body's entries stay
+                }
                 pending_body = None;
                 s.i += 1;
                 continue;
@@ -740,15 +751,37 @@ pub fn scan(src: &str) -> FileSyms {
                 }
             }
             _ => {
+                // an entry's arguments hold no entries: `Fast("f", listOf(0, 11), 130)`. The scan moves as
+                // before; entries made inside a `( )` on one line are taken back at its `)`. An unclosed `(`,
+                // or a `)` lines below or after a `;` (maybe a stray one under an unclosed `(`), takes
+                // nothing back; a `;` and the body's `}` drop the marks.
+                let depth = frames.len();
+                while w == ";" && parens.last().is_some_and(|&(d, ..)| d == depth) {
+                    parens.pop();
+                }
+                if w == ")"
+                    && parens.last().is_some_and(|&(d, ..)| d == depth)
+                    && let Some((_, mark, open)) = parens.pop()
+                    && !s.src[open..s.t[s.i].range.start].contains('\n')
+                {
+                    while entries.last().is_some_and(|&(_, e)| e >= mark) {
+                        out.decls.remove(entries.pop().unwrap().1);
+                    }
+                }
+                let in_enum = (kind == Some(Tok::Ident) || w == "(")
+                    && container
+                        .as_ref()
+                        .is_some_and(|c| out.decls.iter().any(|d| *d.name == **c && d.kind == Kind::Enum));
+                if in_enum && w == "(" {
+                    parens.push((depth, out.decls.len(), s.t[s.i].range.end));
+                }
                 // enum entries: `A, B, C;` directly inside an enum body
                 if kind == Some(Tok::Ident)
+                    && in_enum
                     && let Some(c) = &container
-                    && out
-                        .decls
-                        .iter()
-                        .any(|d| *d.name == **c && d.kind == Kind::Enum)
                     && matches!(prev, "{" | ",")
                 {
+                    entries.push((frames.len(), out.decls.len()));
                     out.decls.push(Decl {
                         name: w.to_string(),
                         kind: Kind::Property,
@@ -1323,5 +1356,58 @@ typealias Users = List<User>
         );
         let names: Vec<_> = f.decls.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["k", "l", "g"]);
+    }
+
+    #[test]
+    fn names_in_enum_entry_arguments_are_not_entries() {
+        let f = scan(
+            "package a\nenum class Service(val id: String, val stops: List<Int>, val kmh: Int) {\n    \
+             Fast(\"f\", listOf(0, 11, 15), 130),\n    \
+             Slow(\"s\", listOf(near, far), kmh = 60) { override fun x() = 1 },\n    \
+             Local(\"l\", emptyList(), 40);\n    constructor(id: String, a: Int) : this(id, listOf(a), 1)\n    \
+             fun label() = id\n}\nclass After\n",
+        );
+        let entries: Vec<_> = f
+            .decls
+            .iter()
+            .filter(|d| d.container.as_deref() == Some("Service") && d.kind == Kind::Property)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(entries, vec!["id", "stops", "kmh", "Fast", "Slow", "Local"], "constructor properties and the entries only");
+        let has = |f: &FileSyms, name: &str, kind: Kind, container: Option<&str>| {
+            f.decls.iter().any(|d| d.name.as_str() == name && d.kind == kind && d.container.as_deref() == container)
+        };
+        assert!(has(&f, "label", Kind::Fun, Some("Service")), "a member after the entries");
+        assert!(has(&f, "After", Kind::Class, None), "a class after the enum");
+        // while typing, an unclosed `(` must not hide what follows
+        let f = scan("package a\nenum class E(val n: Int) {\n    A(1, B(2);\n    fun label() = \"x\"\n}\nclass After\n");
+        assert!(has(&f, "label", Kind::Fun, Some("E")), "a member after an unclosed `(`");
+        assert!(has(&f, "After", Kind::Class, None), "a class after an unclosed `(`");
+        // a stray `)` inside an open `{` is no end of the arguments
+        let f = scan("package a\nenum class E(val n: Int) {\n    A(run { ) 1 }), B(2);\n    fun label() = n\n}\n");
+        assert!(has(&f, "B", Kind::Property, Some("E")), "an entry after a stray `)` in a lambda");
+        assert!(has(&f, "label", Kind::Fun, Some("E")), "a member after a stray `)` in a lambda");
+        // a `)` typed far below an unclosed `(` takes nothing back
+        let f = scan("package a\nenum class E(val n: Int) {\n    A(1, B(2);\n    fun label() {}\n    )\n}\nclass After\n");
+        assert!(has(&f, "B", Kind::Property, Some("E")), "an entry before a `;` and a stray `)`");
+        assert!(has(&f, "label", Kind::Fun, Some("E")), "a member before a stray `)`");
+        assert!(has(&f, "After", Kind::Class, None), "a class after a stray `)`");
+        // a `)` after a `;` on the same line takes nothing back
+        let f = scan("package a\nenum class E(val n: Int) { A(1, B(2); ) }\n");
+        assert!(has(&f, "B", Kind::Property, Some("E")), "an entry before a `;` and a stray `)`");
+        // a `)` lines below an unclosed `(` takes nothing back
+        let f = scan("package a\nenum class E(val n: Int) {\n    A(1,\n    B(2), C(3)\n    )\n}\n");
+        assert!(has(&f, "B", Kind::Property, Some("E")) && has(&f, "C", Kind::Property, Some("E")), "entries above a `)` lines below");
+        // the entries of a body closed inside the `( )` stay; the outer ones made around it go
+        let f = scan("package a\nenum class E { A(q, B, enum class Inner { X, Y }, C) }\n");
+        assert!(has(&f, "X", Kind::Property, Some("Inner")) && has(&f, "Y", Kind::Property, Some("Inner")), "an inner enum's entries");
+        assert!(has(&f, "Inner", Kind::Enum, Some("E")), "the inner enum");
+        assert!(!has(&f, "B", Kind::Property, Some("E")) && !has(&f, "C", Kind::Property, Some("E")), "arguments around it");
+        // a `)` in an inner body is not the outer `(`'s
+        let f = scan("package a\nenum class E { A(enum class I { X, Y ) }) }\n");
+        assert!(has(&f, "X", Kind::Property, Some("I")) && has(&f, "Y", Kind::Property, Some("I")), "entries before a `)` of an inner body");
+        // a mark of a closed body is not the next body's
+        let f = scan("package a\nenum class E { A(1 } enum class F { B, C) }\n");
+        assert!(has(&f, "B", Kind::Property, Some("F")) && has(&f, "C", Kind::Property, Some("F")), "entries of the next enum");
     }
 }
