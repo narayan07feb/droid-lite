@@ -11189,7 +11189,7 @@ const GEO_BASE: &str = "package demo.geo;\n\npublic class Base {\n    public voi
 /// A Kotlin file facade as javac can make it: a class named `…Kt` with a static method.
 const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n    public static int locateAll(int level) { return level; }\n    public static int locateEverything(int level) { return level; }\n}\n";
 
-const SEEN_MODEL_KT: &str = "package com.demo.data\n\nprivate val background = 1\nclass Visit(val to: String) {\n    fun Test() {}\n}\nobject Consts {\n    const val MAX = 3\n    const val MIN = 1\n}\nclass Vm {\n    companion object {\n        const val LIMIT = 4\n    }\n}\nenum class Color { RED, GREEN }\nopen class Base {\n    val inherited = 1\n    fun refresh() {}\n}\nclass Merger {\n    infix fun merge(o: Merger) = this\n}\nclass Holder {\n    annotation class Marker\n}\nobject Actions : Base()\nclass Box2 {\n    val inside = 1\n}\nfun shown(x: Int) = x\n";
+const SEEN_MODEL_KT: &str = "package com.demo.data\n\nprivate val background = 1\nclass Visit(val to: String) {\n    fun Test() {}\n}\nobject Consts {\n    const val MAX = 3\n    const val MIN = 1\n}\nclass Vm {\n    companion object {\n        const val LIMIT = 4\n    }\n}\nenum class Color { RED, GREEN }\nopen class Base {\n    val inherited = 1\n    fun refresh() {}\n}\nclass Merger {\n    infix fun merge(o: Merger) = this\n}\nclass Holder {\n    annotation class Marker\n}\nobject Actions : Base()\nclass Box2 {\n    val inside = 1\n}\nfun shown(x: Int) = x\nprivate class Secret\nprivate typealias Alias2 = Int\n";
 const SEEN_USE_KT: &str = "package com.demo.ui\n\nimport com.demo.data.Consts.MAX\nimport com.demo.data.Vm.Companion.LIMIT\nimport com.demo.data.Color.RED\nimport com.demo.data.Base\nimport com.demo.data.Box2\nimport com.demo.data.Visit\nimport com.demo.data.Merger\nimport com.demo.data.Holder.Marker\nimport com.demo.data.Actions.refresh\nimport com.demo.data.shown\nimport kotlin.test.Test\n\n/** The [background] here. */\nprivate fun local() = 2\n\n@Test\nfun use() {\n    val p = \"a\" to \"b\"\n    val q = Outside.background(1)\n    val m = MAX + LIMIT + local()\n    val c = RED\n    val v = Visit(to = \"x\")\n    val w = with(Box2()) { inside }\n    shown(1)\n}\n\n@Marker\nclass Sub : Base() {\n    fun f() = inherited\n    fun show() = later { refresh() }\n}\n\nfun both(a: Merger, b: Merger) = a merge b\n";
 const SEEN_STAR_KT: &str = "package com.demo.ui\n\nimport com.demo.data.Color.*\n\nfun star() = GREEN.ordinal\n";
 
@@ -11225,8 +11225,10 @@ fn e2e_goto_by_name_skips_project_declarations_the_use_cannot_see() {
 /// companion, an enum entry, a star import of an enum, a Java static import and star import), in
 /// its own file, through a subclass (also in an unknown function's lambda), in `with`, an infix
 /// member fun, an imported nested annotation class, a member an imported object inherits, a middle
-/// name of an import, a project constructor's parameter by a named argument, and a private one named
-/// in a comment. (Kotlin has no star import from an object.)
+/// name of an import, a project constructor's parameter by a named argument, a private one named
+/// in a comment, and a Kotlin top-level private class from a Java file of its package (the JVM makes
+/// it package-private; a Java file of another package, and a private typealias, still skip it).
+/// (Kotlin has no star import from an object.)
 #[test]
 fn e2e_goto_by_name_still_opens_what_the_use_can_see() {
     let f = Fixture::create("gotoseenok", false);
@@ -11237,9 +11239,9 @@ fn e2e_goto_by_name_still_opens_what_the_use_can_see() {
     let star = f.path("app/src/main/java/com/demo/ui/Star.kt");
     std::fs::write(&star, SEEN_STAR_KT).unwrap();
     let jconsts = f.path("app/src/main/java/com/demo/data/JConsts.java");
-    std::fs::write(&jconsts, "package com.demo.data;\n\npublic class JConsts {\n    public static final int LIMIT_J = 1;\n    public static final int BLUE_J = 2;\n}\n").unwrap();
+    std::fs::write(&jconsts, "package com.demo.data;\n\npublic class JConsts {\n    public static final int LIMIT_J = 1;\n    public static final int BLUE_J = 2;\n    Secret hidden;\n    Alias2 a2;\n}\n").unwrap();
     let juse = f.path("app/src/main/java/com/demo/ui/JUse.java");
-    std::fs::write(&juse, "package com.demo.ui;\n\nimport static com.demo.data.JConsts.LIMIT_J;\nimport static com.demo.data.JConsts.*;\n\nclass JUse {\n    int a = LIMIT_J;\n    int b = BLUE_J;\n}\n").unwrap();
+    std::fs::write(&juse, "package com.demo.ui;\n\nimport static com.demo.data.JConsts.LIMIT_J;\nimport static com.demo.data.JConsts.*;\n\nclass JUse {\n    int a = LIMIT_J;\n    int b = BLUE_J;\n    Secret s;\n}\n").unwrap();
     let mut h = f.harness();
     wait(&mut h, "indexed", |a| !a.index.read().definitions("BLUE_J", &juse).is_empty());
     for (from, needle, to, start) in [
@@ -11259,10 +11261,17 @@ fn e2e_goto_by_name_still_opens_what_the_use_can_see() {
         (&file, "background] here", &model, "background = 1"),
         (&star, "GREEN.", &model, "GREEN }"),
         (&juse, "LIMIT_J;\n    int b", &jconsts, "LIMIT_J = 1"),
-        (&juse, "BLUE_J;\n}", &jconsts, "BLUE_J = 2"),
+        (&juse, "BLUE_J;\n    Secret", &jconsts, "BLUE_J = 2"),
+        (&jconsts, "Secret hidden", &model, "Secret\n"),
     ] {
         let (path, at) = jump(&mut h, from, needle);
         assert!(path == *to && at.starts_with(start), "{needle:?}: {} {at:?} / {}", path.display(), h.state().status);
+    }
+    for (from, needle, why) in [(&juse, "Secret s;", "a Kotlin private class of another package"),
+        (&jconsts, "Alias2 a2", "a Kotlin private typealias: no JVM class")] {
+        let (path, at) = jump(&mut h, from, needle);
+        assert_eq!(path, *from, "{why}: opened {at:?}");
+        assert!(h.state().status.starts_with("No declaration found"), "{why}: {}", h.state().status);
     }
 }
 
