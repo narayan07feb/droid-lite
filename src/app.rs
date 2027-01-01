@@ -2294,8 +2294,10 @@ impl App {
     /// and in a comment or a string, all of them, as the name alone gives them): none that is private
     /// in another file (kept: a `private val` constructor property, whose modifier the index does
     /// not hold and which is also a parameter any file may name in a call; a private Java field,
-    /// which Lombok may give an accessor), and in a Kotlin file no member of another file's class
-    /// as `@Name` (a type), nor on an exact import line into no project package (a library's).
+    /// which Lombok may give an accessor; a Kotlin top-level private class used from a Java file of
+    /// its package, where the JVM makes it package-private), and in a Kotlin file no member of
+    /// another file's class as `@Name` (a type), nor on an exact import line into no project
+    /// package (a library's).
     fn visible_definitions(&self, word: &str, path: &Path, at: usize, resolved: bool) -> Vec<Hit> {
         let index = self.index.read();
         let defs = index.definitions(word, path);
@@ -2339,6 +2341,7 @@ impl App {
             }
             typing::Place::Free | typing::Place::Other => false,
         };
+        let package = index.files.get(path).map(|u| u.package.as_str());
         defs.into_iter()
             .filter(|h| {
                 h.path == path
@@ -2349,7 +2352,15 @@ impl App {
                         .is_none_or(|(f, d)| {
                             let lombok = d.kind == crate::kotlin::Kind::Property
                                 && h.path.extension().is_some_and(|e| e == "java");
-                            (lombok || !d.has_modifier("private")) && !(d.container.is_some() && member_ruled_out(f, d))
+                            let jvm_package_private = !kotlin
+                                && d.has_modifier("private")
+                                && d.kind.is_type()
+                                && d.kind != crate::kotlin::Kind::TypeAlias
+                                && d.container.is_none()
+                                && h.path.extension().is_some_and(|e| e == "kt")
+                                && package.is_none_or(|p| same_package(p, &f.package));
+                            (lombok || jvm_package_private || !d.has_modifier("private"))
+                                && !(d.container.is_some() && member_ruled_out(f, d))
                         })
             })
             .collect()
@@ -7548,6 +7559,16 @@ fn with_recent(mut list: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
     list
 }
 
+/// Whether a Java file's package and a Kotlin file's package may be the same. A package written
+/// over lines (`package a` / `.b`) may be read only in part, so one that is a dotted start of the
+/// other also counts (the scanner keeps backticks: ``package `demo` ``).
+fn same_package(java: &str, kotlin: &str) -> bool {
+    let (j, k) = (java.trim_end_matches('.'), kotlin.replace('`', ""));
+    let k = k.trim_end_matches('.');
+    let starts = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
+    j == k || starts(k, j) || starts(j, k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7815,5 +7836,18 @@ mod tests {
         for km in [Keymap::Eclipse, Keymap::AndroidStudio] {
             assert_eq!(keymap::text(km, Action::NewWindow), "⇧⌘N");
         }
+    }
+
+    #[test]
+    fn a_java_package_read_in_part_may_be_the_kotlin_one() {
+        assert!(super::same_package("a.b", "a.b"));
+        assert!(super::same_package("a.b", "`a`.b"));
+        assert!(super::same_package("a.", "a.b"), "`package a.` / `b;`");
+        assert!(super::same_package("a", "a.b"), "`package a` / `.b;`");
+        assert!(super::same_package("a.b", "a"), "a Kotlin package over lines");
+        assert!(super::same_package("", ""));
+        assert!(!super::same_package("a.b", "a.c"));
+        assert!(!super::same_package("a", "ab"));
+        assert!(!super::same_package("", "a"));
     }
 }
