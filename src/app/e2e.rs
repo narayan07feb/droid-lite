@@ -12437,19 +12437,27 @@ fn answer_place(root: &Path, p: &Path, o: usize) -> serde_json::Value {
 
 #[test]
 fn an_answer_place_reads_its_line_from_a_file_or_a_jar_entry() {
-    let root = std::env::temp_dir().join(format!("droid-lite-answer-place-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("A.kt"), "x\nyz\n").unwrap();
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("droid-lite-answer-place-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _gone = Gone(root.clone());
+    // the emoji is 4 bytes and 2 UTF-16 units: the column after it is 3, not 5
+    std::fs::write(root.join("A.kt"), "x\n\u{1F600}yz\n").unwrap();
     let jar = root.join("lib-sources.jar");
     let mut z = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
     z.start_file("k/B.kt", zip::write::SimpleFileOptions::default()).unwrap();
     std::io::Write::write_all(&mut z, b"one\ntwo\nthree\n").unwrap();
     z.finish().unwrap();
     let entry = root.join("lib-sources.jar!/k/B.kt");
-    assert_eq!(answer_place(&root, &root.join("A.kt"), 3), serde_json::json!(["A.kt", 2, 1]), "a project file");
+    assert_eq!(answer_place(&root, &root.join("A.kt"), 7), serde_json::json!(["A.kt", 2, 3]), "a project file, UTF-16 column");
     assert_eq!(answer_place(&root, &entry, 8), serde_json::json!(["lib-sources.jar!/k/B.kt", 3, 0]), "a file inside a jar");
     assert_eq!(answer_place(&root, &jar, 8), serde_json::json!(["lib-sources.jar", 1, 0]), "a binary archive");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// Asks the real window the questions of `DROID_LITE_ASK` (JSON, made from a real project outside
