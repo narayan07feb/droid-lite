@@ -277,6 +277,79 @@ pub(super) fn member_call(text: &str, at: usize) -> bool {
     })
 }
 
+/// Where a name stands, for the places where a declaration of it may or may not be meant.
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
+    /// In a comment or a string: not code, so any declaration of the name may be meant.
+    Free,
+    /// `@Name`, `@a.Name`, `@get:Name`: an annotation, so a type.
+    Annotation,
+    /// On a line that is exactly `import a.b.C` or `import a.b.C as D`: the dotted name written up
+    /// to the end of this name (`a.b` on `b`).
+    Import(String),
+    Other,
+}
+
+/// The place of the name under a byte offset (see [`Place`]), from the lexer's tokens.
+pub(super) fn place_of(text: &str, at: usize) -> Place {
+    use crate::lexer::Tok;
+    let Some((a, b)) = word_at(text, at.min(text.len())) else {
+        return Place::Other;
+    };
+    let toks = crate::lexer::lex(text);
+    let i = toks.partition_point(|t| t.range.end <= a);
+    let Some(tok) = toks.get(i).filter(|t| t.range.start <= a) else {
+        return Place::Other;
+    };
+    // an annotation starts a line or follows a space, `(`, `,` or `[`; anything else (`return@a`,
+    // `super<B>@Outer.f()`) is a label
+    let label = |k: usize| {
+        text[..toks[k].range.start].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"(,[".contains(c))
+    };
+    match tok.kind {
+        Tok::Comment | Tok::Str => return Place::Free,
+        Tok::Annotation if !label(i) => return Place::Annotation,
+        _ => {}
+    }
+    // `@get:Name`: a use-site target, `:`, the type, all joined
+    let glued = |k: usize| toks[k].range.end == toks[k + 1].range.start;
+    if tok.kind == Tok::Ident
+        && i >= 2
+        && toks[i - 2].kind == Tok::Annotation
+        && &text[toks[i - 1].range.clone()] == ":"
+        && glued(i - 2)
+        && glued(i - 1)
+        && !label(i - 2)
+        && ["field", "get", "set", "param", "property", "receiver", "setparam", "delegate", "file"]
+            .contains(&&text[toks[i - 2].range.start + 1..toks[i - 2].range.end])
+    {
+        return Place::Annotation;
+    }
+    let start = text[..a].rfind('\n').map_or(0, |n| n + 1);
+    let end = text[b..].find('\n').map_or(text.len(), |n| b + n);
+    let line = &text[start..end];
+    let Some(rest) = line.trim_start().strip_prefix("import ") else {
+        return Place::Other;
+    };
+    let path_start = end - line.trim_start().len() + "import ".len() + (rest.len() - rest.trim_start().len());
+    let mut words = rest.split_whitespace();
+    let path = words.next().unwrap_or("");
+    let name = |w: &str| {
+        w.starts_with(|c: char| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let exact = path.split('.').enumerate().all(|(k, w)| name(w) || (w == "*" && k > 0))
+        && match (words.next(), words.next(), words.next()) {
+            (None, ..) => true,
+            (Some("as"), Some(alias), None) => name(alias),
+            _ => false,
+        };
+    if exact && a >= path_start && b <= path_start + path.len() {
+        Place::Import(text[path_start..b].to_string())
+    } else {
+        Place::Other
+    }
+}
+
 /// `text` without what trails it: spaces, line breaks, `//` comments and (nested) `/* */` ones.
 fn skip_back(mut text: &str) -> &str {
     loop {
@@ -361,6 +434,27 @@ fn member_call_reads_the_text_before_the_name() {
     for t in ["step()", "val y = step()", "1..step()", "import a.step", "import\ta.step", "x /* a.b */step()",
         "// Done.\nstep()", "import/* c */a.step", "f(\"x.\") // y.\nstep()"] {
         assert!(!at(t), "{t:?}");
+    }
+}
+
+#[test]
+fn place_of_reads_comments_strings_annotations_and_exact_imports() {
+    let at = |t: &str| place_of(t, t.find("step").unwrap() + 1);
+    for t in ["// see step", "/** [step] */ fun f()", "val s = \"step\"", "val s = \"${step}\""] {
+        assert_eq!(at(t), Place::Free, "{t:?}");
+    }
+    for t in ["@step\nfun f()", "  @step(1)", "@a.b.step", "@get:step val x = 1", "@field:step", "f(@step x: Int)",
+        "f(a, @step b)"] {
+        assert_eq!(at(t), Place::Annotation, "{t:?}");
+    }
+    assert_eq!(at("import a.b.step"), Place::Import("a.b.step".into()));
+    assert_eq!(at("import a.b.step as S"), Place::Import("a.b.step".into()));
+    assert_eq!(at("  import a.step.*"), Place::Import("a.step".into()));
+    assert_eq!(place_of("import a.Vm.Companion.step", 18), Place::Import("a.Vm.Companion".into()));
+    for t in ["a to step", "return@step", "x@get:step", "import a.b.step // c", "import a.b.step;", "import a.b .step",
+        "import a.`b`.step", "import + step()", "import a.S as step", "val import = step", "step()",
+        "super<B>@step.f()", "super<B>@O.step()", "a>@step"] {
+        assert_eq!(at(t), Place::Other, "{t:?}");
     }
 }
 

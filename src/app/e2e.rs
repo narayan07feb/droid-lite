@@ -11189,6 +11189,96 @@ const GEO_BASE: &str = "package demo.geo;\n\npublic class Base {\n    public voi
 /// A Kotlin file facade as javac can make it: a class named `…Kt` with a static method.
 const GEO_FACADE: &str = "package demo.geo;\n\npublic final class LocateKt {\n    public static int locateAll(int level) { return level; }\n    public static int locateEverything(int level) { return level; }\n}\n";
 
+const SEEN_MODEL_KT: &str = "package com.demo.data\n\nprivate val background = 1\nclass Visit(val to: String) {\n    fun Test() {}\n}\nobject Consts {\n    const val MAX = 3\n    const val MIN = 1\n}\nclass Vm {\n    companion object {\n        const val LIMIT = 4\n    }\n}\nenum class Color { RED, GREEN }\nopen class Base {\n    val inherited = 1\n    fun refresh() {}\n}\nclass Merger {\n    infix fun merge(o: Merger) = this\n}\nclass Holder {\n    annotation class Marker\n}\nobject Actions : Base()\nclass Box2 {\n    val inside = 1\n}\nfun shown(x: Int) = x\n";
+const SEEN_USE_KT: &str = "package com.demo.ui\n\nimport com.demo.data.Consts.MAX\nimport com.demo.data.Vm.Companion.LIMIT\nimport com.demo.data.Color.RED\nimport com.demo.data.Base\nimport com.demo.data.Box2\nimport com.demo.data.Visit\nimport com.demo.data.Merger\nimport com.demo.data.Holder.Marker\nimport com.demo.data.Actions.refresh\nimport com.demo.data.shown\nimport kotlin.test.Test\n\n/** The [background] here. */\nprivate fun local() = 2\n\n@Test\nfun use() {\n    val p = \"a\" to \"b\"\n    val q = Outside.background(1)\n    val m = MAX + LIMIT + local()\n    val c = RED\n    val v = Visit(to = \"x\")\n    val w = with(Box2()) { inside }\n    shown(1)\n}\n\n@Marker\nclass Sub : Base() {\n    fun f() = inherited\n    fun show() = later { refresh() }\n}\n\nfun both(a: Merger, b: Merger) = a merge b\n";
+const SEEN_STAR_KT: &str = "package com.demo.ui\n\nimport com.demo.data.Color.*\n\nfun star() = GREEN.ordinal\n";
+
+/// Go to declaration in `file` at `needle`: the file and the text at the cursor it ends on.
+fn jump(h: &mut Harness<'static, App>, file: &Path, needle: &str) -> (PathBuf, String) {
+    goto_at(h, file, needle, 0);
+    let t = tab(h);
+    (t.path.clone(), t.text[t.cursor..].chars().take(24).collect())
+}
+
+/// A project declaration that the use cannot see is not a guess for its name: a private one of
+/// another file, and a member of another file's class as `@Name` or on an import line into a
+/// library's package. One case for each rule.
+#[test]
+fn e2e_goto_by_name_skips_project_declarations_the_use_cannot_see() {
+    let f = Fixture::create("gotoseen", false);
+    let model = f.path("app/src/main/java/com/demo/data/Model.kt");
+    std::fs::write(&model, SEEN_MODEL_KT).unwrap();
+    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&file, SEEN_USE_KT).unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "indexed", |a| !a.index.read().definitions("inside", &file).is_empty());
+    for (needle, why) in [("Test\nfun", "a member fun `Test` of Visit, used as an annotation"),
+        ("background(1)", "a private val of another file"),
+        ("Test\n\n/**", "a member fun `Test` of Visit, on an import line that names kotlin.test.Test")] {
+        let (path, at) = jump(&mut h, &file, needle);
+        assert_eq!(path, file, "{why}: opened {at:?}");
+        assert!(h.state().status.starts_with("No declaration found"), "{why}: {}", h.state().status);
+    }
+}
+
+/// What the same rule must still open: the declarations a use sees by an import (whole name, a
+/// companion, an enum entry, a star import of an enum, a Java static import and star import), in
+/// its own file, through a subclass (also in an unknown function's lambda), in `with`, an infix
+/// member fun, an imported nested annotation class, a member an imported object inherits, a middle
+/// name of an import, a project constructor's parameter by a named argument, and a private one named
+/// in a comment. (Kotlin has no star import from an object.)
+#[test]
+fn e2e_goto_by_name_still_opens_what_the_use_can_see() {
+    let f = Fixture::create("gotoseenok", false);
+    let model = f.path("app/src/main/java/com/demo/data/Model.kt");
+    std::fs::write(&model, SEEN_MODEL_KT).unwrap();
+    let file = f.path("app/src/main/java/com/demo/ui/Use.kt");
+    std::fs::write(&file, SEEN_USE_KT).unwrap();
+    let star = f.path("app/src/main/java/com/demo/ui/Star.kt");
+    std::fs::write(&star, SEEN_STAR_KT).unwrap();
+    let jconsts = f.path("app/src/main/java/com/demo/data/JConsts.java");
+    std::fs::write(&jconsts, "package com.demo.data;\n\npublic class JConsts {\n    public static final int LIMIT_J = 1;\n    public static final int BLUE_J = 2;\n}\n").unwrap();
+    let juse = f.path("app/src/main/java/com/demo/ui/JUse.java");
+    std::fs::write(&juse, "package com.demo.ui;\n\nimport static com.demo.data.JConsts.LIMIT_J;\nimport static com.demo.data.JConsts.*;\n\nclass JUse {\n    int a = LIMIT_J;\n    int b = BLUE_J;\n}\n").unwrap();
+    let mut h = f.harness();
+    wait(&mut h, "indexed", |a| !a.index.read().definitions("BLUE_J", &juse).is_empty());
+    for (from, needle, to, start) in [
+        (&file, "MAX +", &model, "MAX = 3"),
+        (&file, "LIMIT +", &model, "LIMIT = 4"),
+        (&file, "RED\n    val v", &model, "RED, GREEN"),
+        (&file, "local()\n", &file, "local() = 2"),
+        (&file, "to = \"x\"", &model, "to: String"),
+        (&file, "inside }", &model, "inside = 1"),
+        (&file, "inherited\n", &model, "inherited = 1"),
+        (&file, "shown(1)", &model, "shown(x: Int)"),
+        (&file, "refresh() }", &model, "refresh() {}"),
+        (&file, "merge b", &model, "merge(o: Merger)"),
+        (&file, "Marker\nclass Sub", &model, "Marker\n"),
+        (&file, "refresh\nimport", &model, "refresh() {}"),
+        (&file, "Companion.LIMIT", &model, "object"),
+        (&file, "background] here", &model, "background = 1"),
+        (&star, "GREEN.", &model, "GREEN }"),
+        (&juse, "LIMIT_J;\n    int b", &jconsts, "LIMIT_J = 1"),
+        (&juse, "BLUE_J;\n}", &jconsts, "BLUE_J = 2"),
+    ] {
+        let (path, at) = jump(&mut h, from, needle);
+        assert!(path == *to && at.starts_with(start), "{needle:?}: {} {at:?} / {}", path.display(), h.state().status);
+    }
+}
+
+/// A class of a package every Kotlin file imports (`kotlin`) opens its stub without an import line.
+#[test]
+fn e2e_goto_by_name_counts_kotlins_default_imports() {
+    let kt = "package com.demo.loc\n\nfun three() = Triple(1, 2, 3)\n";
+    let java = [("kotlin/Triple.java", "package kotlin;\n\npublic final class Triple {\n    public Triple(Object a, Object b, Object c) {}\n}\n")];
+    let Some((f, file)) = maven_fixture("gotodefault", &java, None, kt) else { return };
+    let mut h = f.harness();
+    wait(&mut h, "libraries", |a| a.libs.artifacts == 1);
+    goto_at(&mut h, &file, "Triple(1", 0);
+    let p = tab(&h).path.to_string_lossy().to_string();
+    assert!(p.ends_with("geo-1.0.jar!/kotlin/Triple.java (no source)"), "{p} / {}", h.state().status);
+}
+
 #[test]
 fn e2e_goto_by_name_into_a_library_without_sources_opens_its_class_file_stub_when_imported() {
     let kt = "package com.demo.loc\n\nimport demo.geo.Locator\nimport demo.geo.locateAll\nimport demo.geo.locateEverything\n\nfun find(l: Locator) {\n    locateAll(1)\n    locateEverything(3)\n    l.locate(\"a\", 1L)\n}\n";

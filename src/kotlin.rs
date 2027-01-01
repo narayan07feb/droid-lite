@@ -378,10 +378,24 @@ pub fn scan(src: &str) -> FileSyms {
                     .is_some_and(|n| n.range.start == s.t[s.i].range.end);
             s.i += 1;
             if s.is(s.i, ":") && glued {
-                s.i += 2; // @file:JvmName / @get:Rule use-site targets
+                if s.is(s.i + 1, "[") {
+                    s.i = s.skip_balanced(s.i + 1); // @field:[Volatile Transient]
+                } else {
+                    s.i += 2; // @file:JvmName / @get:Rule use-site targets
+                    while s.is(s.i, ".") && matches!(s.kind(s.i + 1), Some(Tok::Ident | Tok::Keyword)) {
+                        s.i += 2; // @get:kotlin.Deprecated
+                    }
+                }
             }
-            if s.is(s.i, "(") && s.t[s.i].range.start == s.t[s.i - 1].range.end {
-                s.i = s.skip_balanced(s.i);
+            if s.is(s.i, "(") {
+                let after = s.skip_balanced(s.i);
+                // `@Suppress ("x") private val`: spaced arguments, where a declaration goes on after them
+                let declaration = s.kind(after) == Some(Tok::Annotation)
+                    || MODIFIERS.contains(&s.text(after))
+                    || matches!(s.text(after), "fun" | "val" | "var" | "class" | "interface" | "object" | "typealias" | "constructor");
+                if s.t[s.i].range.start == s.t[s.i - 1].range.end || declaration {
+                    s.i = after;
+                }
             }
             annotations.push(name);
             continue;
@@ -440,9 +454,25 @@ pub fn scan(src: &str) -> FileSyms {
                 if s.is(s.i, "<") {
                     s.i = s.skip_balanced(s.i);
                 }
-                // `private constructor(` / `@Inject constructor(` on the header line
-                // also on the next line: `class Vm\n@Inject constructor(`
-                let ctor_ahead = (s.i..s.i + 3).any(|k| s.is(k, "constructor"));
+                // `private constructor(` / `@Inject constructor(` on the header line, also on later
+                // lines over any annotations (with arguments) and modifiers:
+                // `class Vm\n@VisibleForTesting\n@Inject\ninternal constructor(`; anything else
+                // (`{`, `}`, `;`, a declaration keyword, the end) means no constructor comes
+                let ctor_ahead = {
+                    let mut k = s.i;
+                    loop {
+                        if s.kind(k) == Some(Tok::Annotation) {
+                            k += 1;
+                            if s.is(k, "(") {
+                                k = s.skip_balanced(k);
+                            }
+                        } else if MODIFIERS.contains(&s.text(k)) {
+                            k += 1;
+                        } else {
+                            break s.is(k, "constructor");
+                        }
+                    }
+                };
                 while (!s.newline_before(s.i) || ctor_ahead)
                     && (s.kind(s.i) == Some(Tok::Annotation)
                         || MODIFIERS.contains(&s.text(s.i))
@@ -453,7 +483,11 @@ pub fn scan(src: &str) -> FileSyms {
                     if matches!(s.text(s.i), "@Inject" | "@AssistedInject") {
                         annotations.push(s.text(s.i)[1..].into());
                     }
+                    let annotation = s.kind(s.i) == Some(Tok::Annotation);
                     s.i += 1; // private constructor / @Inject constructor
+                    if annotation && ctor_ahead && s.is(s.i, "(") {
+                        s.i = s.skip_balanced(s.i); // @Named("a") constructor
+                    }
                 }
                 let params = if s.is(s.i, "(") {
                     s.params()
@@ -1122,6 +1156,31 @@ typealias Users = List<User>
             !f.decls.iter().any(|d| d.name == "local" || d.name == "x"),
             "locals are not indexed"
         );
+    }
+
+    #[test]
+    fn modifiers_after_an_annotation_with_spaced_arguments_are_kept() {
+        let f = scan("package a\nclass M {\n    infix @Suppress (\"x\") fun merge(b: M) = this\n}\nprivate @Suppress (\"y\") val background = 1\n");
+        assert!(find(&f, "merge").has_modifier("infix"));
+        assert!(find(&f, "background").has_modifier("private"));
+        let f = scan("package a\nprivate @get:kotlin.Deprecated (\"old\") val old: Int get() = 1\n");
+        assert!(find(&f, "old").has_modifier("private"));
+        let f = scan("package a\nprivate @get:com.data.Mark val marked get() = 1\n");
+        assert!(find(&f, "marked").has_modifier("private"));
+        let f = scan("package a\nprivate @field:[Volatile Transient] var grouped = 1\n");
+        assert!(find(&f, "grouped").has_modifier("private"));
+    }
+
+    #[test]
+    fn a_constructor_after_annotations_on_later_lines_is_read_and_a_class_without_one_as_before() {
+        let f = scan("package a\nclass Vm\n@VisibleForTesting\n@Inject\ninternal constructor(\n    private val repo: Repo,\n) : ViewModel()\nclass W\n@Named(\"a\") @Inject\nconstructor(private val dep: Int)\n");
+        for name in ["repo", "dep"] {
+            assert!(find(&f, name).container.is_some(), "{name} is a constructor property");
+            assert!(!find(&f, name).has_modifier("private"), "{name}");
+        }
+        let f = scan("package a\nclass Plain\n@Suppress(\"x\")\nprivate val top = 1\nclass Open\nprivate fun helper() = 1\n");
+        assert!(find(&f, "top").container.is_none() && find(&f, "top").has_modifier("private"));
+        assert!(find(&f, "helper").container.is_none() && find(&f, "helper").has_modifier("private"));
     }
 
     #[test]
