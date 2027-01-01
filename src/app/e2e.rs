@@ -12426,6 +12426,32 @@ fn e2e_format_on_save_never_loses_text() {
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), runs);
 }
 
+/// An answer place: the path (below `root` when in it), the 1-based line and the column of byte `o`.
+/// A file inside a jar (`x-sources.jar!/a/B.kt`) is read from the jar; what reads as neither (a binary
+/// archive) gives line 1, column 0.
+fn answer_place(root: &Path, p: &Path, o: usize) -> serde_json::Value {
+    let text = std::fs::read_to_string(p).ok().or_else(|| crate::libs::read_entry(p));
+    let (l, c) = text.map_or((0, 0), |t| lsp::position(&t, o));
+    serde_json::json!([p.strip_prefix(root).unwrap_or(p), l + 1, c])
+}
+
+#[test]
+fn an_answer_place_reads_its_line_from_a_file_or_a_jar_entry() {
+    let root = std::env::temp_dir().join(format!("droid-lite-answer-place-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("A.kt"), "x\nyz\n").unwrap();
+    let jar = root.join("lib-sources.jar");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+    z.start_file("k/B.kt", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut z, b"one\ntwo\nthree\n").unwrap();
+    z.finish().unwrap();
+    let entry = root.join("lib-sources.jar!/k/B.kt");
+    assert_eq!(answer_place(&root, &root.join("A.kt"), 3), serde_json::json!(["A.kt", 2, 1]), "a project file");
+    assert_eq!(answer_place(&root, &entry, 8), serde_json::json!(["lib-sources.jar!/k/B.kt", 3, 0]), "a file inside a jar");
+    assert_eq!(answer_place(&root, &jar, 8), serde_json::json!(["lib-sources.jar", 1, 0]), "a binary archive");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Asks the real window the questions of `DROID_LITE_ASK` (JSON, made from a real project outside
 /// this repository) about the project `DROID_LITE_ACCURACY_PROJECT`, and writes its answers to
 /// `DROID_LITE_ANSWERS`. No kotlin-lsp runs: these are Droid Lite's own answers.
@@ -12461,10 +12487,7 @@ fn answers_on_a_real_project() {
     }
     assert!(ready(h.state()), "the project or library index is not ready");
     eprintln!("{} library names", h.state().libs.syms.len());
-    let place = |p: &Path, o: usize| {
-        let (l, c) = std::fs::read_to_string(p).map_or((0, 0), |t| lsp::position(&t, o));
-        json!([p.strip_prefix(&root).unwrap_or(p), l + 1, c])
-    };
+    let place = |p: &Path, o: usize| answer_place(&root, p, o);
     // steps until `done`; false after 30 s
     let until = |h: &mut Harness<'static, App>, done: &dyn Fn(&App) -> bool| {
         let end = std::time::Instant::now() + Duration::from_secs(30);
