@@ -1062,6 +1062,8 @@ pub struct App {
     find_rx: Option<Receiver<Vec<FoundLine>>>,
     /// kotlin-lsp references that came back before the project search ended.
     lsp_found: Option<Vec<FoundLine>>,
+    /// kotlin-lsp's references are not merged into the current usages list.
+    lsp_refs_off: bool,
     /// Android Studio style usages dropdown at the caret (⌘-click on a declaration).
     usages_popup: Option<UsagesPopup>,
     logcat: logcat_ui::LogcatView,
@@ -1278,6 +1280,7 @@ impl App {
             find_shown: Default::default(),
             find_rx: None,
             lsp_found: None,
+            lsp_refs_off: false,
             usages_popup: None,
             logcat: Default::default(),
             run: Default::default(),
@@ -2481,6 +2484,7 @@ impl App {
         self.fetches
             .usages_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.lsp_refs_off = false;
         match self.resolved_at(at) {
             // a library member: the same library call elsewhere, and its source fetched for the
             // declaration (as Go to declaration does); a name only taken for an inherited one
@@ -2495,19 +2499,50 @@ impl App {
                 let path = self.tabs[self.active].path.clone();
                 self.search_usages(word, vec![(path, o)], ctx);
             }
-            _ => match self.ref_targets(at) {
-                t if !t.is_empty() => self.search_usages(word, t, ctx),
+            _ => match (self.object_member_place(at), self.ref_targets(at)) {
+                (Some(own), _) => {
+                    self.lsp_refs_off = true;
+                    self.search_project(word, true, None, Some(own), ctx)
+                }
+                (_, t) if !t.is_empty() => self.search_usages(word, t, ctx),
                 _ => {
                     let target = self.usage_target(at);
-                    self.search_project(word, true, target, ctx);
+                    self.search_project(word, true, target, None, ctx);
                 }
             },
         }
-        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready) {
+        // kotlin-lsp would list the interface's usages too; a late answer to an older search
+        // is not merged into this one either
+        let off = self.lsp_refs_off;
+        if let Some(l) = self.lsp.as_mut().filter(|l| l.ready && !off) {
             let t = &self.tabs[self.active];
             let (line, col) = lsp::position(&t.text, at);
             l.references(&t.path, line, col);
         }
+    }
+
+    /// For a name declared at `at` right in an `object :` expression's body that the file's
+    /// declarations do not know: only that declaration
+    /// ([`crate::resolve::FileInfo::object_member_decl`]). The resolver may even take it for a
+    /// same-named member of the class around it.
+    fn object_member_place(&self, at: usize) -> Option<(PathBuf, Vec<usize>)> {
+        let t = self.tabs.get(self.active)?;
+        matches!(t.path.extension()?.to_str()?, "kt" | "kts").then_some(())?;
+        // only after `fun`, `val` or `var` is the file read (most searches start on a use)
+        let head = t.text.get(..at)?;
+        let mut before = head.strip_suffix('`').unwrap_or(head).trim_end();
+        while let Some(s) = before.strip_suffix("*/") {
+            before = s[..s.rfind("/*")?].trim_end();
+        }
+        let word = before.rsplit(|c: char| !c.is_alphanumeric()).next()?;
+        matches!(word, "fun" | "val" | "var").then_some(())?;
+        // a declaration the tab's symbols know is not this rule: no file pass for it
+        let rest = t.text.get(at..)?;
+        if (t.syms.decls.iter()).any(|d| (d.offset == at || d.offset + 1 == at) && rest.starts_with(d.name.as_str())) {
+            return None;
+        }
+        let f = crate::resolve::FileInfo::new(&t.path, t.text.as_str().into());
+        Some((t.path.clone(), vec![f.object_member_decl(at)?]))
     }
 
     /// What the name at byte `at` of the active file means, when the worker's pass over this
@@ -2714,11 +2749,14 @@ impl App {
         word: String,
         code_refs: bool,
         target: Option<crate::usage::Target>,
+        only: Option<(PathBuf, Vec<usize>)>,
         ctx: &egui::Context,
     ) {
         let Some(p) = &self.project else { return };
-        let files: Vec<PathBuf> =
-            p.files.iter().filter(|f| !code_refs || !is_prose(f)).cloned().collect();
+        let files: Vec<PathBuf> = match &only {
+            Some((f, _)) => vec![f.clone()],
+            None => p.files.iter().filter(|f| !code_refs || !is_prose(f)).cloned().collect(),
+        };
         let open: HashMap<PathBuf, String> = self
             .tabs
             .iter()
@@ -2746,7 +2784,9 @@ impl App {
                     continue;
                 }
                 let left = 5000 - out.len();
-                let hits: Vec<usize> = if !case {
+                let hits: Vec<usize> = if let Some((_, offsets)) = &only {
+                    offsets.clone()
+                } else if !case {
                     crate::edit::find_ignoring_case(&text, &word, left)
                 } else if code_refs && is_code(&f) {
                     let hits = crate::refactor::occurrences_in(&f, &text, &word).into_iter();
@@ -3135,7 +3175,9 @@ impl App {
                             found.push(found_line(&p, text, lsp::offset(text, line, col)));
                         }
                     }
-                    if self.find_rx.is_some() {
+                    if self.lsp_refs_off {
+                        // the usages list is this file's own answer (see find_references)
+                    } else if self.find_rx.is_some() {
                         self.lsp_found = Some(found);
                     } else {
                         self.merge_found(found);
@@ -3876,7 +3918,7 @@ impl App {
             } else if s.kind == SearchKind::FindInFiles {
                 if !s.query.is_empty() {
                     self.found_title = format!("Text `{}`", s.query);
-                    self.search_project(s.query.clone(), false, None, ctx);
+                    self.search_project(s.query.clone(), false, None, None, ctx);
                 }
                 close = true;
             } else if let Some(h) = s.hits.get(s.selected) {
@@ -6596,7 +6638,7 @@ impl eframe::App for App {
                     // not a library class after all: the project's declarations of the name
                     if let Some(ctx) = self.ctx.clone() {
                         self.found_title = format!("References to `{}`", call.member);
-                        self.search_again(|a| a.search_project(call.member.clone(), true, None, &ctx));
+                        self.search_again(|a| a.search_project(call.member.clone(), true, None, None, &ctx));
                     }
                 }
                 libsrc_ui::UsagesState::NoSource => {

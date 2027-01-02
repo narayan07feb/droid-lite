@@ -1678,6 +1678,128 @@ fn e2e_find_references_on_a_local_name_stays_in_its_function() {
     assert_eq!(lines("return total", 8), "Steps:10 Steps:11");
 }
 
+/// Two objects of one interface, one inside the other, a class member of the same name, uses
+/// in another file, and a file that does not parse (usages and rename of object members).
+fn object_members_fixture() -> (Fixture, PathBuf, PathBuf) {
+    let f = Fixture::new("objrefs");
+    let file = f.path("app/src/main/java/com/demo/data/Cues.kt");
+    std::fs::write(
+        &file,
+        "package com.demo.data\n\ninterface Sounds {\n    fun play(n: Int)\n    val level: Int\n}\n\nclass Player(val s: Sounds) {\n    fun play() = s.play(1)\n    val fake = object : Sounds {\n        override fun play(n: Int) { if (n > 0) play(n - 1) }\n        override val level: Int\n            get() = 3\n        fun /* why */ loud() = level + 1\n        fun `quiet`() = 0\n        val inner = object : Sounds {\n            override fun play(n: Int) {}\n            override val level = 0\n        }\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.path("app/src/main/java/com/demo/data/Other.kt"),
+        "package com.demo.data\n\nfun go(p: Player) {\n    p.play()\n    p.s.play(3)\n    println(p.s.level)\n}\nfun a(t: String) = t.zqxTone()\nfun b(t: String) = t.zqxTone()\nfun c() { fun zqxHelp() = 1; zqxHelp() }\nfun d(p: Player) = p.loud() + p.quiet()\n",
+    )
+    .unwrap();
+    let broken = f.path("app/src/main/java/com/demo/data/Broken.kt");
+    std::fs::write(
+        &broken,
+        "package com.demo.data\n\nfun half() { println(\n\nval odd = object : Sounds {\n    override fun play(n: Int) { play(0) }\n    override val level = 1\n}\n",
+    )
+    .unwrap();
+    (f, file, broken)
+}
+
+/// Alt+F7 with the cursor at `needle` (+ `extra`): the found places as `File:line`.
+fn object_usages(h: &mut Harness<'static, App>, path: &Path, needle: &str, extra: usize) -> String {
+    open(h, path);
+    place_cursor(h, needle, extra);
+    h.state_mut().found.clear();
+    key(h, Modifiers::ALT, Key::F7);
+    wait(h, "usages", |a| a.goto_pending.is_none() && a.find_rx.is_none());
+    let place = |l: &FoundLine| format!("{}:{}", l.path.file_stem().unwrap().to_string_lossy(), l.line);
+    h.state().found.iter().map(place).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn e2e_find_references_on_a_member_of_an_object_expression_lists_only_its_declaration() {
+    let (f, file, broken) = object_members_fixture();
+    let mut h = f.harness();
+    // the override in the object: its declaration, not the outer class's `play`, not the
+    // nested object's, not `p.play()` or `s.play(3)` in another file (its calls go through the
+    // interface; even in the object the same word can be another symbol)
+    assert_eq!(object_usages(&mut h, &file, "play(n: Int) { if", 0), "Cues:11");
+    // the nested object's member, a file that does not parse, a comment before the name, a
+    // backticked name with the cursor inside it (each shape: resolve's
+    // `a_member_of_an_object_expression_is_only_its_declaration`; an object's `val` is a local
+    // the resolver knows, as before)
+    assert_eq!(object_usages(&mut h, &file, "play(n: Int) {}", 0), "Cues:17");
+    assert_eq!(object_usages(&mut h, &broken, "play(n: Int) { play", 0), "Broken:6");
+    assert_eq!(object_usages(&mut h, &file, "loud()", 0), "Cues:14");
+    assert_eq!(object_usages(&mut h, &file, "quiet`", 0), "Cues:15");
+    // a caret on a use of a name nothing declares (a library call) keeps the word search
+    let other = f.path("app/src/main/java/com/demo/data/Other.kt");
+    assert_eq!(object_usages(&mut h, &other, "zqxTone", 0), "Other:8 Other:9");
+    // a local function in a function body is not this rule: its call is found
+    assert_eq!(object_usages(&mut h, &other, "zqxHelp() = 1", 0), "Other:10 Other:10");
+}
+
+#[test]
+fn e2e_find_references_on_a_member_of_an_object_expression_asks_kotlin_lsp_nothing() {
+    let (f, file, _) = object_members_fixture();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+    // SAFETY: tests run one at a time (SERIAL)
+    unsafe {
+        std::env::set_var("DROID_LITE_LSP", format!("python3 {}", script.display()));
+        // the first search's answer comes after the second search has started
+        std::env::set_var("FAKE_LSP_REFS_DELAY", "0.4");
+    }
+    let mut h = f.harness();
+    open(&mut h, &file);
+    wait(&mut h, "lsp ready", |a| a.lsp.as_ref().is_some_and(|l| l.ready));
+    // SAFETY: as above
+    unsafe {
+        std::env::remove_var("DROID_LITE_LSP");
+        std::env::remove_var("FAKE_LSP_REFS_DELAY");
+    }
+    // the fake server lists every `play` of the file: an answer to an earlier search, still on
+    // its way, is not merged into the object member's list either
+    place_cursor(&mut h, "play() = s", 0);
+    key(&mut h, Modifiers::ALT, Key::F7);
+    assert_eq!(object_usages(&mut h, &file, "play(n: Int) { if", 0), "Cues:11");
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.step();
+    }
+    let lines: Vec<_> = h.state().found.iter().map(|l| l.line).collect();
+    assert_eq!(lines, [11]);
+}
+
+#[test]
+fn e2e_rename_of_a_member_of_an_object_expression_is_as_before() {
+    let (f, file, _) = object_members_fixture();
+    let mut h = f.harness();
+    // Rename on the override is as before (this search is not its): every place of the name is
+    // offered in the preview, the ones it takes for another declaration shown unticked
+    open(&mut h, &file);
+    place_cursor(&mut h, "play(n: Int) { if", 0);
+    key(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::R);
+    for _ in 0.."play".len() {
+        key(&mut h, Modifiers::NONE, Key::Backspace);
+    }
+    type_text(&mut h, "sound");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    wait(&mut h, "rename preview", |a| matches!(a.refactor, Some(refactor_ui::Refactor::Preview(_))));
+    let Some(refactor_ui::Refactor::Preview(p)) = &h.state().refactor else { unreachable!() };
+    let got: Vec<(String, bool)> = p.lines();
+    let want = [
+        ("override fun [sound](n: Int) { play(0) }", false),
+        ("override fun play(n: Int) { [sound](0) }", false),
+        ("fun [sound](n: Int)", false),
+        ("fun [sound]() = s.play(1)", true),
+        ("fun play() = s.[sound](1)", false),
+        ("override fun [sound](n: Int) { if (n > 0) play(n - 1) }", true),
+        ("override fun play(n: Int) { if (n > 0) [sound](n - 1) }", true),
+        ("override fun [sound](n: Int) {}", true),
+        ("p.[sound]()", true),
+        ("p.s.[sound](3)", true),
+    ];
+    let want: Vec<(String, bool)> = want.iter().map(|&(l, on)| (l.to_string(), on)).collect();
+    assert_eq!(got, want, "every place offered, ticked as on master");
+}
+
 #[test]
 fn e2e_find_references_on_a_two_accessor_use_searches_both_accessors() {
     // r5 #7: `prefs.count++` calls the Java getter and setter; Find References from it lists the
@@ -7051,7 +7173,7 @@ fn e2e_rail_rooms_follow_the_panels_and_open_them() {
     assert_eq!(selected(&h), [Room::Code]);
     wait(&mut h, "build toast", |a| a.gradle.is_none() && !a.toasts.is_empty());
     // a search has no toast: its list opens the panel on Find
-    h.state_mut().search_project("UserCard".into(), true, None, &ctx);
+    h.state_mut().search_project("UserCard".into(), true, None, None, &ctx);
     steps(&mut h, 2);
     assert!(h.state().show_bottom && h.state().bottom == Bottom::Find);
     assert_eq!(selected(&h), [Room::Find]);
@@ -12544,7 +12666,7 @@ fn answers_on_a_real_project() {
             }
             "text" => {
                 started = std::time::Instant::now();
-                h.state_mut().search_project(text("query"), false, None, &ctx);
+                h.state_mut().search_project(text("query"), false, None, None, &ctx);
                 let ok = until(&mut h, &|a| a.find_rx.is_none());
                 let found = &h.state().found;
                 json!({"ok": ok, "places": found.iter().map(|x| place(&x.path, x.offset)).collect::<Vec<_>>()})
@@ -14790,7 +14912,7 @@ fn e2e_find_in_files_ignores_letter_case_unless_match_case_is_on() {
     let mut h = f.harness();
     let ctx = h.ctx.clone();
     let lines = |h: &mut Harness<'static, App>, word: &str, code_refs: bool| {
-        h.state_mut().search_project(word.into(), code_refs, None, &ctx);
+        h.state_mut().search_project(word.into(), code_refs, None, None, &ctx);
         wait(h, "search", |a| a.find_rx.is_none());
         let mut v: Vec<(&str, usize)> = h
             .state()
@@ -14827,7 +14949,7 @@ fn e2e_find_in_files_stops_at_5000_lines_inside_one_file() {
     std::fs::write(&kt, "zqxZQX\n".repeat(3000)).unwrap();
     let mut h = f.harness();
     let ctx = h.ctx.clone();
-    h.state_mut().search_project("zqx".into(), false, None, &ctx);
+    h.state_mut().search_project("zqx".into(), false, None, None, &ctx);
     wait(&mut h, "search", |a| a.find_rx.is_none());
     assert_eq!(h.state().found.len(), 5000, "the cap holds inside one file");
     assert!(h.state().found.iter().all(|l| l.path == kt && l.text == "zqxZQX"));

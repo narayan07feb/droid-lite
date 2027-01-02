@@ -252,6 +252,44 @@ impl FileInfo {
         let i = self.toks.partition_point(|t| t.range.start < at);
         (self.start(i) == at).then_some(i)
     }
+    /// For the name a `fun`, `val` or `var` declares at byte `at` (or one backtick before it)
+    /// right in the body of an `object :` expression, when this file's declarations do not know
+    /// it: only that declaration. Its calls go through the interface, and the same word even in
+    /// the object can be another symbol (an overload, a receiver of `with`, a lambda parameter):
+    /// a use is missed, none is wrong. None for anything else (Java, a receiver type, a block of
+    /// a class or function): the caller keeps its own search.
+    pub fn object_member_decl(&self, at: usize) -> Option<usize> {
+        let i = self
+            .tok_at(at)
+            .or_else(|| self.tok_at(at.checked_sub(1)?).filter(|&i| self.t(i).starts_with('`')))?;
+        let name = self.name(i);
+        let word = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+        if self.java
+            || !word
+            || !matches!(self.t(i.checked_sub(1)?), "fun" | "val" | "var")
+            || matches!(self.t(i + 1), "." | "?" | "<")
+            || self.syms.decls.iter().any(|d| d.name == name && (d.offset == at || d.offset == self.start(i)))
+        {
+            return None;
+        }
+        // the `{` around it, with no `(` or `[` still open between (a constructor property, a
+        // `when` subject), then back over its supertypes (`: A(), B<C>`) to `object :`
+        let open = self.brace_before(i)?;
+        if (open + 1..i).any(|j| matches!(self.t(j), "(" | "[") && self.pair(j).is_none_or(|p| p > i)) {
+            return None;
+        }
+        let mut k = open;
+        loop {
+            k = k.checked_sub(1)?;
+            match self.t(k) {
+                "object" => break,
+                ")" | "]" => k = self.pair(k)?,
+                "{" | "}" | "(" | "[" | ";" | "=" | "fun" | "val" | "var" | "class" | "interface" => return None,
+                _ => {}
+            }
+        }
+        (self.t(k + 1) == ":" && (k == 0 || self.t(k - 1) != "companion")).then_some(at)
+    }
     fn newline_before(&self, i: usize) -> bool {
         i == 0 || self.text[self.end(i - 1)..self.start(i)].contains('\n')
     }
@@ -429,6 +467,12 @@ impl FileInfo {
 
     /// Innermost `{ … }` (token indexes) around token `i`.
     fn block_around(&self, i: usize) -> Option<(usize, usize)> {
+        let j = self.brace_before(i)?;
+        Some((j, self.pair(j)?))
+    }
+
+    /// The innermost `{` before token `i` that is not closed before it (closed or not after it).
+    fn brace_before(&self, i: usize) -> Option<usize> {
         let mut j = i;
         let mut depth = 0;
         while j > 0 {
@@ -443,7 +487,7 @@ impl FileInfo {
                 }
                 "{" => {
                     if depth == 0 {
-                        return Some((j, self.pair(j)?));
+                        return Some(j);
                     }
                     depth -= 1;
                 }
@@ -6786,6 +6830,71 @@ mod tests {
                 format!("{}:{}", p.display(), t[..o].matches('\n').count() + 1)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_member_of_an_object_expression_is_only_its_declaration() {
+        // the place as line:column (in chars), or None: the caller keeps its own search
+        let decl = |path: &str, text: &str, needle: &str| {
+            let f = FileInfo::new(Path::new(path), text.into());
+            let at = text.find(needle).unwrap_or_else(|| panic!("{needle}"));
+            f.object_member_decl(at).map(|o| {
+                let line = text[..o].matches('\n').count() + 1;
+                let col = text[..o].rsplit('\n').next().unwrap().chars().count();
+                format!("{line}:{col}")
+            })
+        };
+        let text = "class Host(val other: Host?) {\n\
+            \x20   fun play() = 0\n\
+            \x20   val a = object : S, T<Int>() {\n\
+            \x20       \"é\"; override fun play(n: Int) { play(1); with(other) { play() } }\n\
+            \x20       val inner = object : S { override fun play(n: Int) {} }\n\
+            \x20       override fun /* why */ stop() {}\n\
+            \x20       override fun `open`() {}\n\
+            \x20       override val level: Int\n\
+            \x20           get() = 1\n\
+            \x20       fun S.tone() = 1\n\
+            \x20       fun <T> pick(t: T) = t\n\
+            \x20       fun work() { fun helper() = 1 }\n\
+            \x20   }\n\
+            \x20   companion object { fun make() = 1 }\n\
+            }\n\
+            object Named { fun named() = 1 }\n\
+            fun top() = 1\n";
+        // a member of an object expression (after supertypes with arguments and type
+        // arguments), a nested one, a comment before the name, a backticked soft keyword (the
+        // caret after the backtick), a property with a getter; a byte offset after a
+        // multi-byte char (é) finds its token
+        assert_eq!(decl("/p/A.kt", text, "play(n: Int) { play").as_deref(), Some("4:26"));
+        assert_eq!(decl("/p/A.kt", text, "play(n: Int) {}").as_deref(), Some("5:46"));
+        assert_eq!(decl("/p/A.kt", text, "stop()").as_deref(), Some("6:31"));
+        assert_eq!(decl("/p/A.kt", text, "open`()").as_deref(), Some("7:22"));
+        assert_eq!(decl("/p/A.kt", text, "level: Int").as_deref(), Some("8:21"));
+        // not this rule: a use, a receiver type, type parameters, a local function, a class
+        // member, a companion or named object, the top level, Java
+        assert_eq!(decl("/p/A.kt", text, "play(1)"), None);
+        assert_eq!(decl("/p/A.kt", text, "S.tone"), None);
+        assert_eq!(decl("/p/A.kt", text, "pick("), None);
+        assert_eq!(decl("/p/A.kt", text, "helper()"), None);
+        assert_eq!(decl("/p/A.kt", text, "play() = 0"), None);
+        assert_eq!(decl("/p/A.kt", text, "make()"), None);
+        assert_eq!(decl("/p/A.kt", text, "named()"), None);
+        assert_eq!(decl("/p/A.kt", text, "top()"), None);
+        // a local function after an object without a body, a constructor property and a `when`
+        // subject in an object, an `object {` with no supertype (its calls are direct)
+        let more = "val m = object : Any()\nfun b() { fun local() = 1; local() }\nval a = object : S {\n    inner class In(val x: Int)\n    val y = when (val t = f()) { else -> t }\n}\nval o = object { fun helper() = 1 }\n";
+        for needle in ["local() = 1", "x: Int", "t = f()", "helper()"] {
+            assert_eq!(decl("/p/D.kt", more, needle), None, "{needle}");
+        }
+        let java = "class J { void f() { Runnable r = new Runnable() { public void run() {} }; var x = 1; } }";
+        assert_eq!(decl("/p/J.java", java, "x = 1"), None);
+        assert_eq!(decl("/p/J.java", java, "run()"), None);
+        // a parse error in the object, or an object closed by the wrong bracket: still only the
+        // declaration, never the project-wide search
+        let broken = "class Host {\n    val a = object : S {\n        override fun play(n: Int) = consume(\n    }\n    fun later() = play(1)\n}\n";
+        assert_eq!(decl("/p/B.kt", broken, "play(n: Int)").as_deref(), Some("3:21"));
+        let wrong = "val a = object : S {\n    override fun play() {}\n    fun test() { play() }\n]\n";
+        assert_eq!(decl("/p/C.kt", wrong, "play() {}").as_deref(), Some("2:17"));
     }
 
     #[test]
