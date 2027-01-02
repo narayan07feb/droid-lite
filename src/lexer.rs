@@ -119,9 +119,11 @@ pub fn lex(src: &str) -> Vec<Token> {
             i = src[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
             Tok::Comment
         } else if b[i..].starts_with(b"\"\"\"") {
-            i = src[i + 3..]
-                .find("\"\"\"")
-                .map_or(b.len(), |p| i + 3 + p + 3);
+            // it ends at the last three quotes of a run: `"""a""""` holds `a"`
+            i = src[i + 3..].find("\"\"\"").map_or(b.len(), |p| {
+                let end = i + 3 + p + 3;
+                end + b[end..].iter().take_while(|&&q| q == b'"').count()
+            });
             Tok::Str
         } else if c == b'"' || c == b'\'' {
             i = skip_quoted(b, i);
@@ -314,6 +316,21 @@ mod tests {
         assert_eq!(t[6], (Tok::Keyword, "fun"));
         assert_eq!(t[7], (Tok::Ident, "`odd name`"));
         assert_eq!(t.last().unwrap(), &(Tok::Comment, "// c"));
+    }
+
+    #[test]
+    fn a_raw_string_ends_at_the_last_three_quotes_of_a_run() {
+        let t = kinds("f(\"\"\"a=\"b\"\"\"\") + \"\"\"\"\"\"\"\"");
+        assert_eq!(t[2], (Tok::Str, "\"\"\"a=\"b\"\"\"\""));
+        assert_eq!(t[3], (Tok::Punct, ")"));
+        assert_eq!(t.last().unwrap(), &(Tok::Str, "\"\"\"\"\"\"\"\""));
+    }
+
+    #[test]
+    fn a_dollar_char_template_then_four_quotes_keeps_the_string_whole() {
+        let t = kinds("c(\"\"\"${'$'}d\"\"\"\" in e)");
+        assert_eq!(t[2], (Tok::Str, "\"\"\"${'$'}d\"\"\"\""));
+        assert_eq!(t[3], (Tok::Keyword, "in"));
     }
 
     #[test]
