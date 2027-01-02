@@ -317,6 +317,21 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_string_ends_at_the_last_three_quotes_of_a_run() {
+        let t = kinds("f(\"\"\"a=\"b\"\"\"\") + \"\"\"\"\"\"\"\"");
+        assert_eq!(t[2], (Tok::Str, "\"\"\"a=\"b\"\"\"\""));
+        assert_eq!(t[3], (Tok::Punct, ")"));
+        assert_eq!(t.last().unwrap(), &(Tok::Str, "\"\"\"\"\"\"\"\""));
+    }
+
+    #[test]
+    fn a_dollar_char_template_in_a_raw_string_keeps_the_string_whole() {
+        let t = kinds("c(\"\"\"${'$'}d\"\"\" in e)");
+        assert_eq!(t[2], (Tok::Str, "\"\"\"${'$'}d\"\"\""));
+        assert_eq!(t[3], (Tok::Keyword, "in"));
+    }
+
+    #[test]
     fn unterminated_block_comment_runs_to_end() {
         assert_eq!(
             kinds("a /* b"),

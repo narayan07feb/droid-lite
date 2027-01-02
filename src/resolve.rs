@@ -6940,6 +6940,24 @@ mod tests {
     }
 
     #[test]
+    fn a_local_after_a_raw_string_that_ends_in_more_than_three_quotes_is_read() {
+        let (i, t) = project(&[(
+            "/p/A.kt",
+            "package a\nfun check(text: String) {\n    require(\"\"\"key=\"${'$'}{v}\"\"\"\" in text)\n    val parts = Regex(\"\"\"(\\w+)=\"(\\w+)\"\"\"\").findAll(text)\n    println(parts)\n}\nfun other() { val parts = 1 }\n",
+        )]);
+        let r = Resolver::new(&i, &t);
+        let file = PathBuf::from("/p/A.kt");
+        let text = t.read(&file).unwrap();
+        let target = (file.clone(), text.find("parts = Regex").unwrap());
+        let lines: Vec<usize> = r
+            .usages(&target, std::slice::from_ref(&file), &|| false)
+            .into_iter()
+            .map(|(_, o)| text[..o].matches('\n').count() + 1)
+            .collect();
+        assert_eq!((lines, r.stays_in_file(&target)), (vec![5], true));
+    }
+
+    #[test]
     fn a_literal_past_int_is_long() {
         assert_eq!(num_type("3000000000", false), "Long");
         assert_eq!(num_type("3_000_000_000", false), "Long");
