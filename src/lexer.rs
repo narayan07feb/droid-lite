@@ -327,9 +327,9 @@ mod tests {
     }
 
     #[test]
-    fn a_dollar_char_template_in_a_raw_string_keeps_the_string_whole() {
-        let t = kinds("c(\"\"\"${'$'}d\"\"\" in e)");
-        assert_eq!(t[2], (Tok::Str, "\"\"\"${'$'}d\"\"\""));
+    fn a_dollar_char_template_then_four_quotes_keeps_the_string_whole() {
+        let t = kinds("c(\"\"\"${'$'}d\"\"\"\" in e)");
+        assert_eq!(t[2], (Tok::Str, "\"\"\"${'$'}d\"\"\"\""));
         assert_eq!(t[3], (Tok::Keyword, "in"));
     }
 
