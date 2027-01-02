@@ -291,6 +291,35 @@ mod tests {
     }
 
     #[test]
+    fn kdoc_links_come_last_in_their_own_group_and_plain_uses_stay_flat_before_them() {
+        use crate::accessors::Access;
+        let line = |access| FoundLine {
+            path: "x".into(),
+            offset: 0,
+            line: 1,
+            text: String::new(),
+            access,
+        };
+        let found = [line(Some(Access::Doc)), line(None), line(None)];
+        assert_eq!(
+            rows(&found, &[0, 1, 2]),
+            [Row::Line(1), Row::Line(2), Row::Group("In KDoc", 1), Row::Line(0)]
+        );
+        let found = [line(Some(Access::Doc)), line(Some(Access::Read)), line(None)];
+        assert_eq!(
+            rows(&found, &[0, 1, 2]),
+            [
+                Row::Group("Read", 1),
+                Row::Line(1),
+                Row::Group("Other", 1),
+                Row::Line(2),
+                Row::Group("In KDoc", 1),
+                Row::Line(0),
+            ]
+        );
+    }
+
+    #[test]
     fn find_rows_are_reused_across_redraws() {
         // r16 #4: 5,000 mixed-access hits, ten frames, then Hide tests
         use crate::accessors::Access;
