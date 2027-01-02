@@ -295,6 +295,7 @@ fn in_chunks(
 /// The uses of `decls` in `files`: each file is read once, from disk before the lock is taken,
 /// and `hit` gets its text with each use (index into `decls`, offset, read or write for a
 /// property). `None` when cancelled.
+#[allow(clippy::too_many_arguments)]
 fn uses_in_files(
     s: &State,
     texts: &Texts,
@@ -655,7 +656,8 @@ impl Xref {
                 stale,
                 &files,
                 &targets,
-                true,
+                // the hover card counts code only, like the gutter
+                kind == "find",
                 |f, text, _, at, access| {
                     // a place that means both accessors is one, read and written
                     match seen.entry((f.to_path_buf(), at)) {
