@@ -110,6 +110,7 @@ while True:
         uri = params["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]})
     elif method == "textDocument/references":
+        time.sleep(float(os.environ.get("FAKE_LSP_REFS_DELAY", "0")))  # a late answer
         uri, pos = params["textDocument"]["uri"], params["position"]
         text = docs.get(uri, "")
         old = word_at(text, pos["line"], pos["character"])
