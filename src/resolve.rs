@@ -161,7 +161,11 @@ impl FileInfo {
             .iter()
             .filter(|t| !java && t.kind == Tok::Comment)
             .map(|t| t.range.clone())
-            .filter(|r| text[r.clone()].starts_with("/**") && text[r.clone()].contains('['))
+            // (a `/***` banner is no KDoc)
+            .filter(|r| {
+                let c = &text[r.clone()];
+                c.starts_with("/**") && !c.starts_with("/***") && c.contains('[')
+            })
             .collect();
         let toks: Vec<Token> = all.into_iter().filter(|t| t.kind != Tok::Comment).collect();
         let mut pairs = vec![NONE; toks.len()];
@@ -346,14 +350,42 @@ impl FileInfo {
     }
 
     /// The declaration the KDoc comment that ends at byte `end` documents: the next one, with
-    /// only its modifiers, annotations and keyword between (none for a comment over a statement).
+    /// only annotations, modifiers, its keyword, type parameters and receiver type between. None
+    /// for a comment over a statement, a parameter, a constructor or `package`, or with another
+    /// KDoc comment after it.
     fn documented(&self, end: usize) -> Option<usize> {
         let (di, d) = self.syms.decls.iter().enumerate().filter(|(_, d)| d.offset >= end).min_by_key(|(_, d)| d.offset)?;
-        let from = self.toks.partition_point(|t| t.range.start < end);
+        if self.text[end..d.offset].contains("/**") {
+            return None;
+        }
         let to = self.toks.partition_point(|t| t.range.start < d.offset);
-        let plain = (from..to).all(|i| !matches!(self.t(i), "{" | "}" | ";" | "="));
-        let other_doc = self.kdocs.iter().any(|k| k.start >= end && k.start < d.offset);
-        (plain && !other_doc).then_some(di)
+        let mut i = self.toks.partition_point(|t| t.range.start < end);
+        while i < to {
+            if self.kind(i) == Some(Tok::Annotation) {
+                i += 1;
+                // `@get:Name`, `@a.b.Name`
+                if self.t(i) == ":" {
+                    i += 2;
+                }
+                while self.t(i) == "." {
+                    i += 2;
+                }
+                if self.t(i) == "(" {
+                    i = self.pair(i)? + 1;
+                }
+            } else if MODIFIERS.contains(&self.t(i)) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // an enum entry has no keyword
+        if i >= to {
+            return (i == to).then_some(di);
+        }
+        let keyword = |k: usize| matches!(self.t(k), "fun" | "val" | "var" | "class" | "interface" | "object" | "typealias");
+        let other = |k: usize| keyword(k) || matches!(self.t(k), "(" | ")" | "{" | "}" | "=" | ";" | "constructor" | "package" | "import");
+        (keyword(i) && !(i + 1..to).any(other)).then_some(di)
     }
 
     /// Each class from its name to the end of its body (or of its header when it has none):
@@ -4947,7 +4979,7 @@ impl<'a> Resolver<'a> {
     /// `targets`, offset).
     #[cfg(test)]
     pub fn usages_in(&self, targets: &[DeclRef], p: &Path, text: &Arc<str>) -> Vec<(usize, usize)> {
-        self.usages_with_access(targets, &self.names_of(targets), p, text)
+        self.usages_with_access(targets, &self.names_of(targets), p, text, true)
             .into_iter()
             .map(|(ti, at, _)| (ti, at))
             .collect()
@@ -4974,13 +5006,14 @@ impl<'a> Resolver<'a> {
     }
 
     /// [`Resolver::usages_in`] with how each use touches a property or accessor target (read,
-    /// write or both; `None` for other targets).
+    /// write or both; `None` for other targets), and with `kdoc` the KDoc links to them.
     pub fn usages_with_access(
         &self,
         targets: &[DeclRef],
         names: &[Vec<String>],
         p: &Path,
         text: &Arc<str>,
+        kdoc: bool,
     ) -> Vec<(usize, usize, Option<Access>)> {
         let mut out = Vec::new();
         // the words of the text, once: a plain name is asked of that, not searched for in the
@@ -5055,7 +5088,7 @@ impl<'a> Resolver<'a> {
             }
         }
         // `[name]` links in KDoc, where they resolve to a target: listed on their own
-        for doc in &f.kdocs {
+        for doc in f.kdocs.iter().filter(|_| kdoc) {
             let c = &f.text[doc.clone()];
             let mut owner = None;
             for link in kdoc_links(c) {
@@ -5124,6 +5157,10 @@ impl<'a> Resolver<'a> {
         }
         if d.name == n {
             return vec![(f.path.clone(), d.offset)];
+        }
+        // the members of an extension's receiver may come first: unsure, so nothing
+        if !d.kind.is_type() && f.receiver_text(d).is_some() {
+            return Vec::new();
         }
         let own = d.kind.is_type().then_some(di);
         for c in own.into_iter().chain(f.classes_at(d.offset)) {
@@ -6903,6 +6940,13 @@ impl HiltGraph {
     }
 }
 
+/// The modifiers that may stand before a declaration's keyword.
+const MODIFIERS: &[&str] = &[
+    "public", "private", "protected", "internal", "open", "final", "abstract", "sealed", "data",
+    "enum", "annotation", "inner", "override", "lateinit", "const", "inline", "suspend", "tailrec",
+    "operator", "infix", "external", "expect", "actual", "value", "companion",
+];
+
 /// The `[name]` and `[a.b.Name]` links of KDoc comment `c`: each part's byte offset in `c` and
 /// its text. Not links: `[text](url)`, the label of `[label][Name]`, `\[`, one in backticks.
 fn kdoc_links(c: &str) -> Vec<Vec<(usize, &str)>> {
@@ -7102,32 +7146,56 @@ mod tests {
 
     #[test]
     fn a_kdoc_link_is_a_use_where_it_resolves_from_the_declaration_it_documents() {
-        let text = "package geo\n\n/**\n * A box of [width] by [height]; [area] is their product. See [Tools.scale] and [geo.Tools.scale].\n * Not links: [label](https://x.org/width), `[width]`, \\[width].\n * A reference link: [width][Tools] is a link to Tools only.\n */\nclass Box(val width: Int, val height: Int) : Base() {\n    fun area() = width * height\n\n    /** Grows by [step]; [width] here is the box's, not the file's. */\n    fun grow(step: Int) = Box(width + step, height + step)\n}\n\n/** [width] of nothing: the top-level one itself. [missing] is no declaration. */\nval width = 0\n\nopen class Base\n\nobject Tools {\n    /** [scale] */\n    fun scale(k: Int) = k\n}\n\nclass Other(val width: Int) {\n    /** [width] is this class's. */\n    fun twice() = width * 2\n}\n\n/** [T] is the type parameter, not the class. */\nfun <T> keep(x: T): T = x\n\nclass T\n\nclass Failure : Exception() {\n    /** [message] may be the library's: not the top-level one. */\n    fun text() = 1\n}\n\nval message = \"\"\n";
-        let (i, t) = project(&[("/p/Box.kt", text)]);
+        let text = "package geo\n\n/**\n * A box of [width] by [height]; [area] is their product. See [Tools.scale] and [geo.Tools.scale].\n * Not links: [label](https://x.org/width), `[width]`, \\[width].\n * A reference link: [width][Tools] is a link to Tools only.\n */\nclass Box(val width: Int, val height: Int) : Base() {\n    fun area() = width * height\n\n    /** Grows by [step]; [width] here is the box's, not the file's. */\n    fun grow(step: Int) = Box(width + step, height + step)\n}\n\n/** [width] of nothing: the top-level one itself. [missing] is no declaration. */\nval width = 0\n\nopen class Base\n\nobject Tools {\n    /** [scale] */\n    fun scale(k: Int) = k\n}\n\nclass Other(val width: Int) {\n    /** [width] is this class's. */\n    fun twice() = width * 2\n}\n\n/** [T] is the type parameter, not the class. */\nfun <T> keep(x: T): T = x\n\nclass T\n\nclass Failure : Exception() {\n    /** [message] may be the library's: not the top-level one. */\n    fun text() = 1\n}\n\nval message = \"\"\n\ninterface Api {\n    fun load(/** The [id] of the user. */ id: Int): Int\n    fun save(id: Int)\n}\n\nclass Pair2(val a: Int) {\n    /** From [s]. */\n    constructor(s: String) : this(1)\n    fun go(s: Int) = s\n}\n\n/** Shown with [shade]. */\n@Deprecated(message = \"old\")\nfun shade() = 1\n\n/** [length] may be the receiver's. */\nfun String.ext() = 1\n\nval length = 0\n";
+        let head = "/** Helpers for [width]. */\npackage geo\n\n/** See [width]. */\n/** The real doc. */\nfun stretch(width: Int) = width\n\n/** Uses [Tools.scale]. */\nfun useTools() = 1\n";
+        let (i, t) = project(&[("/p/Box.kt", text), ("/p/Head.kt", head)]);
         let r = Resolver::new(&i, &t);
-        let file = PathBuf::from("/p/Box.kt");
-        let line = |o: usize| text[..o].matches('\n').count() + 1;
-        // each use's line, with `d` for one in KDoc
-        let uses = |needle: &str, skip: usize| {
-            let target = (file.clone(), text.find(needle).unwrap() + skip);
+        let files = ["/p/Box.kt", "/p/Head.kt"].map(PathBuf::from);
+        // each use as `file:line`, with `d` for one in KDoc; `kdoc` off: code uses only
+        let uses_with = |needle: &str, skip: usize, kdoc: bool| {
+            // (in Box.kt, else in Head.kt)
+            let target = match text.find(needle) {
+                Some(o) => (files[0].clone(), o + skip),
+                None => (files[1].clone(), head.find(needle).unwrap() + skip),
+            };
             let names = r.names_of(std::slice::from_ref(&target));
-            let found = r.usages_with_access(std::slice::from_ref(&target), &names, &file, &t.read(&file).unwrap());
             // (by its name: the test also runs on code without the tag)
             let tag = |a: &Option<Access>| if format!("{a:?}") == "Some(Doc)" { "d" } else { "" };
-            found.iter().map(|(_, o, a)| format!("{}{}", line(*o), tag(a))).collect::<Vec<_>>().join(" ")
+            let mut out = Vec::new();
+            for (f, stem) in files.iter().zip(["Box", "Head"]) {
+                let body = t.read(f).unwrap();
+                for (_, o, a) in r.usages_with_access(std::slice::from_ref(&target), &names, f, &body, kdoc) {
+                    out.push(format!("{stem}:{}{}", body[..o].matches('\n').count() + 1, tag(&a)));
+                }
+            }
+            out.join(" ")
         };
-        assert_eq!(uses("width: Int, val", 0), "9 12 4d 11d");
-        assert_eq!(uses("height: Int)", 0), "9 12 4d");
-        assert_eq!(uses("area()", 0), "4d");
-        assert_eq!(uses("width = 0", 0), "15d");
-        assert_eq!(uses("step: Int", 0), "12 12 11d");
-        assert_eq!(uses("scale(k", 0), "4d 4d 21d");
-        assert_eq!(uses("Tools {", 0), "4d 4d 6d");
-        assert_eq!(uses("width: Int) {", 0), "27 26d");
-        // a type parameter hides the class; a library supertype may have the member
+        let uses = |needle: &str, skip: usize| uses_with(needle, skip, true);
+        assert_eq!(uses("width: Int, val", 0), "Box:9 Box:12 Box:4d Box:11d");
+        assert_eq!(uses("height: Int)", 0), "Box:9 Box:12 Box:4d");
+        assert_eq!(uses("area()", 0), "Box:4d");
+        assert_eq!(uses("width = 0", 0), "Box:15d");
+        assert_eq!(uses("step: Int", 0), "Box:12 Box:12 Box:11d");
+        // a qualified link, also from another file of the package
+        assert_eq!(uses("scale(k", 0), "Box:4d Box:4d Box:21d Head:8d");
+        assert_eq!(uses("Tools {", 0), "Box:4d Box:4d Box:6d Head:8d");
+        assert_eq!(uses("width: Int) {", 0), "Box:27 Box:26d");
+        // a type parameter hides the class; a library supertype or an extension's receiver may
+        // have the member
         assert_eq!(uses("class T\n", 6), "");
         assert_eq!(uses("message = ", 0), "");
+        assert_eq!(uses("length = 0", 0), "");
+        // a comment on a parameter or a constructor documents no declaration after it; one
+        // over an annotation with arguments does
+        assert_eq!(uses("id: Int)\n}", 0), "");
+        assert_eq!(uses("s: Int) = s", 0), "Box:50");
+        assert_eq!(uses("shade() = 1", 0), "Box:53d");
+        // nor a comment before `package`, or one with another KDoc comment after it
+        assert_eq!(uses("width: Int) = width", 0), "Head:6");
+        // the count beside a declaration reads no KDoc
+        assert_eq!(uses_with("Tools {", 0, false), "");
         // Rename reads no comment: its places are the code names only, as before
+        let line = |o: usize| text[..o].matches('\n').count() + 1;
         let renamed: Vec<usize> =
             crate::refactor::occurrences(text, "width").into_iter().map(|o| line(o.start)).collect();
         assert_eq!(renamed, [8, 9, 12, 16, 25, 27]);
@@ -9201,6 +9269,7 @@ abstract class Sub : Prefs {
                 &r.names_of(std::slice::from_ref(&target)),
                 Path::new(p),
                 &text,
+                false,
             ) {
                 let tag = match a {
                     Some(Access::Read) => "R",
@@ -10075,6 +10144,7 @@ class Use {
             &[spellings],
             Path::new("/p/U.kt"),
             &text,
+            false,
         );
         assert_eq!(NAME_WALKS.with(|n| n.get()), 1, "one walk of the tokens");
         assert_eq!(BODY_PROBES.with(|n| n.get()), 0, "no spelling was searched for in the body");
