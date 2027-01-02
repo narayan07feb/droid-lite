@@ -5123,22 +5123,23 @@ impl<'a> Resolver<'a> {
         let types = |v: Vec<DeclRef>| -> Vec<DeclRef> {
             v.into_iter().filter(|r| self.decl(r).is_some_and(|(g, i)| g.syms.decls[i].kind.is_type())).collect()
         };
-        // what the file may name by its qualified name (not a private one of another file)
+        // what the file may name by its qualified name: it and every class around it visible
+        // (not a member of a private class of another file)
         let by_fqn = |q: &str| -> Vec<DeclRef> {
-            self.by_fqn(q).into_iter().filter(|r| self.decl(r).is_some_and(|(g, i)| visible(f, &r.0, &g.syms.decls[i]))).collect()
+            self.by_fqn(q)
+                .into_iter()
+                .filter(|r| {
+                    self.decl(r).is_some_and(|(g, i)| {
+                        let d = &g.syms.decls[i];
+                        visible(f, &r.0, d) && g.classes_at(d.offset).iter().all(|&c| visible(f, &r.0, &g.syms.decls[c]))
+                    })
+                })
+                .collect()
         };
         let last = parts.len() - 1;
         let mut out = vec![Vec::new(); parts.len()];
         if last > 0 {
             let whole = by_fqn(&parts.join("."));
-            // a declaration among the qualifiers that the file may not see hides the rest
-            let hidden = (1..last).any(|k| {
-                let q = parts[..=k].join(".");
-                !self.by_fqn(&q).is_empty() && by_fqn(&q).is_empty()
-            });
-            if hidden {
-                return out;
-            }
             if !whole.is_empty() {
                 for (k, o) in out.iter_mut().enumerate().take(last) {
                     *o = types(by_fqn(&parts[..=k].join(".")));
@@ -7197,7 +7198,7 @@ mod tests {
     #[test]
     fn a_kdoc_link_is_a_use_where_it_resolves_from_the_declaration_it_documents() {
         let text = "package geo\n\n/**\n * A box of [width] by [height]; [area] is their product. See [Tools.scale] and [geo.Tools.scale].\n * Not links: [label](https://x.org/width), `[width]`, \\[width].\n * A reference link: [width][Tools] is a link to Tools only.\n */\nclass Box(val width: Int, val height: Int) : Base() {\n    fun area() = width * height\n\n    /** Grows by [step]; [width] here is the box's, not the file's. */\n    fun grow(step: Int) = Box(width + step, height + step)\n}\n\n/** [width] of nothing: the top-level one itself. [missing] is no declaration. */\nval width = 0\n\nopen class Base\n\nobject Tools {\n    /** [scale] */\n    fun scale(k: Int) = k\n}\n\nclass Other(val width: Int) {\n    /** [width] is this class's. */\n    fun twice() = width * 2\n}\n\n/** [T] is the type parameter, not the class. */\nfun <T> keep(x: T): T = x\n\nclass T\n\nclass Failure : Exception() {\n    /** [message] may be the library's: not the top-level one. */\n    fun text() = 1\n}\n\nval message = \"\"\n\ninterface Api {\n    fun load(/** The [id] of the user. */ id: Int): Int\n    fun save(id: Int)\n}\n\nclass Pair2(val a: Int) {\n    /** From [s]. */\n    constructor(s: String) : this(1)\n    fun go(s: Int) = s\n}\n\n/** Shown with [shade]. */\n@JvmName(name = \"shadeIt\")\nfun shade() = 1\n\n/** [length] may be the receiver's. */\nfun String.ext() = 1\n\nval length = 0\n\nclass Ctr {\n    val x = 1\n    companion object {\n        val x = 2\n    }\n    /** [x] */\n    fun f() = 0\n}\n\nopen class Up {\n    private val y = 1\n}\n\nval y = 2\n\nclass Down : Up() {\n    /** [y] is the top-level one: Up's is private. */\n    fun g() = 0\n}\n\n/** ``[Box]`` is code. */\nfun h() = 0\n\nprivate class Hidden {\n    val q = 1\n}\n\nopen class Base2 {\n    val z = 1\n}\n\nclass Sub2 : Base2() {\n    companion object {\n        val z = 2\n    }\n    /** [z] */\n    fun f() = 0\n}\n\ninterface Api2 {\n    companion object {\n        val tag = 1\n    }\n}\n\nval tag = 2\n\nclass Impl2 : Api2 {\n    /** [tag] */\n    fun f() = 0\n}\n";
-        let head = "/** Helpers for [width]. */\npackage geo\n\n/** See [width]. */\n/** The real doc. */\nfun stretch(width: Int) = width\n\n/** Uses [Tools.scale]. */\nfun useTools() = 1\n\n/** [geo.Hidden.q]: Hidden is private to its file. */\nfun useHidden() = 1\n";
+        let head = "/** Helpers for [width]. */\npackage geo\n\n/** See [width]. */\n/** The real doc. */\nfun stretch(width: Int) = width\n\n/** Uses [Tools.scale]. */\nfun useTools() = 1\n\n/** [geo.Hidden.q]: Hidden is private to its file. */\nfun useHidden() = 1\n\nfun Hidden(x: Int) = x\n";
         let (i, t) = project(&[("/p/Box.kt", text), ("/p/Head.kt", head)]);
         let r = Resolver::new(&i, &t);
         let files = ["/p/Box.kt", "/p/Head.kt"].map(PathBuf::from);
@@ -7252,6 +7253,16 @@ mod tests {
         assert_eq!(uses("Box(val", 0), "Box:12");
         assert_eq!(uses("class Hidden", 6), "");
         assert_eq!(uses("q = 1", 0), "");
+        // the same in the default package, where a qualified name has no package part
+        let bare = "private class Lone {\n    val w = 1\n}\n";
+        let user = "/** [Lone.w] */\nfun f() = 0\n";
+        let (bi, bt) = project(&[("/p/Bare.kt", bare), ("/p/User.kt", user)]);
+        let br = Resolver::new(&bi, &bt);
+        let target = (PathBuf::from("/p/Bare.kt"), bare.find("w = 1").unwrap());
+        let names = br.names_of(std::slice::from_ref(&target));
+        let user_path = PathBuf::from("/p/User.kt");
+        let found = br.usages_with_access(std::slice::from_ref(&target), &names, &user_path, &bt.read(&user_path).unwrap(), true);
+        assert!(found.is_empty(), "{found:?}");
         // an inherited member before the companion's; an interface's companion is not in scope
         assert_eq!(uses("z = 1", 0), "Box:97d");
         assert_eq!(uses("z = 2", 0), "");
