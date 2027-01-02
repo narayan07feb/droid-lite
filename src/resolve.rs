@@ -6940,6 +6940,39 @@ mod tests {
     }
 
     #[test]
+    fn a_kdoc_link_is_a_use_where_it_resolves_from_the_declaration_it_documents() {
+        let text = "package geo\n\n/**\n * A box of [width] by [height]; [area] is their product. See [Tools.scale] and [geo.Tools.scale].\n * Not links: [label](https://x.org/width), `[width]`, \\[width].\n * A reference link: [width][Tools] is a link to Tools only.\n */\nclass Box(val width: Int, val height: Int) : Base() {\n    fun area() = width * height\n\n    /** Grows by [step]; [width] here is the box's, not the file's. */\n    fun grow(step: Int) = Box(width + step, height + step)\n}\n\n/** [width] of nothing: the top-level one itself. [missing] is no declaration. */\nval width = 0\n\nopen class Base\n\nobject Tools {\n    /** [scale] */\n    fun scale(k: Int) = k\n}\n\nclass Other(val width: Int) {\n    /** [width] is this class's. */\n    fun twice() = width * 2\n}\n\n/** [T] is the type parameter, not the class. */\nfun <T> keep(x: T): T = x\n\nclass T\n\nclass Failure : Exception() {\n    /** [message] may be the library's: not the top-level one. */\n    fun text() = 1\n}\n\nval message = \"\"\n";
+        let (i, t) = project(&[("/p/Box.kt", text)]);
+        let r = Resolver::new(&i, &t);
+        let file = PathBuf::from("/p/Box.kt");
+        let line = |o: usize| text[..o].matches('\n').count() + 1;
+        // each use's line, with `d` for one in KDoc
+        let uses = |needle: &str, skip: usize| {
+            let target = (file.clone(), text.find(needle).unwrap() + skip);
+            let names = r.names_of(std::slice::from_ref(&target));
+            let found = r.usages_with_access(std::slice::from_ref(&target), &names, &file, &t.read(&file).unwrap());
+            // (by its name: the test also runs on code without the tag)
+            let tag = |a: &Option<Access>| if format!("{a:?}") == "Some(Doc)" { "d" } else { "" };
+            found.iter().map(|(_, o, a)| format!("{}{}", line(*o), tag(a))).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(uses("width: Int, val", 0), "9 12 4d 11d");
+        assert_eq!(uses("height: Int)", 0), "9 12 4d");
+        assert_eq!(uses("area()", 0), "4d");
+        assert_eq!(uses("width = 0", 0), "15d");
+        assert_eq!(uses("step: Int", 0), "12 12 11d");
+        assert_eq!(uses("scale(k", 0), "4d 4d 21d");
+        assert_eq!(uses("Tools {", 0), "4d 4d 6d");
+        assert_eq!(uses("width: Int) {", 0), "27 26d");
+        // a type parameter hides the class; a library supertype may have the member
+        assert_eq!(uses("class T\n", 6), "");
+        assert_eq!(uses("message = ", 0), "");
+        // Rename reads no comment: its places are the code names only, as before
+        let renamed: Vec<usize> =
+            crate::refactor::occurrences(text, "width").into_iter().map(|o| line(o.start)).collect();
+        assert_eq!(renamed, [8, 9, 12, 16, 25, 27]);
+    }
+
+    #[test]
     fn a_local_after_a_raw_string_that_ends_in_more_than_three_quotes_is_read() {
         let (i, t) = project(&[(
             "/p/A.kt",
