@@ -9206,6 +9206,7 @@ abstract class Sub : Prefs {
                     Some(Access::Read) => "R",
                     Some(Access::Write) => "W",
                     Some(Access::Both) => "B",
+                    Some(Access::Doc) => "D",
                     None => "-",
                 };
                 out.push((p.to_string(), text[..o].matches('\n').count() + 1, tag));
