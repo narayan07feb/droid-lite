@@ -36,15 +36,16 @@ pub(super) enum Row {
 
 /// The rows for the `shown` lines of `found`: when some are tagged read or write (uses of a
 /// property or accessor), grouped like Android Studio: writes, then read-and-writes (`+=`,
-/// `++`), then reads, then the rest (the declaration, XML); else the lines as they are. One
-/// pass over `shown`.
+/// `++`), then reads, then the rest (the declaration, XML); else the lines as they are. KDoc
+/// links come last, in their own group. One pass over `shown`.
 pub(super) fn rows(found: &[FoundLine], shown: &[usize]) -> Vec<Row> {
     use crate::accessors::Access;
-    let mut groups: [(&'static str, Vec<usize>); 4] = [
+    let mut groups: [(&'static str, Vec<usize>); 5] = [
         ("Write", Vec::new()),
         ("Read and write", Vec::new()),
         ("Read", Vec::new()),
         ("Other", Vec::new()),
+        ("In KDoc", Vec::new()),
     ];
     for &i in shown {
         let g = match found[i].access {
@@ -52,18 +53,26 @@ pub(super) fn rows(found: &[FoundLine], shown: &[usize]) -> Vec<Row> {
             Some(Access::Both) => 1,
             Some(Access::Read) => 2,
             None => 3,
+            Some(Access::Doc) => 4,
         };
         groups[g].1.push(i);
     }
-    if groups[3].1.len() == shown.len() {
-        return shown.iter().map(|&i| Row::Line(i)).collect();
-    }
-    let mut out = Vec::with_capacity(shown.len() + 4);
-    for (title, lines) in groups {
-        if !lines.is_empty() {
-            out.push(Row::Group(title, lines.len()));
-            out.extend(lines.into_iter().map(Row::Line));
+    let [w, b, r, other, doc] = groups;
+    let mut out = Vec::with_capacity(shown.len() + 5);
+    if w.1.is_empty() && b.1.is_empty() && r.1.is_empty() {
+        // untagged lines as they are
+        out.extend(other.1.into_iter().map(Row::Line));
+    } else {
+        for (title, lines) in [w, b, r, other] {
+            if !lines.is_empty() {
+                out.push(Row::Group(title, lines.len()));
+                out.extend(lines.into_iter().map(Row::Line));
+            }
         }
+    }
+    if !doc.1.is_empty() {
+        out.push(Row::Group(doc.0, doc.1.len()));
+        out.extend(doc.1.into_iter().map(Row::Line));
     }
     out
 }

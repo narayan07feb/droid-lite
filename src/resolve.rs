@@ -139,6 +139,8 @@ pub struct FileInfo {
     /// Body (`{ … }`) of each class, by declaration index.
     bodies: HashMap<usize, Range<usize>>,
     locals: Vec<Local>,
+    /// Byte ranges of the KDoc comments that may hold a `[name]` link.
+    kdocs: Vec<Range<usize>>,
     imports: Imports,
     java: bool,
     /// The text has `JvmName`: a property may have Java accessor names of its own.
@@ -153,10 +155,15 @@ impl FileInfo {
     pub fn new(path: &Path, text: Arc<str>) -> FileInfo {
         let syms = scan_file(path, &text);
         let java = path.extension().is_some_and(|e| e == "java");
-        let toks: Vec<Token> = if java { lex(&text) } else { lex_names(&text) }
-            .into_iter()
-            .filter(|t| t.kind != Tok::Comment)
+        let all = if java { lex(&text) } else { lex_names(&text) };
+        // the KDoc comments with a `[` in them: Find usages reads their links
+        let kdocs = all
+            .iter()
+            .filter(|t| !java && t.kind == Tok::Comment)
+            .map(|t| t.range.clone())
+            .filter(|r| text[r.clone()].starts_with("/**") && text[r.clone()].contains('['))
             .collect();
+        let toks: Vec<Token> = all.into_iter().filter(|t| t.kind != Tok::Comment).collect();
         let mut pairs = vec![NONE; toks.len()];
         let mut stack = Vec::new();
         // a string with templates: its first piece pairs with its last, so a walk over an
@@ -200,6 +207,7 @@ impl FileInfo {
             pairs,
             bodies: HashMap::new(),
             locals: Vec::new(),
+            kdocs,
             imports: Imports {
                 named: HashMap::new(),
                 stars: Vec::new(),
@@ -335,6 +343,17 @@ impl FileInfo {
     }
     fn name(&self, i: usize) -> &str {
         self.t(i).trim_matches('`')
+    }
+
+    /// The declaration the KDoc comment that ends at byte `end` documents: the next one, with
+    /// only its modifiers, annotations and keyword between (none for a comment over a statement).
+    fn documented(&self, end: usize) -> Option<usize> {
+        let (di, d) = self.syms.decls.iter().enumerate().filter(|(_, d)| d.offset >= end).min_by_key(|(_, d)| d.offset)?;
+        let from = self.toks.partition_point(|t| t.range.start < end);
+        let to = self.toks.partition_point(|t| t.range.start < d.offset);
+        let plain = (from..to).all(|i| !matches!(self.t(i), "{" | "}" | ";" | "="));
+        let other_doc = self.kdocs.iter().any(|k| k.start >= end && k.start < d.offset);
+        (plain && !other_doc).then_some(di)
     }
 
     /// Each class from its name to the end of its body (or of its header when it has none):
@@ -5035,11 +5054,116 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
+        // `[name]` links in KDoc, where they resolve to a target: listed on their own
+        for doc in &f.kdocs {
+            let c = &f.text[doc.clone()];
+            let mut owner = None;
+            for link in kdoc_links(c) {
+                if !link.iter().any(|(_, n)| wanted.contains(n)) {
+                    continue;
+                }
+                let Some(di) = *owner.get_or_insert_with(|| f.documented(doc.end)) else {
+                    break;
+                };
+                let names_of_link: Vec<&str> = link.iter().map(|(_, n)| *n).collect();
+                let meant = self.kdoc_link(&f, di, &names_of_link);
+                for ((at, n), meant) in link.iter().zip(&meant) {
+                    for (ti, t) in targets.iter().enumerate().filter(|(ti, _)| names[*ti].iter().any(|x| x == n)) {
+                        if meant.iter().any(|m| m == t || self.means(m, t)) {
+                            out.push((ti, doc.start + at, Some(Access::Doc)));
+                        }
+                    }
+                }
+            }
+        }
         // a try that missed a file is done again: it needs the files read so far
         if !self.texts.missed() {
             self.forget(256);
         }
         out
+    }
+
+    /// What each part of the KDoc link `parts` (`[a]`, `[A.b]`, `[pkg.A.b]`) in the comment on
+    /// declaration `di` of `f` means, like Kotlin's KDoc: a whole qualified name first, else the
+    /// first part from that declaration and each next one a member of the type before it.
+    fn kdoc_link(&self, f: &FileInfo, di: usize, parts: &[&str]) -> Vec<Vec<DeclRef>> {
+        let types = |v: Vec<DeclRef>| -> Vec<DeclRef> {
+            v.into_iter().filter(|r| self.decl(r).is_some_and(|(g, i)| g.syms.decls[i].kind.is_type())).collect()
+        };
+        let last = parts.len() - 1;
+        let mut out = vec![Vec::new(); parts.len()];
+        if last > 0 {
+            let whole = self.by_fqn(&parts.join("."));
+            if !whole.is_empty() {
+                for (k, o) in out.iter_mut().enumerate().take(last) {
+                    *o = types(self.by_fqn(&parts[..=k].join(".")));
+                }
+                out[last] = whole;
+                return out;
+            }
+        }
+        let mut cur = self.kdoc_name(f, di, parts[0]);
+        for (k, part) in parts.iter().enumerate().skip(1) {
+            out[k - 1] = types(cur);
+            cur = out[k - 1].iter().flat_map(|c| self.kdoc_member(c, part).unwrap_or_default()).collect();
+        }
+        out[last] = cur;
+        out
+    }
+
+    /// What the plain name `n` in the KDoc of declaration `di` means: a parameter of it, itself,
+    /// a member of it (a class) or of a class around it, then a top-level declaration the file
+    /// sees. Nothing for a type parameter, or where a library supertype may have that member.
+    fn kdoc_name(&self, f: &FileInfo, di: usize, n: &str) -> Vec<DeclRef> {
+        let d = &f.syms.decls[di];
+        if let Some(p) = d.params.iter().find(|p| p.name == n) {
+            return vec![(f.path.clone(), p.offset as usize)];
+        }
+        if f.type_params(d).iter().any(|(t, _)| t == n) {
+            return Vec::new();
+        }
+        if d.name == n {
+            return vec![(f.path.clone(), d.offset)];
+        }
+        let own = d.kind.is_type().then_some(di);
+        for c in own.into_iter().chain(f.classes_at(d.offset)) {
+            match self.kdoc_member(&(f.path.clone(), f.syms.decls[c].offset), n) {
+                Some(v) if v.is_empty() => {}
+                Some(v) => return v,
+                None => return Vec::new(),
+            }
+        }
+        let mut v = self.top_level(f, n, false);
+        v.extend(self.top_level(f, n, true));
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The members named `n` of project class `class` (its companion's too), from the nearest
+    /// class up that has one; `None` when a supertype that is not a project class (or not found)
+    /// may have it.
+    fn kdoc_member(&self, class: &DeclRef, n: &str) -> Option<Vec<DeclRef>> {
+        let mut unknown = false;
+        for t in self.hierarchy_up(&Ty::Decl(class.clone())) {
+            let c = match t {
+                Ty::Decl(c) => c,
+                Ty::Lib(l, _) if l == "Any" => continue,
+                _ => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            let declared = self.decl(&c).map_or(0, |(g, i)| g.syms.decls[i].supers.len());
+            unknown |= self.supertypes(&c).len() < declared;
+            let scopes = std::iter::once(c.clone()).chain(self.companion(&c));
+            let v: Vec<DeclRef> =
+                scopes.flat_map(|s| self.members(&s)).filter(|(_, m)| m.name == n).map(|(r, _)| r).collect();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        (!unknown).then(Vec::new)
     }
 
     /// What every name in the file between bytes `from` and `to` means: `(start, end,
@@ -6777,6 +6901,43 @@ impl HiltGraph {
     pub fn sites_of(&self, owner: &DeclRef) -> Vec<&Site> {
         self.sites().filter(|s| s.owner == *owner).collect()
     }
+}
+
+/// The `[name]` and `[a.b.Name]` links of KDoc comment `c`: each part's byte offset in `c` and
+/// its text. Not links: `[text](url)`, the label of `[label][Name]`, `\[`, one in backticks.
+fn kdoc_links(c: &str) -> Vec<Vec<(usize, &str)>> {
+    let b = c.as_bytes();
+    let mut out = Vec::new();
+    let mut ticks = 0;
+    for (i, &ch) in b.iter().enumerate() {
+        if ch == b'`' {
+            ticks += 1;
+        }
+        if ch != b'[' || ticks % 2 == 1 || i > 0 && b[i - 1] == b'\\' {
+            continue;
+        }
+        let Some(len) = c[i + 1..].find(']') else {
+            break;
+        };
+        let inner = &c[i + 1..i + 1 + len];
+        if matches!(b.get(i + 2 + len), Some(b'(' | b'['))
+            || !inner.split('.').all(crate::words::is_word)
+        {
+            continue;
+        }
+        let mut at = i + 1;
+        out.push(
+            inner
+                .split('.')
+                .map(|p| {
+                    let part = (at, p);
+                    at += p.len() + 1;
+                    part
+                })
+                .collect(),
+        );
+    }
+    out
 }
 
 #[cfg(test)]

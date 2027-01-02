@@ -1001,7 +1001,11 @@ fn names_and_usages(
         stale,
         &snap.files,
         &decls,
-        |f, text, ti, at, _| {
+        |f, text, ti, at, access| {
+            // a KDoc link is listed by Find usages only: the count beside a declaration is of code
+            if access == Some(Access::Doc) {
+                return;
+            }
             let l = super::found_line(f, text, at);
             let rel = f.strip_prefix(root).unwrap_or(f);
             usages.get_mut(&targets[ti].0).unwrap().push(Hit {
