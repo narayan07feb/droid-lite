@@ -34,6 +34,9 @@ Target: 99 % the same answers for each feature, and the perf check does not get 
   before SetupFoldTest), a prefix (`Sto`: Stock before Stop), a file (`ind`: `index.html` before a deeper
   `index.ts`). The short way (only take the name length out of the score) was measured and is NOT the fix: over
   about 1,600 search rows it gained 5 and lost 15, because the length also hid the fuzzy score's gap penalty.
+- Later (2 Jan 2027): when Find usages lists only the declaration of an object expression's member, the panel says
+  in one short line that calls through the interface are not listed, so that a list with one place does not read
+  as "unused".
 
 (The whole-text compare of a tab with problem underlines at rest was measured on 31 Dec 2026: no gain in the
 frame time, so it stays as it is.)
