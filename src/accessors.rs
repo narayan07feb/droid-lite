@@ -9,6 +9,8 @@ pub enum Access {
     Read,
     Write,
     Both,
+    /// A `[name]` link in a KDoc comment: no read or write, Find usages lists it on its own.
+    Doc,
 }
 
 impl Access {
@@ -18,6 +20,7 @@ impl Access {
             Access::Both => true,
             Access::Write => role == Role::Set,
             Access::Read => role != Role::Set,
+            Access::Doc => false,
         }
     }
 }

@@ -139,6 +139,8 @@ pub struct FileInfo {
     /// Body (`{ … }`) of each class, by declaration index.
     bodies: HashMap<usize, Range<usize>>,
     locals: Vec<Local>,
+    /// Byte ranges of the KDoc comments that may hold a `[name]` link.
+    kdocs: Vec<Range<usize>>,
     imports: Imports,
     java: bool,
     /// The text has `JvmName`: a property may have Java accessor names of its own.
@@ -153,10 +155,19 @@ impl FileInfo {
     pub fn new(path: &Path, text: Arc<str>) -> FileInfo {
         let syms = scan_file(path, &text);
         let java = path.extension().is_some_and(|e| e == "java");
-        let toks: Vec<Token> = if java { lex(&text) } else { lex_names(&text) }
-            .into_iter()
-            .filter(|t| t.kind != Tok::Comment)
+        let all = if java { lex(&text) } else { lex_names(&text) };
+        // the KDoc comments with a `[` in them: Find usages reads their links
+        let kdocs = all
+            .iter()
+            .filter(|t| !java && t.kind == Tok::Comment)
+            .map(|t| t.range.clone())
+            // (a `/***` banner is no KDoc)
+            .filter(|r| {
+                let c = &text[r.clone()];
+                c.starts_with("/**") && !c.starts_with("/***") && c.contains('[')
+            })
             .collect();
+        let toks: Vec<Token> = all.into_iter().filter(|t| t.kind != Tok::Comment).collect();
         let mut pairs = vec![NONE; toks.len()];
         let mut stack = Vec::new();
         // a string with templates: its first piece pairs with its last, so a walk over an
@@ -200,6 +211,7 @@ impl FileInfo {
             pairs,
             bodies: HashMap::new(),
             locals: Vec::new(),
+            kdocs,
             imports: Imports {
                 named: HashMap::new(),
                 stars: Vec::new(),
@@ -335,6 +347,45 @@ impl FileInfo {
     }
     fn name(&self, i: usize) -> &str {
         self.t(i).trim_matches('`')
+    }
+
+    /// The declaration the KDoc comment that ends at byte `end` documents: the next one, with
+    /// only annotations, modifiers, its keyword, type parameters and receiver type between. None
+    /// for a comment over a statement, a parameter, a constructor or `package`, or with another
+    /// KDoc comment after it.
+    fn documented(&self, end: usize) -> Option<usize> {
+        let (di, d) = self.syms.decls.iter().enumerate().filter(|(_, d)| d.offset >= end).min_by_key(|(_, d)| d.offset)?;
+        if self.text[end..d.offset].contains("/**") {
+            return None;
+        }
+        let to = self.toks.partition_point(|t| t.range.start < d.offset);
+        let mut i = self.toks.partition_point(|t| t.range.start < end);
+        while i < to {
+            if self.kind(i) == Some(Tok::Annotation) {
+                i += 1;
+                // `@get:Name`, `@a.b.Name`
+                if self.t(i) == ":" {
+                    i += 2;
+                }
+                while self.t(i) == "." {
+                    i += 2;
+                }
+                if self.t(i) == "(" {
+                    i = self.pair(i)? + 1;
+                }
+            } else if MODIFIERS.contains(&self.t(i)) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // an enum entry has no keyword
+        if i >= to {
+            return (i == to).then_some(di);
+        }
+        let keyword = |k: usize| matches!(self.t(k), "fun" | "val" | "var" | "class" | "interface" | "object" | "typealias");
+        let other = |k: usize| keyword(k) || matches!(self.t(k), "(" | ")" | "{" | "}" | "=" | ";" | "constructor" | "package" | "import");
+        (keyword(i) && !(i + 1..to).any(other)).then_some(di)
     }
 
     /// Each class from its name to the end of its body (or of its header when it has none):
@@ -4928,7 +4979,7 @@ impl<'a> Resolver<'a> {
     /// `targets`, offset).
     #[cfg(test)]
     pub fn usages_in(&self, targets: &[DeclRef], p: &Path, text: &Arc<str>) -> Vec<(usize, usize)> {
-        self.usages_with_access(targets, &self.names_of(targets), p, text)
+        self.usages_with_access(targets, &self.names_of(targets), p, text, true)
             .into_iter()
             .map(|(ti, at, _)| (ti, at))
             .collect()
@@ -4955,13 +5006,14 @@ impl<'a> Resolver<'a> {
     }
 
     /// [`Resolver::usages_in`] with how each use touches a property or accessor target (read,
-    /// write or both; `None` for other targets).
+    /// write or both; `None` for other targets), and with `kdoc` the KDoc links to them.
     pub fn usages_with_access(
         &self,
         targets: &[DeclRef],
         names: &[Vec<String>],
         p: &Path,
         text: &Arc<str>,
+        kdoc: bool,
     ) -> Vec<(usize, usize, Option<Access>)> {
         let mut out = Vec::new();
         // the words of the text, once: a plain name is asked of that, not searched for in the
@@ -5035,11 +5087,159 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
+        // `[name]` links in KDoc, where they resolve to a target: listed on their own
+        for doc in f.kdocs.iter().filter(|_| kdoc) {
+            let c = &f.text[doc.clone()];
+            let mut owner = None;
+            for link in kdoc_links(c) {
+                if !link.iter().any(|(_, n)| wanted.contains(n)) {
+                    continue;
+                }
+                let Some(di) = *owner.get_or_insert_with(|| f.documented(doc.end)) else {
+                    break;
+                };
+                let names_of_link: Vec<&str> = link.iter().map(|(_, n)| *n).collect();
+                let meant = self.kdoc_link(&f, di, &names_of_link);
+                for ((at, n), meant) in link.iter().zip(&meant) {
+                    for (ti, t) in targets.iter().enumerate().filter(|(ti, _)| names[*ti].iter().any(|x| x == n)) {
+                        if meant.iter().any(|m| m == t || self.means(m, t)) {
+                            out.push((ti, doc.start + at, Some(Access::Doc)));
+                        }
+                    }
+                }
+            }
+        }
         // a try that missed a file is done again: it needs the files read so far
         if !self.texts.missed() {
             self.forget(256);
         }
         out
+    }
+
+    /// What each part of the KDoc link `parts` (`[a]`, `[A.b]`, `[pkg.A.b]`) in the comment on
+    /// declaration `di` of `f` means, like Kotlin's KDoc: a whole qualified name first, else the
+    /// first part from that declaration and each next one a member of the type before it.
+    fn kdoc_link(&self, f: &FileInfo, di: usize, parts: &[&str]) -> Vec<Vec<DeclRef>> {
+        let types = |v: Vec<DeclRef>| -> Vec<DeclRef> {
+            v.into_iter().filter(|r| self.decl(r).is_some_and(|(g, i)| g.syms.decls[i].kind.is_type())).collect()
+        };
+        // what the file may name by its qualified name: it and every class around it visible
+        // (not a member of a private class of another file)
+        let by_fqn = |q: &str| -> Vec<DeclRef> {
+            self.by_fqn(q)
+                .into_iter()
+                .filter(|r| {
+                    self.decl(r).is_some_and(|(g, i)| {
+                        let d = &g.syms.decls[i];
+                        visible(f, &r.0, d) && g.classes_at(d.offset).iter().all(|&c| visible(f, &r.0, &g.syms.decls[c]))
+                    })
+                })
+                .collect()
+        };
+        let last = parts.len() - 1;
+        let mut out = vec![Vec::new(); parts.len()];
+        if last > 0 {
+            let whole = by_fqn(&parts.join("."));
+            if !whole.is_empty() {
+                for (k, o) in out.iter_mut().enumerate().take(last) {
+                    *o = types(by_fqn(&parts[..=k].join(".")));
+                }
+                out[last] = whole;
+                return out;
+            }
+        }
+        let mut cur = self.kdoc_name(f, di, parts[0]);
+        for (k, part) in parts.iter().enumerate().skip(1) {
+            out[k - 1] = types(cur);
+            cur = out[k - 1].iter().flat_map(|c| self.kdoc_member(c, part).unwrap_or_default()).collect();
+        }
+        out[last] = cur;
+        out
+    }
+
+    /// What the plain name `n` in the KDoc of declaration `di` means: a parameter of it, itself,
+    /// a member of it (a class) or of a class around it, then a top-level declaration the file
+    /// sees. Nothing for a type parameter, or where a library supertype may have that member.
+    fn kdoc_name(&self, f: &FileInfo, di: usize, n: &str) -> Vec<DeclRef> {
+        let d = &f.syms.decls[di];
+        if let Some(p) = d.params.iter().find(|p| p.name == n) {
+            return vec![(f.path.clone(), p.offset as usize)];
+        }
+        if f.type_params(d).iter().any(|(t, _)| t == n) {
+            return Vec::new();
+        }
+        if d.name == n {
+            return vec![(f.path.clone(), d.offset)];
+        }
+        // the members of an extension's receiver may come first: unsure, so nothing
+        if !d.kind.is_type() && f.receiver_text(d).is_some() {
+            return Vec::new();
+        }
+        let own = d.kind.is_type().then_some(di);
+        for c in own.into_iter().chain(f.classes_at(d.offset)) {
+            match self.kdoc_member(&(f.path.clone(), f.syms.decls[c].offset), n) {
+                Some(v) if v.is_empty() => {}
+                Some(v) => return v,
+                None => return Vec::new(),
+            }
+        }
+        let mut v = self.top_level(f, n, false);
+        v.extend(self.top_level(f, n, true));
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The members named `n` of project class `class`: the members of the class and the classes
+    /// above it (the nearest that has one; a private one of a class above is not inherited),
+    /// then their companions' (not an interface's above it). `None` when a supertype that is not
+    /// a project class (or not found) may have it.
+    fn kdoc_member(&self, class: &DeclRef, n: &str) -> Option<Vec<DeclRef>> {
+        let mut unknown = false;
+        let mut classes = Vec::new();
+        for (k, t) in self.hierarchy_up(&Ty::Decl(class.clone())).into_iter().enumerate() {
+            let c = match t {
+                Ty::Decl(c) => c,
+                Ty::Lib(l, _) if l == "Any" => continue,
+                _ => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            let declared = self.decl(&c).map_or(0, |(g, i)| g.syms.decls[i].supers.len());
+            unknown |= self.supertypes(&c).len() < declared;
+            classes.push((k, c));
+        }
+        let named = |s: &DeclRef, k: usize| -> Vec<DeclRef> {
+            self.members(s)
+                .into_iter()
+                .filter(|(_, m)| m.name == n && (k == 0 || !m.has_modifier("private")))
+                .map(|(r, _)| r)
+                .collect()
+        };
+        // the members of `this`, inherited ones too, come before any companion
+        for (k, c) in &classes {
+            let v = named(c, *k);
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        if unknown {
+            return None;
+        }
+        for (k, c) in &classes {
+            let interface = self.decl(c).is_some_and(|(g, i)| g.syms.decls[i].kind == Kind::Interface);
+            if *k > 0 && interface {
+                continue;
+            }
+            if let Some(comp) = self.companion(c) {
+                let v = named(&comp, *k);
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        Some(Vec::new())
     }
 
     /// What every name in the file between bytes `from` and `to` means: `(start, end,
@@ -6779,6 +6979,62 @@ impl HiltGraph {
     }
 }
 
+/// The modifiers that may stand before a declaration's keyword.
+const MODIFIERS: &[&str] = &[
+    "public", "private", "protected", "internal", "open", "final", "abstract", "sealed", "data",
+    "enum", "annotation", "inner", "override", "lateinit", "const", "inline", "suspend", "tailrec",
+    "operator", "infix", "external", "expect", "actual", "value", "companion",
+];
+
+/// The `[name]` and `[a.b.Name]` links of KDoc comment `c`: each part's byte offset in `c` and
+/// its text. Not links: `[text](url)`, the label of `[label][Name]`, `\[`, one in code (a run
+/// of backticks to the next run of the same length: `` `a` ``, ``` ``a`` ```, a fenced block).
+fn kdoc_links(c: &str) -> Vec<Vec<(usize, &str)>> {
+    let b = c.as_bytes();
+    let mut out = Vec::new();
+    // the length of the backtick run that opened the code span the scan is in
+    let mut code: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'`' {
+            let run = b[i..].iter().take_while(|&&t| t == b'`').count();
+            i += run;
+            code = match code {
+                None => Some(run),
+                Some(open) if open == run => None,
+                open => open,
+            };
+            continue;
+        }
+        let open = i;
+        i += 1;
+        if b[open] != b'[' || code.is_some() || open > 0 && b[open - 1] == b'\\' {
+            continue;
+        }
+        let Some(len) = c[open + 1..].find(']') else {
+            break;
+        };
+        let inner = &c[open + 1..open + 1 + len];
+        if matches!(b.get(open + 2 + len), Some(b'(' | b'['))
+            || !inner.split('.').all(crate::words::is_word)
+        {
+            continue;
+        }
+        let mut at = open + 1;
+        out.push(
+            inner
+                .split('.')
+                .map(|p| {
+                    let part = (at, p);
+                    at += p.len() + 1;
+                    part
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6937,6 +7193,88 @@ mod tests {
         assert_eq!(uses("size: Int"), ("A.kt:8 B.kt:6".into(), false));
         assert_eq!(uses_in(2, "n) {"), ("C.java:5".into(), true));
         assert!(!r.stays_in_file(&place(0, "first")), "a function");
+    }
+
+    #[test]
+    fn a_kdoc_link_is_a_use_where_it_resolves_from_the_declaration_it_documents() {
+        let text = "package geo\n\n/**\n * A box of [width] by [height]; [area] is their product. See [Tools.scale] and [geo.Tools.scale].\n * Not links: [label](https://x.org/width), `[width]`, \\[width].\n * A reference link: [width][Tools] is a link to Tools only.\n */\nclass Box(val width: Int, val height: Int) : Base() {\n    fun area() = width * height\n\n    /** Grows by [step]; [width] here is the box's, not the file's. */\n    fun grow(step: Int) = Box(width + step, height + step)\n}\n\n/** [width] of nothing: the top-level one itself. [missing] is no declaration. */\nval width = 0\n\nopen class Base\n\nobject Tools {\n    /** [scale] */\n    fun scale(k: Int) = k\n}\n\nclass Other(val width: Int) {\n    /** [width] is this class's. */\n    fun twice() = width * 2\n}\n\n/** [T] is the type parameter, not the class. */\nfun <T> keep(x: T): T = x\n\nclass T\n\nclass Failure : Exception() {\n    /** [message] may be the library's: not the top-level one. */\n    fun text() = 1\n}\n\nval message = \"\"\n\ninterface Api {\n    fun load(/** The [id] of the user. */ id: Int): Int\n    fun save(id: Int)\n}\n\nclass Pair2(val a: Int) {\n    /** From [s]. */\n    constructor(s: String) : this(1)\n    fun go(s: Int) = s\n}\n\n/** Shown with [shade]. */\n@JvmName(name = \"shadeIt\")\nfun shade() = 1\n\n/** [length] may be the receiver's. */\nfun String.ext() = 1\n\nval length = 0\n\nclass Ctr {\n    val x = 1\n    companion object {\n        val x = 2\n    }\n    /** [x] */\n    fun f() = 0\n}\n\nopen class Up {\n    private val y = 1\n}\n\nval y = 2\n\nclass Down : Up() {\n    /** [y] is the top-level one: Up's is private. */\n    fun g() = 0\n}\n\n/** ``[Box]`` is code. */\nfun h() = 0\n\nprivate class Hidden {\n    val q = 1\n}\n\nopen class Base2 {\n    val z = 1\n}\n\nclass Sub2 : Base2() {\n    companion object {\n        val z = 2\n    }\n    /** [z] */\n    fun f() = 0\n}\n\ninterface Api2 {\n    companion object {\n        val tag = 1\n    }\n}\n\nval tag = 2\n\nclass Impl2 : Api2 {\n    /** [tag] */\n    fun f() = 0\n}\n";
+        let head = "/** Helpers for [width]. */\npackage geo\n\n/** See [width]. */\n/** The real doc. */\nfun stretch(width: Int) = width\n\n/** Uses [Tools.scale]. */\nfun useTools() = 1\n\n/** [geo.Hidden.q]: Hidden is private to its file. */\nfun useHidden() = 1\n\nfun Hidden(x: Int) = x\n";
+        let (i, t) = project(&[("/p/Box.kt", text), ("/p/Head.kt", head)]);
+        let r = Resolver::new(&i, &t);
+        let files = ["/p/Box.kt", "/p/Head.kt"].map(PathBuf::from);
+        // each use as `file:line`, with `d` for one in KDoc; `kdoc` off: code uses only
+        let uses_with = |needle: &str, skip: usize, kdoc: bool| {
+            // (in Box.kt, else in Head.kt)
+            let target = match text.find(needle) {
+                Some(o) => (files[0].clone(), o + skip),
+                None => (files[1].clone(), head.find(needle).unwrap() + skip),
+            };
+            let names = r.names_of(std::slice::from_ref(&target));
+            // (by its name: the test also runs on code without the tag)
+            let tag = |a: &Option<Access>| if format!("{a:?}") == "Some(Doc)" { "d" } else { "" };
+            let mut out = Vec::new();
+            for (f, stem) in files.iter().zip(["Box", "Head"]) {
+                let body = t.read(f).unwrap();
+                for (_, o, a) in r.usages_with_access(std::slice::from_ref(&target), &names, f, &body, kdoc) {
+                    out.push(format!("{stem}:{}{}", body[..o].matches('\n').count() + 1, tag(&a)));
+                }
+            }
+            out.join(" ")
+        };
+        let uses = |needle: &str, skip: usize| uses_with(needle, skip, true);
+        assert_eq!(uses("width: Int, val", 0), "Box:9 Box:12 Box:4d Box:11d");
+        assert_eq!(uses("height: Int)", 0), "Box:9 Box:12 Box:4d");
+        assert_eq!(uses("area()", 0), "Box:4d");
+        assert_eq!(uses("width = 0", 0), "Box:15d");
+        assert_eq!(uses("step: Int", 0), "Box:12 Box:12 Box:11d");
+        // a qualified link, also from another file of the package
+        assert_eq!(uses("scale(k", 0), "Box:4d Box:4d Box:21d Head:8d");
+        assert_eq!(uses("Tools {", 0), "Box:4d Box:4d Box:6d Head:8d");
+        assert_eq!(uses("width: Int) {", 0), "Box:27 Box:26d");
+        // a type parameter hides the class; a library supertype or an extension's receiver may
+        // have the member
+        // (its code uses are the resolver's own: only no KDoc place is asked here)
+        assert!(!uses("class T\n", 6).contains('d'));
+        assert_eq!(uses("message = ", 0), "");
+        assert_eq!(uses("length = 0", 0), "");
+        // a comment on a parameter or a constructor documents no declaration after it; one
+        // over an annotation with arguments does
+        assert_eq!(uses("id: Int)\n}", 0), "");
+        assert_eq!(uses("s: Int) = s", 0), "Box:50");
+        assert_eq!(uses("shade() = 1", 0), "Box:53d");
+        // nor a comment before `package`, or one with another KDoc comment after it
+        assert_eq!(uses("width: Int) = width", 0), "Head:6");
+        // own members before the companion's; a private member above is not inherited
+        assert_eq!(uses("x = 1\n", 0), "Box:67d");
+        assert_eq!(uses("x = 2\n", 0), "");
+        assert_eq!(uses("y = 1\n", 0), "");
+        assert_eq!(uses("y = 2\n", 0), "Box:78d");
+        // a link in a double-backtick code span; a private class of another file
+        assert_eq!(uses("Box(val", 0), "Box:12");
+        assert_eq!(uses("class Hidden", 6), "");
+        assert_eq!(uses("q = 1", 0), "");
+        // the same in the default package, where a qualified name has no package part
+        let bare = "private class Lone {\n    val w = 1\n}\n";
+        let user = "/** [Lone.w] */\nfun f() = 0\n";
+        let (bi, bt) = project(&[("/p/Bare.kt", bare), ("/p/User.kt", user)]);
+        let br = Resolver::new(&bi, &bt);
+        let target = (PathBuf::from("/p/Bare.kt"), bare.find("w = 1").unwrap());
+        let names = br.names_of(std::slice::from_ref(&target));
+        let user_path = PathBuf::from("/p/User.kt");
+        let found = br.usages_with_access(std::slice::from_ref(&target), &names, &user_path, &bt.read(&user_path).unwrap(), true);
+        assert!(found.is_empty(), "{found:?}");
+        // an inherited member before the companion's; an interface's companion is not in scope
+        assert_eq!(uses("z = 1", 0), "Box:97d");
+        assert_eq!(uses("z = 2", 0), "");
+        assert_eq!(uses("tag = 1", 0), "");
+        assert_eq!(uses("tag = 2", 0), "Box:110d");
+        // the count beside a declaration reads no KDoc
+        assert_eq!(uses_with("Tools {", 0, false), "");
+        // Rename reads no comment: its places are the code names only, as before
+        let line = |o: usize| text[..o].matches('\n').count() + 1;
+        let renamed: Vec<usize> =
+            crate::refactor::occurrences(text, "width").into_iter().map(|o| line(o.start)).collect();
+        assert_eq!(renamed, [8, 9, 12, 16, 25, 27]);
     }
 
     #[test]
@@ -9007,11 +9345,13 @@ abstract class Sub : Prefs {
                 &r.names_of(std::slice::from_ref(&target)),
                 Path::new(p),
                 &text,
+                false,
             ) {
                 let tag = match a {
                     Some(Access::Read) => "R",
                     Some(Access::Write) => "W",
                     Some(Access::Both) => "B",
+                    Some(Access::Doc) => "D",
                     None => "-",
                 };
                 out.push((p.to_string(), text[..o].matches('\n').count() + 1, tag));
@@ -9880,6 +10220,7 @@ class Use {
             &[spellings],
             Path::new("/p/U.kt"),
             &text,
+            false,
         );
         assert_eq!(NAME_WALKS.with(|n| n.get()), 1, "one walk of the tokens");
         assert_eq!(BODY_PROBES.with(|n| n.get()), 0, "no spelling was searched for in the body");

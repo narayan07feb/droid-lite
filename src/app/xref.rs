@@ -295,6 +295,7 @@ fn in_chunks(
 /// The uses of `decls` in `files`: each file is read once, from disk before the lock is taken,
 /// and `hit` gets its text with each use (index into `decls`, offset, read or write for a
 /// property). `None` when cancelled.
+#[allow(clippy::too_many_arguments)]
 fn uses_in_files(
     s: &State,
     texts: &Texts,
@@ -302,6 +303,7 @@ fn uses_in_files(
     stale: &dyn Fn() -> bool,
     files: &[PathBuf],
     decls: &[DeclRef],
+    kdoc: bool,
     mut hit: impl FnMut(&Path, &str, usize, usize, Option<Access>),
 ) -> Option<()> {
     let spellings = s.resolve(texts, cache, |r| r.names_of(decls));
@@ -405,7 +407,7 @@ fn uses_in_files(
         let t = Instant::now();
         s.with(texts, cache, |r| {
             while let Some((f, text)) = ready.pop_front() {
-                let found = r.usages_with_access(decls, &spellings, f, &text);
+                let found = r.usages_with_access(decls, &spellings, f, &text, kdoc);
                 if texts.missed() {
                     ready.push_front((f, text));
                     break;
@@ -654,6 +656,8 @@ impl Xref {
                 stale,
                 &files,
                 &targets,
+                // the hover card counts code only, like the gutter
+                kind == "find",
                 |f, text, _, at, access| {
                     // a place that means both accessors is one, read and written
                     match seen.entry((f.to_path_buf(), at)) {
@@ -1001,6 +1005,8 @@ fn names_and_usages(
         stale,
         &snap.files,
         &decls,
+        // KDoc links are for Find usages only: the count beside a declaration is of code
+        false,
         |f, text, ti, at, _| {
             let l = super::found_line(f, text, at);
             let rel = f.strip_prefix(root).unwrap_or(f);
@@ -1830,6 +1836,7 @@ mod tests {
             &|| s.holds.get() > 40,
             &[dir.join("Use.kt")],
             &[(dir.join("W7.kt"), go)],
+            false,
             |_, text, _, at, _| lines.push(text[..at].matches('\n').count() + 1),
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1862,6 +1869,7 @@ mod tests {
             &stale,
             &paths,
             &[(a, at)],
+            false,
             |_, _, _, _, _| {},
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1887,6 +1895,7 @@ mod tests {
             &stop_after_first_batch,
             &paths,
             &[(a, at)],
+            false,
             |_, _, _, _, _| {},
         );
         STAT_HOOK.with(|h| *h.borrow_mut() = None);
@@ -2749,6 +2758,7 @@ mod tests {
             &|| false,
             files,
             &[(a, at)],
+            false,
             |f, _, _, _, _| found.push(f.file_name().unwrap().to_string_lossy().into_owned()),
         );
         found
