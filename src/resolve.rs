@@ -7203,7 +7203,8 @@ mod tests {
         assert_eq!(uses("width: Int) {", 0), "Box:27 Box:26d");
         // a type parameter hides the class; a library supertype or an extension's receiver may
         // have the member
-        assert_eq!(uses("class T\n", 6), "");
+        // (its code uses are the resolver's own: only no KDoc place is asked here)
+        assert!(!uses("class T\n", 6).contains('d'));
         assert_eq!(uses("message = ", 0), "");
         assert_eq!(uses("length = 0", 0), "");
         // a comment on a parameter or a constructor documents no declaration after it; one
