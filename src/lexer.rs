@@ -119,9 +119,11 @@ pub fn lex(src: &str) -> Vec<Token> {
             i = src[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
             Tok::Comment
         } else if b[i..].starts_with(b"\"\"\"") {
-            i = src[i + 3..]
-                .find("\"\"\"")
-                .map_or(b.len(), |p| i + 3 + p + 3);
+            // it ends at the last three quotes of a run: `"""a""""` holds `a"`
+            i = src[i + 3..].find("\"\"\"").map_or(b.len(), |p| {
+                let end = i + 3 + p + 3;
+                end + b[end..].iter().take_while(|&&q| q == b'"').count()
+            });
             Tok::Str
         } else if c == b'"' || c == b'\'' {
             i = skip_quoted(b, i);
